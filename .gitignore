@@ -1,0 +1,22 @@
+# Rust build artifacts
+src-tauri/target/
+src-tauri/screenshots/
+*.exe
+
+# MSIX packaging output & local test certificates
+dist/
+*.msix
+*.pfx
+*.cer
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+*.log
+.vscode/
+.idea/
+node_modules/
+
+# Internal docs & agent rules
+docs/
+AGENTS.md

@@ -1,0 +1,57 @@
+name: Release Windows Build
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build native Windows executable
+        shell: pwsh
+        run: |
+          $sep = [char]0x1f
+          $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE ".cargo" }
+          $flags = @(
+            "--remap-path-prefix=$cargoHome=/cargo",
+            "--remap-path-prefix=$($env:USERPROFILE)=/user",
+            "--remap-path-prefix=$($env:GITHUB_WORKSPACE)=/src",
+            "-C", "link-arg=/PDBALTPATH:quanamic.pdb"
+          )
+          $env:CARGO_ENCODED_RUSTFLAGS = ($flags -join $sep)
+          cargo build --release --manifest-path src-tauri/Cargo.toml
+
+      - name: Rename portable binary
+        shell: pwsh
+        run: |
+          $tag = if ($env:GITHUB_REF_NAME -like "v*") { $env:GITHUB_REF_NAME } else { "latest" }
+          Copy-Item "src-tauri\target\release\quanamic.exe" "Quanamic-$tag-windows-x64.exe"
+
+      - name: Build Microsoft Store MSIX
+        shell: pwsh
+        run: |
+          $ver = if ($env:GITHUB_REF_NAME -match '^v(\d+)\.(\d+)\.(\d+)$') { "$($Matches[1]).$($Matches[2]).$($Matches[3]).0" } else { "1.0.0.0" }
+          ./packaging/build-msix.ps1 -Version $ver -SkipBuild
+          Copy-Item "dist/Quanamic_$($ver)_x64.msix" "Quanamic-$($ver)-x64.msix"
+
+      - name: Upload to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          name: ${{ github.ref_name }}
+          files: |
+            Quanamic-*-windows-x64.exe
+            Quanamic-*-x64.msix
+          generate_release_notes: true
