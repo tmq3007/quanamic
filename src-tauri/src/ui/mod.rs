@@ -9,12 +9,13 @@ use crate::core::config::{AppConfig, QuickApp};
 use crate::core::i18n::{self, Lang};
 use crate::core::perf::HardwareProfile;
 use crate::graphics::renderer::{DecodedArt, NativeRenderer, Rgba, TextAlign};
-use crate::services::audio::{AudioDevice, VolumeState};
+use crate::services::audio::{AppAudioSession, AudioDevice, VolumeState};
 use crate::services::lyrics::{LyricStatus, TrackLyrics};
 use crate::services::media::{MediaCommand, MediaInfo};
 use crate::services::notifications::NotifBanner;
+use crate::services::sounds::SystemSound;
 use crate::services::system::SystemStats;
-use crate::services::tools::{ClipboardHistory, FileShelf};
+use crate::services::tools::{ClipboardHistory, ColorSample, FileShelf};
 use crate::services::weather::{WeatherInfo, WeatherKind};
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -77,6 +78,7 @@ pub enum FieldId {
 pub enum SliderId {
     Seek,
     Volume,
+    AppVolume(u32),
     AnimSpeed,
     LyricsTransSpeed,
     LyricsOffset,
@@ -103,12 +105,22 @@ pub enum WidgetAction {
     ToggleQuickLauncher,
     SetDrawerTab(u8),
     ShelfCopyFile(String),
+    ShelfDragFile(String),
+    ShelfDragAll,
     ShelfOpenFile(String),
     ShelfRemove(usize),
     ShelfClear,
     ClipboardCopy(String),
     ClipboardRemove(usize),
     ClipboardClear,
+    ToggleAppMute(u32),
+    ToggleCaffeine,
+    SetCaffeineMins(u32),
+    TimerStartMins(u32),
+    TimerTogglePause,
+    TimerReset,
+    StartColorPicker,
+    CancelColorPicker,
     NoteAdd,
     NoteRemove(usize),
     LaunchQuickApp(String),
@@ -234,6 +246,12 @@ pub enum UiEffect {
     DeleteFont(String),
     CopyTextToClipboard(String),
     CopyFileToClipboard(String),
+    StartFileDragOut(Vec<String>),
+    SetAppVolume(u32, u32),
+    ToggleAppMute(u32),
+    SetCaffeine(bool),
+    PlaySound(SystemSound),
+    SetColorPickerActive(bool),
 }
 
 pub struct CleanerUiState {
@@ -354,6 +372,7 @@ pub struct UiState {
     pub lyrics: TrackLyrics,
     pub volume: VolumeState,
     pub audio_devices: Vec<AudioDevice>,
+    pub app_audio_sessions: Vec<AppAudioSession>,
     pub stats: SystemStats,
     pub weather: WeatherInfo,
     pub cleaner: CleanerUiState,
@@ -362,10 +381,19 @@ pub struct UiState {
     pub settings_open: bool,
     pub audio_picker_open: bool,
     pub quick_launcher_open: bool,
-    pub drawer_tab: u8, // 0 = Apps, 1 = File Shelf, 2 = Clipboard, 3 = Notes
+    pub drawer_tab: u8, // 0 = Apps, 1 = File Shelf, 2 = Clipboard, 3 = Timer, 4 = Notes
     pub shelf: FileShelf,
     pub clipboard: ClipboardHistory,
+    pub clip_copied_flash: Option<(String, Instant)>,
     pub note_draft: String,
+    pub caffeine_active: bool,
+    pub caffeine_until: Option<Instant>,
+    pub pomo_total_secs: u32,
+    pub pomo_remaining_secs: u32,
+    pub pomo_running: bool,
+    pub pomo_last_tick: Instant,
+    pub color_picker_active: bool,
+    pub color_sample: Option<ColorSample>,
     pub quick_editor_open: bool,
     pub quick_editor_tab: u8, // 0 = My Apps, 1 = Pick Installed App, 2 = Add Web Link
     pub qa_draft_name: String,
@@ -438,6 +466,7 @@ pub struct UiState {
     pub active_slider: Option<(SliderId, RectF, f32, f32)>,
     pub focused_field: Option<FieldId>,
     pub edit_buffer: String,
+    pub ime_comp: String,
     pub scroll_y: f32,
     pub max_scroll: f32,
 
@@ -473,6 +502,7 @@ impl UiState {
             lyrics: TrackLyrics::default(),
             volume: VolumeState::default(),
             audio_devices: Vec::new(),
+            app_audio_sessions: Vec::new(),
             stats: SystemStats::default(),
             weather: WeatherInfo::default(),
             cleaner: CleanerUiState::new(cleaner_snapshot),
@@ -483,7 +513,16 @@ impl UiState {
             drawer_tab: 0,
             shelf: FileShelf::default(),
             clipboard: ClipboardHistory::default(),
+            clip_copied_flash: None,
             note_draft: String::new(),
+            caffeine_active: false,
+            caffeine_until: None,
+            pomo_total_secs: 0,
+            pomo_remaining_secs: 0,
+            pomo_running: false,
+            pomo_last_tick: Instant::now(),
+            color_picker_active: false,
+            color_sample: None,
             quick_editor_open: false,
             quick_editor_tab: 1,
             qa_draft_name: String::new(),
@@ -548,6 +587,7 @@ impl UiState {
             active_slider: None,
             focused_field: None,
             edit_buffer: String::new(),
+            ime_comp: String::new(),
             scroll_y: 0.0,
             max_scroll: 0.0,
             live_fps: 0,
@@ -807,8 +847,14 @@ impl UiState {
             };
             let base_h = 164.0 * scale + lyrics_extra;
             let picker_extra = if self.audio_picker_open {
-                let count = self.audio_devices.len().clamp(1, 5) as f32;
-                34.0 + count * 34.0 + 10.0
+                let dev_cnt = self.audio_devices.len().clamp(1, 3) as f32;
+                let app_cnt = self.app_audio_sessions.len().min(4) as f32;
+                let mixer_h = if app_cnt > 0.0 {
+                    24.0 + app_cnt * 28.0
+                } else {
+                    0.0
+                };
+                34.0 + dev_cnt * 34.0 + mixer_h + 10.0
             } else if self.quick_launcher_open {
                 match self.drawer_tab {
                     1 => {
@@ -817,9 +863,11 @@ impl UiState {
                     }
                     2 => {
                         let rows = self.clipboard.items.len().clamp(1, 5) as f32;
-                        34.0 + rows * 28.0 + 10.0
+                        let picker_h = if self.color_picker_active { 74.0 } else { 0.0 };
+                        34.0 + picker_h + rows * 28.0 + 10.0
                     }
-                    3 => {
+                    3 => 136.0,
+                    4 => {
                         let rows = self.config.sticky_notes.len().clamp(1, 4) as f32;
                         68.0 + rows * 26.0 + 10.0
                     }
@@ -987,6 +1035,11 @@ impl UiState {
             consider(self.notif_until);
         }
         consider(self.idle_trim_at);
+        consider(self.caffeine_until);
+        consider(self.clip_copied_flash.as_ref().map(|(_, t)| *t));
+        if self.pomo_running && self.pomo_remaining_secs > 0 {
+            consider(Some(self.pomo_last_tick + std::time::Duration::from_secs(1)));
+        }
 
         // Schedule exact zero-CPU wakeup for the next synced lyric sentence (or marquee start)!
         if !self.expanded && self.is_lyric_pill_active() {
@@ -1119,7 +1172,10 @@ impl UiState {
                 if !self.hovered && !self.settings_open && self.active_slider.is_none() {
                     self.expanded = false;
                     self.audio_picker_open = false;
-                    self.idle_trim_at = Some(now + std::time::Duration::from_millis(1200));
+                    self.app_audio_sessions.clear();
+                    self.app_audio_sessions.shrink_to_fit();
+                    self.color_sample = None;
+                    self.idle_trim_at = Some(now + std::time::Duration::from_millis(800));
                     self.dirty = true;
                 }
             }
@@ -1150,6 +1206,46 @@ impl UiState {
                     effects.push(UiEffect::TrimRam);
                 }
             }
+        }
+
+        // Caffeine timed auto-off (0% CPU kernel deadline)
+        if let Some((_, until)) = self.clip_copied_flash {
+            if now >= until {
+                self.clip_copied_flash = None;
+                self.dirty = true;
+            }
+        }
+        if let Some(until) = self.caffeine_until {
+            if now >= until {
+                self.caffeine_until = None;
+                self.caffeine_active = false;
+                effects.push(UiEffect::SetCaffeine(false));
+                self.dirty = true;
+            }
+        }
+
+        // Minimalist Pomodoro countdown (live MM:SS on both Idle Pill and Expanded Island!)
+        if self.pomo_running && self.pomo_remaining_secs > 0 {
+            let elapsed_ms = now.duration_since(self.pomo_last_tick).as_millis();
+            if elapsed_ms >= 995 {
+                let elapsed = ((elapsed_ms + 5) / 1000).max(1) as u32;
+                self.pomo_last_tick = now;
+                self.pomo_remaining_secs = self.pomo_remaining_secs.saturating_sub(elapsed);
+                if self.pomo_remaining_secs == 0 {
+                    self.pomo_running = false;
+                    let tr = i18n::tr(Lang::from_code(&self.config.language));
+                    self.push_device_banner(
+                        "Quanamic",
+                        tr.timer_done_title,
+                        tr.timer_done_body,
+                        "#34d399",
+                    );
+                    effects.push(UiEffect::PlaySound(SystemSound::TimerDone));
+                }
+                self.dirty = true;
+            }
+        } else {
+            self.pomo_last_tick = now;
         }
 
         // Smooth sub-10ms playback timeline ticker (drives exact Spotify/YouTube lyric sync!)
@@ -1250,8 +1346,12 @@ impl UiState {
         self.hovered = false;
         self.hover_open_at = None;
 
-        // While Settings Studio is open or typing in an input field, NEVER auto-collapse on cursor leave!
-        if self.settings_open || self.active_slider.is_some() || self.focused_field.is_some() {
+        // While Settings Studio is open, typing, or picking a screen color, NEVER auto-collapse on cursor leave!
+        if self.settings_open
+            || self.active_slider.is_some()
+            || self.focused_field.is_some()
+            || self.color_picker_active
+        {
             return;
         }
 
@@ -1266,7 +1366,10 @@ impl UiState {
                 // Instant 0ms collapse the exact moment cursor exits Dynamic Island border!
                 self.expanded = false;
                 self.audio_picker_open = false;
-                self.idle_trim_at = Some(Instant::now() + std::time::Duration::from_millis(1200));
+                self.app_audio_sessions.clear();
+                self.app_audio_sessions.shrink_to_fit();
+                self.color_sample = None;
+                self.idle_trim_at = Some(Instant::now() + std::time::Duration::from_millis(800));
             } else if self.config.auto_collapse_ms > 0 {
                 self.collapse_at = Some(
                     Instant::now()
@@ -1374,6 +1477,16 @@ impl UiState {
         effects
     }
 
+    /// Returns true if the interactive widget under `(x, y)` is a keyboard text input field.
+    pub fn is_focus_field_at(&self, x: f32, y: f32) -> bool {
+        self.widgets
+            .iter()
+            .rev()
+            .find(|w| w.rect.contains(x, y))
+            .map(|w| matches!(w.action, WidgetAction::FocusField(_)))
+            .unwrap_or(false)
+    }
+
     /// Returns `(effects, can_start_drag)`.
     pub fn on_mouse_down(&mut self, x: f32, y: f32) -> (Vec<UiEffect>, bool) {
         self.mouse_x = x;
@@ -1428,14 +1541,29 @@ impl UiState {
                     }
                 }
                 WidgetAction::SetDrawerTab(tab) => {
-                    self.drawer_tab = tab.min(3);
-                    if self.drawer_tab != 3 && self.focused_field == Some(FieldId::StickyNoteInput) {
+                    self.drawer_tab = tab.min(4);
+                    if self.drawer_tab != 4 && self.focused_field == Some(FieldId::StickyNoteInput) {
                         self.focused_field = None;
                         effects.push(UiEffect::SetFocusable(false));
+                    }
+                    if self.drawer_tab != 2 && self.color_picker_active {
+                        self.color_picker_active = false;
+                        self.color_sample = None;
+                        effects.push(UiEffect::SetColorPickerActive(false));
                     }
                 }
                 WidgetAction::ShelfCopyFile(path) => {
                     effects.push(UiEffect::CopyFileToClipboard(path));
+                    effects.push(UiEffect::PlaySound(SystemSound::Pick));
+                }
+                WidgetAction::ShelfDragFile(path) => {
+                    effects.push(UiEffect::StartFileDragOut(vec![path]));
+                }
+                WidgetAction::ShelfDragAll => {
+                    let paths: Vec<String> = self.shelf.items.iter().map(|i| i.path.clone()).collect();
+                    if !paths.is_empty() {
+                        effects.push(UiEffect::StartFileDragOut(paths));
+                    }
                 }
                 WidgetAction::ShelfOpenFile(path) => {
                     effects.push(UiEffect::LaunchQuickApp(path));
@@ -1447,7 +1575,12 @@ impl UiState {
                     self.shelf.clear();
                 }
                 WidgetAction::ClipboardCopy(text) => {
+                    self.clip_copied_flash = Some((
+                        text.clone(),
+                        Instant::now() + std::time::Duration::from_millis(1200),
+                    ));
                     effects.push(UiEffect::CopyTextToClipboard(text));
+                    effects.push(UiEffect::PlaySound(SystemSound::Pick));
                 }
                 WidgetAction::ClipboardRemove(idx) => {
                     self.clipboard.remove_at(idx);
@@ -1455,10 +1588,64 @@ impl UiState {
                 WidgetAction::ClipboardClear => {
                     self.clipboard.clear();
                 }
+                WidgetAction::ToggleAppMute(pid) => {
+                    if let Some(s) = self.app_audio_sessions.iter_mut().find(|a| a.pid == pid) {
+                        s.muted = !s.muted;
+                    }
+                    effects.push(UiEffect::ToggleAppMute(pid));
+                }
+                WidgetAction::ToggleCaffeine => {
+                    self.caffeine_active = !self.caffeine_active;
+                    self.caffeine_until = None;
+                    effects.push(UiEffect::SetCaffeine(self.caffeine_active));
+                }
+                WidgetAction::SetCaffeineMins(mins) => {
+                    if mins == 0 {
+                        self.caffeine_active = false;
+                        self.caffeine_until = None;
+                    } else if mins == u32::MAX {
+                        self.caffeine_active = true;
+                        self.caffeine_until = None;
+                    } else {
+                        self.caffeine_active = true;
+                        self.caffeine_until =
+                            Some(Instant::now() + std::time::Duration::from_secs(mins as u64 * 60));
+                    }
+                    effects.push(UiEffect::SetCaffeine(self.caffeine_active));
+                }
+                WidgetAction::TimerStartMins(mins) => {
+                    self.pomo_total_secs = mins * 60;
+                    self.pomo_remaining_secs = mins * 60;
+                    self.pomo_running = true;
+                    self.pomo_last_tick = Instant::now();
+                }
+                WidgetAction::TimerTogglePause => {
+                    if self.pomo_remaining_secs > 0 {
+                        self.pomo_running = !self.pomo_running;
+                        self.pomo_last_tick = Instant::now();
+                    }
+                }
+                WidgetAction::TimerReset => {
+                    self.pomo_running = false;
+                    self.pomo_remaining_secs = 0;
+                    self.pomo_total_secs = 0;
+                }
+                WidgetAction::StartColorPicker => {
+                    self.color_picker_active = true;
+                    effects.push(UiEffect::SetColorPickerActive(true));
+                }
+                WidgetAction::CancelColorPicker => {
+                    self.color_picker_active = false;
+                    self.color_sample = None;
+                    effects.push(UiEffect::SetColorPickerActive(false));
+                }
                 WidgetAction::NoteAdd => {
                     if self.focused_field == Some(FieldId::StickyNoteInput) {
-                        self.note_draft = self.edit_buffer.trim().to_string();
+                        self.note_draft = format!("{}{}", self.edit_buffer, self.ime_comp)
+                            .trim()
+                            .to_string();
                         self.edit_buffer.clear();
+                        self.ime_comp.clear();
                         self.focused_field = None;
                         effects.push(UiEffect::SetFocusable(false));
                     }
@@ -1921,6 +2108,7 @@ impl UiState {
                 WidgetAction::FocusField(field) => {
                     self.focused_field = Some(field);
                     self.edit_buffer = self.read_field_text(field);
+                    self.ime_comp.clear();
                     effects.push(UiEffect::SetFocusable(true));
                 }
                 WidgetAction::DragSlider { id, min, max } => {
@@ -2001,6 +2189,7 @@ impl UiState {
         }
         if ch == '\x1b' {
             self.focused_field = None;
+            self.ime_comp.clear();
             effects.push(UiEffect::SetFocusable(false));
             self.dirty = true;
             return effects;
@@ -2038,6 +2227,50 @@ impl UiState {
             self.dirty = true;
         }
         effects
+    }
+
+    pub fn set_ime_comp(&mut self, comp: String) {
+        if self.ime_comp != comp {
+            self.ime_comp = comp;
+            if self.focused_field == Some(FieldId::FontSearch) {
+                self.font_search = format!("{}{}", self.edit_buffer, self.ime_comp);
+            }
+            self.dirty = true;
+        }
+    }
+
+    pub fn on_ime_commit(&mut self, text: &str) {
+        self.ime_comp.clear();
+        let Some(field) = self.focused_field else {
+            self.dirty = true;
+            return;
+        };
+        for ch in text.chars() {
+            if ch.is_control() {
+                continue;
+            }
+            let allowed = match field {
+                FieldId::AnimSpeed | FieldId::LyricsTransSpeed => {
+                    (ch.is_ascii_digit() || ch == '.') && self.edit_buffer.len() < 6
+                }
+                FieldId::LyricsOffset => {
+                    (ch.is_ascii_digit() || ch == '.' || ch == '-' || ch == '+')
+                        && self.edit_buffer.len() < 6
+                }
+                FieldId::QuickAppName => self.edit_buffer.chars().count() < 28,
+                FieldId::QuickAppTarget => self.edit_buffer.chars().count() < 200,
+                FieldId::FontSearch => self.edit_buffer.chars().count() < 36,
+                FieldId::StickyNoteInput => self.edit_buffer.chars().count() < 72,
+                _ => ch.is_ascii_digit() && self.edit_buffer.len() < 5,
+            };
+            if allowed {
+                self.edit_buffer.push(ch);
+            }
+        }
+        if field == FieldId::FontSearch {
+            self.font_search = self.edit_buffer.clone();
+        }
+        self.dirty = true;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2083,6 +2316,14 @@ impl UiState {
                     self.volume_hud_until =
                         Some(Instant::now() + std::time::Duration::from_millis(1600));
                 }
+            }
+            SliderId::AppVolume(pid) => {
+                let lvl = val.round().clamp(0.0, 100.0) as u32;
+                if let Some(s) = self.app_audio_sessions.iter_mut().find(|a| a.pid == pid) {
+                    s.level = lvl;
+                    s.muted = lvl == 0;
+                }
+                effects.push(UiEffect::SetAppVolume(pid, lvl));
             }
             SliderId::AnimSpeed => {
                 self.config.animation_speed = ((val * 20.0).round() / 20.0).clamp(0.3, 2.0);
@@ -2160,7 +2401,10 @@ impl UiState {
         let Some(field) = self.focused_field.take() else {
             return;
         };
-        let raw = self.edit_buffer.trim().to_string();
+        let raw = format!("{}{}", self.edit_buffer, self.ime_comp)
+            .trim()
+            .to_string();
+        self.ime_comp.clear();
         let mut changed = true;
 
         match field {
@@ -2341,7 +2585,9 @@ impl UiState {
                 ^ ((self.config.show_weather as u64) << 54)
                 ^ ((self.weather.ready as u64) << 53)
                 ^ ((self.weather.temp_c as u64).wrapping_mul(131))
-                ^ ((self.weather.kind as u64) << 49);
+                ^ ((self.weather.kind as u64) << 49)
+                ^ ((self.caffeine_active as u64) << 48)
+                ^ ((self.pomo_remaining_secs as u64).wrapping_mul(97));
             if sig != self.idle_width_sig {
                 self.idle_width_sig = sig;
                 self.update_idle_width(r);
@@ -2774,8 +3020,9 @@ impl UiState {
 
         let has_media = self.config.show_media_in_idle && self.media.has_session;
         let has_bat = self.config.show_battery && self.stats.has_battery;
-        let has_priv =
-            self.config.show_privacy_dots && (self.stats.camera_active || self.stats.mic_active);
+        let has_priv = (self.config.show_privacy_dots
+            && (self.stats.camera_active || self.stats.mic_active))
+            || self.caffeine_active;
         let has_weather = self.config.show_weather && self.weather.ready;
         let has_right = self.config.show_clock
             || has_weather
@@ -2795,7 +3042,18 @@ impl UiState {
         };
 
         let clk_str = if self.config.show_clock {
-            Some(format_clock_now(self.config.clock_24h))
+            let base = format_clock_now(self.config.clock_24h);
+            if self.pomo_remaining_secs > 0 {
+                let mm = self.pomo_remaining_secs / 60;
+                let ss = self.pomo_remaining_secs % 60;
+                Some(format!("{base} · {mm:02}:{ss:02}"))
+            } else {
+                Some(base)
+            }
+        } else if self.pomo_remaining_secs > 0 {
+            let mm = self.pomo_remaining_secs / 60;
+            let ss = self.pomo_remaining_secs % 60;
+            Some(format!("{mm:02}:{ss:02}"))
         } else {
             None
         };
@@ -2862,7 +3120,9 @@ impl UiState {
             .unwrap_or(0.0);
 
         let priv_w = if has_priv {
-            let dots = (self.stats.camera_active as usize) + (self.stats.mic_active as usize);
+            let dots = (self.config.show_privacy_dots && self.stats.camera_active) as usize
+                + (self.config.show_privacy_dots && self.stats.mic_active) as usize
+                + (self.caffeine_active as usize);
             dots as f32 * 8.0 * s + (dots.saturating_sub(1) as f32) * 4.0 * s
         } else {
             0.0
@@ -3088,12 +3348,17 @@ impl UiState {
         }
         if has_priv && m.priv_w > 0.0 {
             let mut dx = rx + 4.0 * s;
-            if self.stats.camera_active {
+            if self.caffeine_active {
+                r.fill_circle(dx, mid_y, 5.0 * s, Rgba::u8(251, 191, 36, 0.28));
+                r.fill_circle(dx, mid_y, 3.0 * s, Rgba::u8(251, 191, 36, 1.0));
+                dx += 12.0 * s;
+            }
+            if self.config.show_privacy_dots && self.stats.camera_active {
                 r.fill_circle(dx, mid_y, 5.2 * s, Rgba::u8(34, 197, 94, 0.28));
                 r.fill_circle(dx, mid_y, 3.1 * s, Rgba::u8(34, 197, 94, 1.0));
                 dx += 12.0 * s;
             }
-            if self.stats.mic_active {
+            if self.config.show_privacy_dots && self.stats.mic_active {
                 r.fill_circle(dx, mid_y, 5.2 * s, Rgba::u8(251, 146, 60, 0.28));
                 r.fill_circle(dx, mid_y, 3.1 * s, Rgba::u8(251, 146, 60, 1.0));
             }
@@ -3121,8 +3386,9 @@ impl UiState {
 
         let has_media = self.config.show_media_in_idle && self.media.has_session;
         let has_bat = self.config.show_battery && self.stats.has_battery;
-        let has_priv =
-            self.config.show_privacy_dots && (self.stats.camera_active || self.stats.mic_active);
+        let has_priv = (self.config.show_privacy_dots
+            && (self.stats.camera_active || self.stats.mic_active))
+            || self.caffeine_active;
         let has_weather = self.config.show_weather && self.weather.ready;
         let has_right = self.config.show_clock
             || has_weather
@@ -4172,6 +4438,37 @@ impl UiState {
             w: 27.0,
             h: 27.0,
         };
+        let caf_rect = RectF {
+            x: apps_rect.x - 33.0,
+            y: art_y - 2.0,
+            w: 27.0,
+            h: 27.0,
+        };
+        let caf_hov = caf_rect.contains(self.mouse_x, self.mouse_y);
+        let caf_amber = Rgba::u8(251, 191, 36, 1.0);
+        r.draw_glass_circle_btn(
+            caf_rect.x + 13.5,
+            caf_rect.y + 13.5,
+            13.5,
+            caf_hov,
+            self.caffeine_active,
+            false,
+            caf_amber,
+        );
+        draw_caffeine_icon(
+            r,
+            caf_rect.x + 13.5,
+            caf_rect.y + 13.5,
+            if self.caffeine_active {
+                caf_amber
+            } else {
+                Rgba::new(1.0, 1.0, 1.0, 0.92)
+            },
+        );
+        self.widgets.push(HitItem {
+            rect: caf_rect,
+            action: WidgetAction::ToggleCaffeine,
+        });
         let apps_hov = apps_rect.contains(self.mouse_x, self.mouse_y);
         r.draw_glass_circle_btn(
             apps_rect.x + 13.5,
@@ -4741,17 +5038,18 @@ impl UiState {
                 Rgba::new(1.0, 1.0, 1.0, 0.16),
             );
 
-            // Compact 4-tab switcher header: Apps | Shelf | Clipboard | Notes
+            // Compact 5-tab switcher header: Apps | Shelf | Clip | Timer | Notes
             let tab_y = picker_top + 4.0;
             let mut tx_tab = cx + pad_x;
-            let tab_defs: [(u8, &str); 4] = [
+            let tab_defs: [(u8, &str); 5] = [
                 (0, "Apps"),
                 (1, "Shelf"),
                 (2, "Clip"),
-                (3, "Notes"),
+                (3, "Timer"),
+                (4, "Notes"),
             ];
             for (tid, tlbl) in tab_defs {
-                let tw = (r.measure_text_width(tlbl, family, 9.6 * fscale, 600) + 28.0).max(56.0);
+                let tw = (r.measure_text_width(tlbl, family, 9.2 * fscale, 600) + 23.0).max(48.0);
                 let tr_tab = RectF {
                     x: tx_tab,
                     y: tab_y,
@@ -4788,22 +5086,23 @@ impl UiState {
                 } else {
                     Rgba::new(1.0, 1.0, 1.0, 0.78)
                 };
-                let ic_x = tr_tab.x + 11.0;
+                let ic_x = tr_tab.x + 10.0;
                 let ic_y = tr_tab.y + 10.0;
                 match tid {
                     0 => draw_apps_icon(r, ic_x, ic_y, ic_col),
                     1 => draw_shelf_icon(r, ic_x, ic_y, ic_col),
                     2 => draw_clipboard_icon(r, ic_x, ic_y, ic_col),
+                    3 => draw_timer_icon(r, ic_x, ic_y, ic_col),
                     _ => draw_note_icon(r, ic_x, ic_y, ic_col),
                 }
                 r.draw_text(
                     tlbl,
-                    tr_tab.x + 19.0,
+                    tr_tab.x + 17.0,
                     tr_tab.y,
-                    tr_tab.w - 22.0,
+                    tr_tab.w - 19.0,
                     tr_tab.h,
                     family,
-                    9.6 * fscale,
+                    9.2 * fscale,
                     600,
                     Rgba::new(1.0, 1.0, 1.0, if act { 0.98 } else { 0.72 }),
                     TextAlign::Center,
@@ -4813,10 +5112,10 @@ impl UiState {
                     rect: tr_tab,
                     action: WidgetAction::SetDrawerTab(tid),
                 });
-                tx_tab += tw + 5.0;
+                tx_tab += tw + 4.0;
             }
 
-            // Right-side contextual action button (Edit for Apps, Clear for Shelf/Clipboard)
+            // Right-side contextual action button
             if self.drawer_tab == 0 {
                 let edit_btn = RectF {
                     x: cx + cw - pad_x - 42.0,
@@ -4850,15 +5149,8 @@ impl UiState {
                     rect: edit_btn,
                     action: WidgetAction::OpenQuickEditor,
                 });
-            } else if (self.drawer_tab == 1 && !self.shelf.items.is_empty())
-                || (self.drawer_tab == 2 && !self.clipboard.items.is_empty())
-            {
-                let clr_lbl = if self.drawer_tab == 1 {
-                    tr.shelf_clear
-                } else {
-                    tr.clip_clear
-                };
-                let clr_w = (r.measure_text_width(clr_lbl, family, 9.2 * fscale, 600) + 14.0).max(46.0);
+            } else if self.drawer_tab == 1 && !self.shelf.items.is_empty() {
+                let clr_w = 42.0;
                 let clr_btn = RectF {
                     x: cx + cw - pad_x - clr_w,
                     y: tab_y + 1.0,
@@ -4875,13 +5167,13 @@ impl UiState {
                     Rgba::u8(248, 113, 113, if chov { 0.28 } else { 0.14 }),
                 );
                 r.draw_text(
-                    clr_lbl,
+                    tr.shelf_clear,
                     clr_btn.x,
                     clr_btn.y,
                     clr_btn.w,
                     clr_btn.h,
                     family,
-                    9.2 * fscale,
+                    9.0 * fscale,
                     600,
                     Rgba::u8(252, 165, 165, 0.96),
                     TextAlign::Center,
@@ -4889,10 +5181,119 @@ impl UiState {
                 );
                 self.widgets.push(HitItem {
                     rect: clr_btn,
-                    action: if self.drawer_tab == 1 {
-                        WidgetAction::ShelfClear
+                    action: WidgetAction::ShelfClear,
+                });
+
+                let drag_all_w = 54.0;
+                let da_btn = RectF {
+                    x: clr_btn.x - drag_all_w - 4.0,
+                    y: tab_y + 1.0,
+                    w: drag_all_w,
+                    h: 18.0,
+                };
+                let dhov = da_btn.contains(self.mouse_x, self.mouse_y);
+                r.fill_rounded_rect(
+                    da_btn.x,
+                    da_btn.y,
+                    da_btn.w,
+                    da_btn.h,
+                    7.0,
+                    accent.with_alpha(if dhov { 0.32 } else { 0.20 }),
+                );
+                r.draw_text(
+                    tr.shelf_drag_all,
+                    da_btn.x,
+                    da_btn.y,
+                    da_btn.w,
+                    da_btn.h,
+                    family,
+                    8.8 * fscale,
+                    600,
+                    Rgba::new(0.88, 0.96, 1.0, 0.96),
+                    TextAlign::Center,
+                    crisp,
+                );
+                self.widgets.push(HitItem {
+                    rect: da_btn,
+                    action: WidgetAction::ShelfDragAll,
+                });
+            } else if self.drawer_tab == 2 {
+                let mut right_x = cx + cw - pad_x;
+                if !self.clipboard.items.is_empty() {
+                    let clr_w = 42.0;
+                    right_x -= clr_w;
+                    let clr_btn = RectF {
+                        x: right_x,
+                        y: tab_y + 1.0,
+                        w: clr_w,
+                        h: 18.0,
+                    };
+                    let chov = clr_btn.contains(self.mouse_x, self.mouse_y);
+                    r.fill_rounded_rect(
+                        clr_btn.x,
+                        clr_btn.y,
+                        clr_btn.w,
+                        clr_btn.h,
+                        7.0,
+                        Rgba::u8(248, 113, 113, if chov { 0.28 } else { 0.14 }),
+                    );
+                    r.draw_text(
+                        tr.clip_clear,
+                        clr_btn.x,
+                        clr_btn.y,
+                        clr_btn.w,
+                        clr_btn.h,
+                        family,
+                        9.0 * fscale,
+                        600,
+                        Rgba::u8(252, 165, 165, 0.96),
+                        TextAlign::Center,
+                        crisp,
+                    );
+                    self.widgets.push(HitItem {
+                        rect: clr_btn,
+                        action: WidgetAction::ClipboardClear,
+                    });
+                    right_x -= 4.0;
+                }
+                // Instant Pixel Color Picker button
+                let cp_w = 22.0;
+                right_x -= cp_w;
+                let cp_btn = RectF {
+                    x: right_x,
+                    y: tab_y + 1.0,
+                    w: cp_w,
+                    h: 18.0,
+                };
+                let cphov = cp_btn.contains(self.mouse_x, self.mouse_y);
+                r.fill_rounded_rect(
+                    cp_btn.x,
+                    cp_btn.y,
+                    cp_btn.w,
+                    cp_btn.h,
+                    7.0,
+                    if self.color_picker_active {
+                        accent.with_alpha(0.36)
                     } else {
-                        WidgetAction::ClipboardClear
+                        Rgba::new(1.0, 1.0, 1.0, if cphov { 0.20 } else { 0.10 })
+                    },
+                );
+                draw_eyedropper_icon(
+                    r,
+                    cp_btn.x + cp_btn.w * 0.5,
+                    cp_btn.y + cp_btn.h * 0.5,
+                    if self.color_picker_active {
+                        accent
+                    } else {
+                        Rgba::new(1.0, 1.0, 1.0, 0.88)
+                    },
+                );
+                self.widgets.push(HitItem {
+                    rect: cp_btn,
+                    action: if self.color_picker_active {
+                        WidgetAction::CancelColorPicker
+                    } else {
+                        WidgetAction::StartColorPicker
                     },
                 });
             }
@@ -5032,7 +5433,47 @@ impl UiState {
                                 action: WidgetAction::ShelfCopyFile(item.path.clone()),
                             });
 
-                            let name_w = (cp_r.x - (rr.x + 26.0) - 6.0).max(50.0);
+                            let drag_w = (r.measure_text_width(
+                                tr.shelf_drag,
+                                family,
+                                9.0 * fscale,
+                                600,
+                            ) + 12.0)
+                                .max(34.0);
+                            let drag_r = RectF {
+                                x: cp_r.x - drag_w - 4.0,
+                                y: rr.y + 4.0,
+                                w: drag_w,
+                                h: 20.0,
+                            };
+                            let dhov = drag_r.contains(self.mouse_x, self.mouse_y);
+                            r.fill_rounded_rect(
+                                drag_r.x,
+                                drag_r.y,
+                                drag_r.w,
+                                drag_r.h,
+                                7.0,
+                                Rgba::u8(52, 211, 153, if dhov { 0.32 } else { 0.18 }),
+                            );
+                            r.draw_text(
+                                tr.shelf_drag,
+                                drag_r.x,
+                                drag_r.y,
+                                drag_r.w,
+                                drag_r.h,
+                                family,
+                                9.0 * fscale,
+                                600,
+                                Rgba::u8(167, 243, 208, 0.98),
+                                TextAlign::Center,
+                                crisp,
+                            );
+                            self.widgets.push(HitItem {
+                                rect: drag_r,
+                                action: WidgetAction::ShelfDragFile(item.path.clone()),
+                            });
+
+                            let name_w = (drag_r.x - (rr.x + 26.0) - 6.0).max(40.0);
                             let label = if item.size_label.is_empty() {
                                 item.name.clone()
                             } else {
@@ -5055,12 +5496,127 @@ impl UiState {
                     }
                 }
                 2 => {
-                    // Tab 2: Clipboard History (RAM-only)
+                    // Tab 2: Clipboard History (RAM-only) + Instant Pixel Color Picker Loupe
+                    let mut list_top = body_y;
+                    if self.color_picker_active {
+                        let box_r = RectF {
+                            x: cx + pad_x,
+                            y: body_y,
+                            w: row_w,
+                            h: 66.0,
+                        };
+                        r.fill_rounded_rect(
+                            box_r.x,
+                            box_r.y,
+                            box_r.w,
+                            box_r.h,
+                            10.0,
+                            Rgba::new(0.0, 0.0, 0.0, 0.30),
+                        );
+                        r.draw_rounded_rect(
+                            box_r.x,
+                            box_r.y,
+                            box_r.w,
+                            box_r.h,
+                            10.0,
+                            1.0,
+                            accent.with_alpha(0.45),
+                        );
+                        // 9x9 Magnified Pixel Loupe (54x54 DIP)
+                        let lx = box_r.x + 6.0;
+                        let ly = box_r.y + 6.0;
+                        let cell = 6.0;
+                        if let Some(ref sample) = self.color_sample {
+                            for gy in 0..9 {
+                                for gx in 0..9 {
+                                    let px = sample.grid[gy * 9 + gx];
+                                    let pr = ((px >> 16) & 0xFF) as u8;
+                                    let pg = ((px >> 8) & 0xFF) as u8;
+                                    let pb = (px & 0xFF) as u8;
+                                    r.fill_rounded_rect(
+                                        lx + gx as f32 * cell,
+                                        ly + gy as f32 * cell,
+                                        cell,
+                                        cell,
+                                        0.0,
+                                        Rgba::u8(pr, pg, pb, 1.0),
+                                    );
+                                }
+                            }
+                            r.draw_rounded_rect(
+                                lx + 4.0 * cell,
+                                ly + 4.0 * cell,
+                                cell,
+                                cell,
+                                1.0,
+                                1.2,
+                                Rgba::new(1.0, 1.0, 1.0, 0.95),
+                            );
+                            let sw_x = lx + 64.0;
+                            r.fill_rounded_rect(
+                                sw_x,
+                                ly + 4.0,
+                                24.0,
+                                24.0,
+                                7.0,
+                                Rgba::u8(sample.r, sample.g, sample.b, 1.0),
+                            );
+                            r.draw_rounded_rect(
+                                sw_x,
+                                ly + 4.0,
+                                24.0,
+                                24.0,
+                                7.0,
+                                1.0,
+                                Rgba::new(1.0, 1.0, 1.0, 0.35),
+                            );
+                            r.draw_text(
+                                &sample.hex,
+                                sw_x + 32.0,
+                                ly + 2.0,
+                                box_r.w - 110.0,
+                                16.0,
+                                family,
+                                12.5 * fscale,
+                                700,
+                                Rgba::new(1.0, 1.0, 1.0, 0.96),
+                                TextAlign::Left,
+                                crisp,
+                            );
+                            r.draw_text(
+                                &sample.rgb,
+                                sw_x + 32.0,
+                                ly + 18.0,
+                                box_r.w - 110.0,
+                                14.0,
+                                family,
+                                10.0 * fscale,
+                                500,
+                                Rgba::new(1.0, 1.0, 1.0, 0.68),
+                                TextAlign::Left,
+                                crisp,
+                            );
+                        }
+                        r.draw_text(
+                            tr.color_pick_hint,
+                            lx + 64.0,
+                            ly + 36.0,
+                            box_r.w - 76.0,
+                            20.0,
+                            family,
+                            9.6 * fscale,
+                            500,
+                            accent.with_alpha(0.92),
+                            TextAlign::Left,
+                            crisp,
+                        );
+                        list_top += 72.0;
+                    }
                     if self.clipboard.items.is_empty() {
                         r.draw_text(
                             tr.clip_empty,
                             cx + pad_x,
-                            body_y + 4.0,
+                            list_top + 4.0,
                             row_w,
                             24.0,
                             family,
@@ -5072,7 +5628,7 @@ impl UiState {
                         );
                     } else {
                         for (idx, txt) in self.clipboard.items.iter().take(5).enumerate() {
-                            let ry = body_y + idx as f32 * 28.0;
+                            let ry = list_top + idx as f32 * 28.0;
                             if ry + 24.0 > cy + ch - 4.0 {
                                 break;
                             }
@@ -5082,6 +5638,11 @@ impl UiState {
                                 w: row_w,
                                 h: 24.0,
                             };
+                            let is_copied = self
+                                .clip_copied_flash
+                                .as_ref()
+                                .map(|(s, _)| s == txt)
+                                .unwrap_or(false);
                             let hov = rr.contains(self.mouse_x, self.mouse_y);
                             r.fill_rounded_rect(
                                 rr.x,
@@ -5089,7 +5650,11 @@ impl UiState {
                                 rr.w,
                                 rr.h,
                                 8.0,
-                                Rgba::new(1.0, 1.0, 1.0, if hov { 0.14 } else { 0.07 }),
+                                if is_copied {
+                                    Rgba::u8(52, 211, 153, 0.18)
+                                } else {
+                                    Rgba::new(1.0, 1.0, 1.0, if hov { 0.14 } else { 0.07 })
+                                },
                             );
                             let del_r = RectF {
                                 x: rr.x + rr.w - 22.0,
@@ -5108,12 +5673,51 @@ impl UiState {
                                 action: WidgetAction::ClipboardRemove(idx),
                             });
 
+                            let cp_lbl = if is_copied { tr.clip_copied } else { tr.clip_copy };
+                            let cp_w = (r.measure_text_width(cp_lbl, family, 9.0 * fscale, 600) + 12.0)
+                                .max(42.0);
+                            let cp_r = RectF {
+                                x: del_r.x - cp_w - 4.0,
+                                y: rr.y + 3.0,
+                                w: cp_w,
+                                h: 18.0,
+                            };
+                            r.fill_rounded_rect(
+                                cp_r.x,
+                                cp_r.y,
+                                cp_r.w,
+                                cp_r.h,
+                                6.0,
+                                if is_copied {
+                                    Rgba::u8(52, 211, 153, 0.30)
+                                } else {
+                                    accent.with_alpha(if hov { 0.28 } else { 0.18 })
+                                },
+                            );
+                            r.draw_text(
+                                cp_lbl,
+                                cp_r.x,
+                                cp_r.y,
+                                cp_r.w,
+                                cp_r.h,
+                                family,
+                                9.0 * fscale,
+                                600,
+                                if is_copied {
+                                    Rgba::u8(167, 243, 208, 1.0)
+                                } else {
+                                    Rgba::new(0.88, 0.96, 1.0, 0.96)
+                                },
+                                TextAlign::Center,
+                                crisp,
+                            );
+
                             let preview = txt.replace('\n', " ");
                             r.draw_text(
                                 &preview,
                                 rr.x + 10.0,
                                 rr.y,
-                                (del_r.x - rr.x - 14.0).max(60.0),
+                                (cp_r.x - rr.x - 14.0).max(50.0),
                                 rr.h,
                                 family,
                                 10.4 * fscale,
@@ -5135,7 +5739,274 @@ impl UiState {
                     }
                 }
                 3 => {
-                    // Tab 3: Quick Sticky Notes
+                    // Tab 3: Minimalist Pomodoro Focus Timer + Caffeine Duration Controls
+                    let mm = self.pomo_remaining_secs / 60;
+                    let ss = self.pomo_remaining_secs % 60;
+                    let time_str = if self.pomo_total_secs > 0 {
+                        format!("{mm:02}:{ss:02}")
+                    } else {
+                        "25:00".to_string()
+                    };
+                    r.fill_rounded_rect(
+                        cx + pad_x,
+                        body_y,
+                        row_w,
+                        56.0,
+                        12.0,
+                        Rgba::new(1.0, 1.0, 1.0, 0.07),
+                    );
+                    r.draw_text(
+                        &time_str,
+                        cx + pad_x + 12.0,
+                        body_y + 6.0,
+                        88.0,
+                        28.0,
+                        family,
+                        20.0 * fscale,
+                        700,
+                        if self.pomo_running {
+                            accent
+                        } else {
+                            Rgba::new(1.0, 1.0, 1.0, 0.92)
+                        },
+                        TextAlign::Left,
+                        crisp,
+                    );
+                    // Preset pills: 15m | 25m | 45m
+                    let mut px = cx + pad_x + 104.0;
+                    for (mins, lbl) in [(15u32, "15m"), (25, "25m"), (45, "45m")] {
+                        let pr = RectF {
+                            x: px,
+                            y: body_y + 9.0,
+                            w: 44.0,
+                            h: 22.0,
+                        };
+                        let phov = pr.contains(self.mouse_x, self.mouse_y);
+                        let is_cur = self.pomo_total_secs == mins * 60 && self.pomo_remaining_secs > 0;
+                        r.fill_rounded_rect(
+                            pr.x,
+                            pr.y,
+                            pr.w,
+                            pr.h,
+                            8.0,
+                            if is_cur {
+                                accent.with_alpha(0.28)
+                            } else {
+                                Rgba::new(1.0, 1.0, 1.0, if phov { 0.18 } else { 0.09 })
+                            },
+                        );
+                        r.draw_text(
+                            lbl,
+                            pr.x,
+                            pr.y,
+                            pr.w,
+                            pr.h,
+                            family,
+                            10.2 * fscale,
+                            600,
+                            Rgba::new(1.0, 1.0, 1.0, 0.94),
+                            TextAlign::Center,
+                            crisp,
+                        );
+                        self.widgets.push(HitItem {
+                            rect: pr,
+                            action: WidgetAction::TimerStartMins(mins),
+                        });
+                        px += 49.0;
+                    }
+                    // Pause/Resume + Reset buttons on right
+                    if self.pomo_remaining_secs > 0 {
+                        let rst_r = RectF {
+                            x: cx + pad_x + row_w - 54.0,
+                            y: body_y + 9.0,
+                            w: 46.0,
+                            h: 22.0,
+                        };
+                        let rhov = rst_r.contains(self.mouse_x, self.mouse_y);
+                        r.fill_rounded_rect(
+                            rst_r.x,
+                            rst_r.y,
+                            rst_r.w,
+                            rst_r.h,
+                            8.0,
+                            Rgba::u8(248, 113, 113, if rhov { 0.30 } else { 0.16 }),
+                        );
+                        r.draw_text(
+                            tr.timer_reset,
+                            rst_r.x,
+                            rst_r.y,
+                            rst_r.w,
+                            rst_r.h,
+                            family,
+                            9.2 * fscale,
+                            600,
+                            Rgba::u8(252, 165, 165, 0.96),
+                            TextAlign::Center,
+                            crisp,
+                        );
+                        self.widgets.push(HitItem {
+                            rect: rst_r,
+                            action: WidgetAction::TimerReset,
+                        });
+
+                        let pause_r = RectF {
+                            x: rst_r.x - 62.0,
+                            y: body_y + 9.0,
+                            w: 58.0,
+                            h: 22.0,
+                        };
+                        let phov = pause_r.contains(self.mouse_x, self.mouse_y);
+                        r.fill_rounded_rect(
+                            pause_r.x,
+                            pause_r.y,
+                            pause_r.w,
+                            pause_r.h,
+                            8.0,
+                            accent.with_alpha(if phov { 0.32 } else { 0.20 }),
+                        );
+                        r.draw_text(
+                            if self.pomo_running {
+                                tr.timer_pause
+                            } else {
+                                tr.timer_resume
+                            },
+                            pause_r.x,
+                            pause_r.y,
+                            pause_r.w,
+                            pause_r.h,
+                            family,
+                            9.2 * fscale,
+                            600,
+                            Rgba::new(0.90, 0.97, 1.0, 0.98),
+                            TextAlign::Center,
+                            crisp,
+                        );
+                        self.widgets.push(HitItem {
+                            rect: pause_r,
+                            action: WidgetAction::TimerTogglePause,
+                        });
+                    }
+                    // Progress hairline inside timer card
+                    let ratio = if self.pomo_total_secs > 0 {
+                        1.0 - (self.pomo_remaining_secs as f32 / self.pomo_total_secs as f32)
+                    } else {
+                        0.0
+                    };
+                    r.fill_rounded_rect(
+                        cx + pad_x + 12.0,
+                        body_y + 42.0,
+                        row_w - 24.0,
+                        4.0,
+                        2.0,
+                        Rgba::new(1.0, 1.0, 1.0, 0.12),
+                    );
+                    if ratio > 0.005 {
+                        r.fill_rounded_rect(
+                            cx + pad_x + 12.0,
+                            body_y + 42.0,
+                            (row_w - 24.0) * ratio.clamp(0.0, 1.0),
+                            4.0,
+                            2.0,
+                            accent,
+                        );
+                    }
+
+                    // Caffeine quick duration bar below Pomodoro
+                    let cy_caf = body_y + 64.0;
+                    r.fill_rounded_rect(
+                        cx + pad_x,
+                        cy_caf,
+                        row_w,
+                        34.0,
+                        10.0,
+                        Rgba::new(1.0, 1.0, 1.0, 0.06),
+                    );
+                    let caf_amber = Rgba::u8(251, 191, 36, 1.0);
+                    draw_caffeine_icon(
+                        r,
+                        cx + pad_x + 15.0,
+                        cy_caf + 17.0,
+                        if self.caffeine_active {
+                            caf_amber
+                        } else {
+                            Rgba::new(1.0, 1.0, 1.0, 0.72)
+                        },
+                    );
+                    r.draw_text(
+                        tr.caffeine_label,
+                        cx + pad_x + 28.0,
+                        cy_caf,
+                        120.0,
+                        34.0,
+                        family,
+                        10.8 * fscale,
+                        600,
+                        Rgba::new(1.0, 1.0, 1.0, 0.90),
+                        TextAlign::Left,
+                        crisp,
+                    );
+                    let opts: [(u32, &str); 4] = [
+                        (0, tr.caffeine_off),
+                        (30, "30m"),
+                        (60, "1h"),
+                        (u32::MAX, "∞"),
+                    ];
+                    let mut ox = cx + pad_x + row_w - 196.0;
+                    for (mins, olbl) in opts {
+                        let or = RectF {
+                            x: ox,
+                            y: cy_caf + 6.0,
+                            w: 44.0,
+                            h: 22.0,
+                        };
+                        let ohov = or.contains(self.mouse_x, self.mouse_y);
+                        let is_on = if mins == 0 {
+                            !self.caffeine_active
+                        } else if mins == u32::MAX {
+                            self.caffeine_active && self.caffeine_until.is_none()
+                        } else {
+                            self.caffeine_active && self.caffeine_until.is_some()
+                        };
+                        r.fill_rounded_rect(
+                            or.x,
+                            or.y,
+                            or.w,
+                            or.h,
+                            8.0,
+                            if is_on && mins > 0 {
+                                caf_amber.with_alpha(0.28)
+                            } else if is_on {
+                                Rgba::new(1.0, 1.0, 1.0, 0.16)
+                            } else {
+                                Rgba::new(1.0, 1.0, 1.0, if ohov { 0.14 } else { 0.06 })
+                            },
+                        );
+                        r.draw_text(
+                            olbl,
+                            or.x,
+                            or.y,
+                            or.w,
+                            or.h,
+                            family,
+                            9.8 * fscale,
+                            600,
+                            if is_on && mins > 0 {
+                                caf_amber
+                            } else {
+                                Rgba::new(1.0, 1.0, 1.0, 0.88)
+                            },
+                            TextAlign::Center,
+                            crisp,
+                        );
+                        self.widgets.push(HitItem {
+                            rect: or,
+                            action: WidgetAction::SetCaffeineMins(mins),
+                        });
+                        ox += 48.0;
+                    }
+                }
+                4 => {
+                    // Tab 4: Quick Sticky Notes
                     let add_w = 48.0;
                     let inp_r = RectF {
                         x: cx + pad_x,
@@ -5166,7 +6037,7 @@ impl UiState {
                         },
                     );
                     let inp_txt = if foc {
-                        format!("{}|", self.edit_buffer)
+                        format!("{}{}|", self.edit_buffer, self.ime_comp)
                     } else if self.note_draft.is_empty() {
                         tr.notes_ph.to_string()
                     } else {
@@ -5392,7 +6263,13 @@ impl UiState {
             let row_h = 30.0;
             let row_gap = 4.0;
 
-            let total_h = (self.audio_devices.len().max(1) as f32) * (row_h + row_gap) - row_gap;
+            let mixer_h = if !self.app_audio_sessions.is_empty() {
+                24.0 + self.app_audio_sessions.len() as f32 * 28.0
+            } else {
+                0.0
+            };
+            let total_h =
+                (self.audio_devices.len().max(1) as f32) * (row_h + row_gap) - row_gap + mixer_h;
             self.picker_max_scroll = (total_h - list_h).max(0.0);
             self.picker_scroll_y = self.picker_scroll_y.clamp(0.0, self.picker_max_scroll);
 
@@ -5483,6 +6360,137 @@ impl UiState {
                         });
                     }
                     ry += row_h + row_gap;
+                }
+                // Per-App Volume Mixer (IAudioSessionManager2 + ISimpleAudioVolume)
+                if !self.app_audio_sessions.is_empty() {
+                    ry += 4.0;
+                    if ry + 16.0 > list_y && ry < list_y + list_h {
+                        r.draw_text(
+                            tr.mixer_title,
+                            cx + pad_x + 2.0,
+                            ry,
+                            row_w,
+                            16.0,
+                            family,
+                            9.4 * fscale,
+                            700,
+                            Rgba::new(1.0, 1.0, 1.0, 0.54),
+                            TextAlign::Left,
+                            crisp,
+                        );
+                    }
+                    ry += 20.0;
+                    let apps = self.app_audio_sessions.clone();
+                    for app in apps {
+                        let arow = RectF {
+                            x: cx + pad_x,
+                            y: ry,
+                            w: row_w,
+                            h: 24.0,
+                        };
+                        if arow.y + arow.h > list_y && arow.y < list_y + list_h {
+                            r.fill_rounded_rect(
+                                arow.x,
+                                arow.y,
+                                arow.w,
+                                arow.h,
+                                8.0,
+                                Rgba::new(1.0, 1.0, 1.0, 0.065),
+                            );
+                            let m_btn = RectF {
+                                x: arow.x + 2.0,
+                                y: arow.y + 2.0,
+                                w: 22.0,
+                                h: 20.0,
+                            };
+                            draw_volume_icon(
+                                r,
+                                m_btn.x + 11.0,
+                                m_btn.y + 10.0,
+                                app.muted || app.level == 0,
+                                if app.muted {
+                                    Rgba::u8(248, 113, 113, 0.92)
+                                } else {
+                                    accent
+                                },
+                            );
+                            self.widgets.push(HitItem {
+                                rect: m_btn,
+                                action: WidgetAction::ToggleAppMute(app.pid),
+                            });
+                            r.draw_text(
+                                &app.name,
+                                arow.x + 26.0,
+                                arow.y,
+                                108.0,
+                                arow.h,
+                                family,
+                                10.4 * fscale,
+                                600,
+                                Rgba::new(1.0, 1.0, 1.0, 0.92),
+                                TextAlign::Left,
+                                crisp,
+                            );
+                            let sl_r = RectF {
+                                x: arow.x + 140.0,
+                                y: arow.y + 4.0,
+                                w: (arow.w - 184.0).max(60.0),
+                                h: 16.0,
+                            };
+                            let fill_ratio = if app.muted {
+                                0.0
+                            } else {
+                                (app.level as f32 / 100.0).clamp(0.0, 1.0)
+                            };
+                            r.fill_rounded_rect(
+                                sl_r.x,
+                                sl_r.y + 6.0,
+                                sl_r.w,
+                                4.0,
+                                2.0,
+                                Rgba::new(1.0, 1.0, 1.0, 0.16),
+                            );
+                            if fill_ratio > 0.01 {
+                                r.fill_rounded_rect(
+                                    sl_r.x,
+                                    sl_r.y + 6.0,
+                                    sl_r.w * fill_ratio,
+                                    4.0,
+                                    2.0,
+                                    accent,
+                                );
+                            }
+                            r.fill_circle(
+                                sl_r.x + sl_r.w * fill_ratio,
+                                sl_r.y + 8.0,
+                                4.5,
+                                Rgba::new(1.0, 1.0, 1.0, 0.96),
+                            );
+                            self.widgets.push(HitItem {
+                                rect: sl_r,
+                                action: WidgetAction::DragSlider {
+                                    id: SliderId::AppVolume(app.pid),
+                                    min: 0.0,
+                                    max: 100.0,
+                                },
+                            });
+                            let pct = format!("{}%", if app.muted { 0 } else { app.level });
+                            r.draw_text(
+                                &pct,
+                                sl_r.x + sl_r.w + 6.0,
+                                arow.y,
+                                34.0,
+                                arow.h,
+                                family,
+                                9.8 * fscale,
+                                600,
+                                Rgba::new(1.0, 1.0, 1.0, 0.72),
+                                TextAlign::Right,
+                                crisp,
+                            );
+                        }
+                        ry += 28.0;
+                    }
                 }
             }
             r.pop_rect_clip();
@@ -6991,7 +7999,7 @@ impl UiState {
         r.fill_rounded_rect(f1.x, f1.y, f1.w, f1.h, 8.0, Rgba::new(0.0, 0.0, 0.0, if f1_foc { 0.42 } else { 0.28 }));
         r.draw_rounded_rect(f1.x, f1.y, f1.w, f1.h, 8.0, 1.0, if f1_foc { accent } else { Rgba::new(1.0, 1.0, 1.0, 0.16) });
         let f1_val = if f1_foc {
-            format!("{}|", self.edit_buffer)
+            format!("{}{}|", self.edit_buffer, self.ime_comp)
         } else if self.qa_draft_name.is_empty() {
             ph_name.to_string()
         } else {
@@ -7007,7 +8015,7 @@ impl UiState {
         r.fill_rounded_rect(f2.x, f2.y, f2.w, f2.h, 8.0, Rgba::new(0.0, 0.0, 0.0, if f2_foc { 0.42 } else { 0.28 }));
         r.draw_rounded_rect(f2.x, f2.y, f2.w, f2.h, 8.0, 1.0, if f2_foc { accent } else { Rgba::new(1.0, 1.0, 1.0, 0.16) });
         let f2_val = if f2_foc {
-            format!("{}|", self.edit_buffer)
+            format!("{}{}|", self.edit_buffer, self.ime_comp)
         } else if self.qa_draft_target.is_empty() {
             ph_target.to_string()
         } else {
@@ -8782,7 +9790,9 @@ impl UiState {
         }
 
         let query = if self.focused_field == Some(FieldId::FontSearch) {
-            self.edit_buffer.trim().to_lowercase()
+            format!("{}{}", self.edit_buffer, self.ime_comp)
+                .trim()
+                .to_lowercase()
         } else {
             self.font_search.trim().to_lowercase()
         };
@@ -8916,7 +9926,7 @@ impl UiState {
             Rgba::new(1.0, 1.0, 1.0, 0.58),
         );
         let display_q = if s_foc {
-            format!("{}|", self.edit_buffer)
+            format!("{}{}|", self.edit_buffer, self.ime_comp)
         } else if self.font_search.is_empty() {
             tr.font_search_ph.to_string()
         } else {
@@ -9512,9 +10522,9 @@ impl UiState {
             .is_multiple_of(2);
         let text = if focused {
             if blink {
-                format!("{}|", self.edit_buffer)
+                format!("{}{}|", self.edit_buffer, self.ime_comp)
             } else {
-                self.edit_buffer.clone()
+                format!("{}{}", self.edit_buffer, self.ime_comp)
             }
         } else {
             self.read_field_text(field)

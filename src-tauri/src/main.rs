@@ -21,6 +21,7 @@ use services::fonts::{self, FontController};
 use services::lyrics::{self, LyricsController};
 use services::media::{self, MediaCommand, MediaController};
 use services::notifications::{self, NotifWake, NotificationController};
+use services::sounds::{self, SystemSound};
 use services::system::{self, SystemController};
 use services::tools;
 use services::weather::{self, WeatherController};
@@ -38,10 +39,10 @@ use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, HMONITOR, MONITORINFO,
     MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY,
 };
-use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+use windows::Win32::System::Ole::OleInitialize;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemInformation::GetLocalTime;
-use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId, INFINITE};
+use windows::Win32::System::Threading::INFINITE;
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::HiDpi::{
@@ -51,10 +52,17 @@ use windows::Win32::UI::HiDpi::{
 use windows::Win32::UI::Input::{
     RegisterRawInputDevices, RAWINPUTDEVICE, RIDEV_INPUTSINK,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, SetFocus};
+use windows::Win32::UI::Input::Ime::{
+    ImmGetCompositionStringW, ImmGetContext, ImmNotifyIME, ImmReleaseContext, CPS_CANCEL,
+    GCS_COMPSTR, GCS_RESULTSTR, HIMC, IME_COMPOSITION_STRING, NI_COMPOSITIONSTR,
+};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, GetKeyState, ReleaseCapture, SetActiveWindow, SetCapture, SetFocus,
+    VK_CAPITAL, VK_ESCAPE, VK_LBUTTON,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos,
-    GetForegroundWindow, GetSystemMetrics, GetWindowLongW, GetWindowRect, GetWindowThreadProcessId,
+    GetSystemMetrics, GetWindowLongW, GetWindowRect,
     KillTimer, LoadCursorW, LoadIconW, MsgWaitForMultipleObjectsEx, PeekMessageW, PostMessageW,
     PostQuitMessage, RegisterClassExW, SetForegroundWindow, SetTimer, SetWindowDisplayAffinity,
     SetWindowLongW, SetWindowPos, ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW,
@@ -65,7 +73,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_CAPTURECHANGED, WM_CHAR, WM_COMMAND, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_INPUT,
     WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_POWERBROADCAST,
     WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW, WS_EX_ACCEPTFILES, WS_EX_APPWINDOW, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
     WS_EX_TRANSPARENT, WS_POPUP,
 };
 
@@ -81,6 +89,13 @@ const WM_APP_WEATHER: u32 = WM_APP + 10;
 const WM_APP_FONT: u32 = WM_APP + 11;
 const WM_DROPFILES_MSG: u32 = 0x0233;
 const WM_CLIPBOARDUPDATE_MSG: u32 = 0x031D;
+const WM_MOUSEACTIVATE_MSG: u32 = 0x0021;
+const WM_IME_STARTCOMPOSITION_MSG: u32 = 0x010D;
+const WM_IME_ENDCOMPOSITION_MSG: u32 = 0x010E;
+const WM_IME_COMPOSITION_MSG: u32 = 0x010F;
+const WM_IME_SETCONTEXT_MSG: u32 = 0x0281;
+const MA_ACTIVATE: isize = 1;
+const MA_NOACTIVATE: isize = 3;
 
 const TIMER_CLOCK_ID: usize = 1;
 const TIMER_STUDIO_HW_ID: usize = 2;
@@ -90,6 +105,7 @@ const TIMER_FULLSCREEN_ID: usize = 5;
 const TIMER_FALLBACK_HIT_ID: usize = 6;
 const TIMER_RAM_TRIM_ID: usize = 7;
 const TIMER_WEATHER_ID: usize = 8;
+const TIMER_COLOR_PICKER_ID: usize = 9;
 
 #[derive(Default)]
 struct DragState {
@@ -130,7 +146,11 @@ struct AppContext {
     pending_gpu_trim: bool,
     pending_font_reload: bool,
     pending_font_delete: Option<String>,
+    pending_drag_out: Option<Vec<String>>,
     last_default_audio_name: Option<String>,
+    low_battery_warned: bool,
+    last_caps_lock: bool,
+    picker_wait_release: bool,
     _tray: TrayIcon,
     visible: bool,
     hidden_by_fullscreen: bool,
@@ -249,9 +269,12 @@ fn sync_timers(ctx: &mut AppContext) {
             // Immediately release transient Cleaner/App-Picker buffers & schedule 2s GPU/RAM trim!
             ctx.cleaner_ctrl.release_transient_buffers();
             ctx.ui.cleaner.snapshot.processes.clear();
+            ctx.ui.cleaner.snapshot.processes.shrink_to_fit();
             ctx.ui.cleaner.snapshot.startups.clear();
+            ctx.ui.cleaner.snapshot.startups.shrink_to_fit();
             ctx.ui.cleaner.snapshot.installed_apps.clear();
-            let _ = SetTimer(ctx.hwnd, TIMER_STARTUP_TRIM_ID, 2_000, None);
+            ctx.ui.cleaner.snapshot.installed_apps.shrink_to_fit();
+            let _ = SetTimer(ctx.hwnd, TIMER_STARTUP_TRIM_ID, 1_500, None);
         }
 
         // 2b. Pause system.rs RAM polling (INFINITE kernel sleep) whenever Island is hidden
@@ -535,33 +558,39 @@ fn set_click_through(hwnd: HWND, ignore: bool) {
     }
 }
 
+fn read_ime_string(himc: HIMC, index: IME_COMPOSITION_STRING) -> String {
+    unsafe {
+        let bytes = ImmGetCompositionStringW(himc, index, None, 0);
+        if bytes <= 0 {
+            return String::new();
+        }
+        let len_u16 = (bytes as usize) / 2;
+        let mut buf = vec![0u16; len_u16];
+        let written = ImmGetCompositionStringW(
+            himc,
+            index,
+            Some(buf.as_mut_ptr() as *mut std::ffi::c_void),
+            bytes as u32,
+        );
+        if written <= 0 {
+            return String::new();
+        }
+        let actual_u16 = ((written as usize) / 2).min(buf.len());
+        String::from_utf16_lossy(&buf[..actual_u16])
+    }
+}
+
 fn set_window_focusable(hwnd: HWND, focusable: bool) {
     unsafe {
-        let ex = GetWindowLongW(hwnd, GWL_EXSTYLE);
-        let cleaned = (ex & !(WS_EX_APPWINDOW.0 as i32))
-            | (WS_EX_TOOLWINDOW.0 as i32)
-            | (WS_EX_NOREDIRECTIONBITMAP.0 as i32)
-            | (WS_EX_ACCEPTFILES.0 as i32);
-        let next = if focusable {
-            cleaned & !((WS_EX_NOACTIVATE.0 as i32) | (WS_EX_TRANSPARENT.0 as i32) | (WS_EX_LAYERED.0 as i32))
-        } else {
-            cleaned | (WS_EX_NOACTIVATE.0 as i32)
-        };
-        SetWindowLongW(hwnd, GWL_EXSTYLE, next);
         if focusable {
-            let fg = GetForegroundWindow();
-            let fg_tid = if !fg.0.is_null() {
-                GetWindowThreadProcessId(fg, None)
-            } else {
-                0
-            };
-            let cur_tid = GetCurrentThreadId();
-            let attached = fg_tid != 0 && fg_tid != cur_tid
-                && AttachThreadInput(cur_tid, fg_tid, true).as_bool();
             let _ = SetForegroundWindow(hwnd);
+            let _ = SetActiveWindow(hwnd);
             let _ = SetFocus(hwnd);
-            if attached {
-                let _ = AttachThreadInput(cur_tid, fg_tid, false);
+        } else {
+            let himc = ImmGetContext(hwnd);
+            if !himc.is_invalid() {
+                let _ = ImmNotifyIME(himc, NI_COMPOSITIONSTR, CPS_CANCEL, 0);
+                let _ = ImmReleaseContext(hwnd, himc);
             }
         }
     }
@@ -841,6 +870,7 @@ fn apply_effects(ctx: &mut AppContext, effects: Vec<UiEffect>) {
                     *g = devs.clone();
                 }
                 ctx.ui.audio_devices = devs;
+                ctx.ui.app_audio_sessions = audio::list_app_audio_sessions();
             }
             UiEffect::SetAudioOutputDevice(id) => {
                 let hwnd_raw = ctx.hwnd.0 as isize;
@@ -1016,6 +1046,29 @@ fn apply_effects(ctx: &mut AppContext, effects: Vec<UiEffect>) {
             UiEffect::CopyFileToClipboard(path) => {
                 let _ = tools::write_clipboard_file_drop(ctx.hwnd, &path);
             }
+            UiEffect::StartFileDragOut(paths) => {
+                ctx.pending_drag_out = Some(paths);
+            }
+            UiEffect::SetAppVolume(pid, lvl) => {
+                let _ = audio::set_app_session_volume(pid, lvl);
+            }
+            UiEffect::ToggleAppMute(pid) => {
+                let _ = audio::toggle_app_session_mute(pid);
+            }
+            UiEffect::SetCaffeine(active) => {
+                tools::set_caffeine_mode(active);
+            }
+            UiEffect::PlaySound(snd) => {
+                sounds::play_system_sound(snd);
+            }
+            UiEffect::SetColorPickerActive(active) => unsafe {
+                if active {
+                    ctx.picker_wait_release = true;
+                    let _ = SetTimer(ctx.hwnd, TIMER_COLOR_PICKER_ID, 50, None);
+                } else {
+                    let _ = KillTimer(ctx.hwnd, TIMER_COLOR_PICKER_ID);
+                }
+            },
         }
     }
 }
@@ -1037,6 +1090,17 @@ unsafe extern "system" fn wnd_proc(
         WM_INPUT => {
             with_ctx(|ctx| {
                 ctx.last_raw_input_at = Instant::now();
+                let caps_now = unsafe { (GetKeyState(VK_CAPITAL.0 as i32) & 1) != 0 };
+                if caps_now != ctx.last_caps_lock {
+                    ctx.last_caps_lock = caps_now;
+                    let tr = core::i18n::tr(core::i18n::Lang::from_code(&ctx.ui.config.language));
+                    let (title, color) = if caps_now {
+                        (tr.dev_caps_on, "#38bdf8")
+                    } else {
+                        (tr.dev_caps_off, "#94a3b8")
+                    };
+                    ctx.ui.push_device_banner("Quanamic", title, "CAPS LOCK", color);
+                }
                 evaluate_hover_from_cursor(ctx, false);
                 if ctx.hover_guard_ms == 16 {
                     set_hover_guard_ms(ctx, 350);
@@ -1084,6 +1148,23 @@ unsafe extern "system" fn wnd_proc(
                 apply_effects(ctx, eff);
             });
             LRESULT(0)
+        }
+        WM_MOUSEACTIVATE_MSG => {
+            let mut want_activate = false;
+            with_ctx(|ctx| {
+                let mut pt = POINT::default();
+                if GetCursorPos(&mut pt).is_ok() {
+                    let scale = (ctx.dpi as f64 / 96.0).max(1.0);
+                    let lx = ((pt.x - ctx.win_rect.left) as f64 / scale) as f32;
+                    let ly = ((pt.y - ctx.win_rect.top) as f64 / scale) as f32;
+                    want_activate = ctx.ui.is_focus_field_at(lx, ly);
+                }
+            });
+            LRESULT(if want_activate {
+                MA_ACTIVATE
+            } else {
+                MA_NOACTIVATE
+            })
         }
         WM_LBUTTONDOWN => {
             let _ = SetCapture(hwnd);
@@ -1178,6 +1259,38 @@ unsafe extern "system" fn wnd_proc(
             });
             LRESULT(0)
         }
+        WM_IME_SETCONTEXT_MSG => {
+            // Hide the legacy white Windows IME floating composition box
+            let filtered = LPARAM(lparam.0 & !(0x8000_0000u32 as isize));
+            DefWindowProcW(hwnd, msg, wparam, filtered)
+        }
+        WM_IME_STARTCOMPOSITION_MSG => LRESULT(0),
+        WM_IME_COMPOSITION_MSG => {
+            let flags = lparam.0 as u32;
+            let himc = ImmGetContext(hwnd);
+            if !himc.is_invalid() {
+                if (flags & GCS_RESULTSTR.0) != 0 {
+                    let committed = read_ime_string(himc, GCS_RESULTSTR);
+                    with_ctx(|ctx| {
+                        ctx.ui.on_ime_commit(&committed);
+                    });
+                }
+                if (flags & GCS_COMPSTR.0) != 0 {
+                    let comp = read_ime_string(himc, GCS_COMPSTR);
+                    with_ctx(|ctx| {
+                        ctx.ui.set_ime_comp(comp);
+                    });
+                }
+                let _ = ImmReleaseContext(hwnd, himc);
+            }
+            LRESULT(0)
+        }
+        WM_IME_ENDCOMPOSITION_MSG => {
+            with_ctx(|ctx| {
+                ctx.ui.set_ime_comp(String::new());
+            });
+            LRESULT(0)
+        }
         WM_CHAR => {
             if let Some(ch) = char::from_u32(wparam.0 as u32) {
                 with_ctx(|ctx| {
@@ -1253,6 +1366,7 @@ unsafe extern "system" fn wnd_proc(
                                     dev_name,
                                     "#38bdf8",
                                 );
+                                sounds::play_system_sound(SystemSound::Connect);
                             }
                         }
                         ctx.last_default_audio_name = Some(dev_name.clone());
@@ -1331,6 +1445,9 @@ unsafe extern "system" fn wnd_proc(
             let paths = tools::extract_dropped_paths(windows::Win32::UI::Shell::HDROP(
                 wparam.0 as *mut _,
             ));
+            if !paths.is_empty() {
+                sounds::play_system_sound(SystemSound::Drop);
+            }
             with_ctx(|ctx| {
                 ctx.ui.on_files_dropped(paths);
             });
@@ -1373,6 +1490,23 @@ unsafe extern "system" fn wnd_proc(
                             &format!("{battery_percent}%"),
                             color,
                         );
+                        if is_charging {
+                            sounds::play_system_sound(SystemSound::Charge);
+                        }
+                    }
+                    if has_battery && !is_charging && battery_percent <= 20 && !ctx.low_battery_warned {
+                        ctx.low_battery_warned = true;
+                        let tr = core::i18n::tr(core::i18n::Lang::from_code(
+                            &ctx.ui.config.language,
+                        ));
+                        ctx.ui.push_device_banner(
+                            "Quanamic",
+                            tr.dev_low_battery,
+                            &format!("{battery_percent}%"),
+                            "#f87171",
+                        );
+                    } else if is_charging || battery_percent > 25 {
+                        ctx.low_battery_warned = false;
                     }
                     if ctx.ui.config.show_battery
                         && (ctx.ui.stats.has_battery != has_battery
@@ -1442,6 +1576,40 @@ unsafe extern "system" fn wnd_proc(
                     );
                 } else if wparam.0 == TIMER_FULLSCREEN_ID {
                     check_fullscreen_state(ctx);
+                } else if wparam.0 == TIMER_COLOR_PICKER_ID {
+                    if !ctx.ui.color_picker_active {
+                        let _ = KillTimer(ctx.hwnd, TIMER_COLOR_PICKER_ID);
+                    } else {
+                        let esc_down = (GetAsyncKeyState(VK_ESCAPE.0 as i32) as u16 & 0x8000) != 0;
+                        let lbtn_down = (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000) != 0;
+                        if esc_down {
+                            ctx.ui.color_picker_active = false;
+                            ctx.ui.color_sample = None;
+                            ctx.ui.dirty = true;
+                            let _ = KillTimer(ctx.hwnd, TIMER_COLOR_PICKER_ID);
+                        } else if ctx.picker_wait_release {
+                            if !lbtn_down {
+                                ctx.picker_wait_release = false;
+                            }
+                            if let Some(sample) = tools::sample_screen_color_at_cursor() {
+                                ctx.ui.color_sample = Some(sample);
+                                ctx.ui.dirty = true;
+                            }
+                        } else if lbtn_down {
+                            if let Some(sample) = tools::sample_screen_color_at_cursor() {
+                                let _ = tools::write_clipboard_text(ctx.hwnd, &sample.hex);
+                                ctx.ui.on_clipboard_text(sample.hex.clone());
+                                sounds::play_system_sound(SystemSound::Pick);
+                            }
+                            ctx.ui.color_picker_active = false;
+                            ctx.ui.color_sample = None;
+                            ctx.ui.dirty = true;
+                            let _ = KillTimer(ctx.hwnd, TIMER_COLOR_PICKER_ID);
+                        } else if let Some(sample) = tools::sample_screen_color_at_cursor() {
+                            ctx.ui.color_sample = Some(sample);
+                            ctx.ui.dirty = true;
+                        }
+                    }
                 } else if wparam.0 == TIMER_FALLBACK_HIT_ID {
                     // Hybrid in-game / Admin-window hover guard:
                     // If WM_INPUT is actively delivering events (normal desktop), stay relaxed at 120ms.
@@ -1605,7 +1773,7 @@ unsafe extern "system" fn wnd_proc(
 fn main() {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let _ = OleInitialize(None);
     }
 
     let mut initial_cfg = config::load_config();
@@ -1634,7 +1802,7 @@ fn main() {
     }
 
     let ex_style =
-        WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+        WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_ACCEPTFILES;
     let hwnd = unsafe {
         CreateWindowExW(
             ex_style,
@@ -1695,7 +1863,16 @@ fn main() {
             dwFlags: RIDEV_INPUTSINK,
             hwndTarget: hwnd,
         };
-        let _ = RegisterRawInputDevices(&[rid], std::mem::size_of::<RAWINPUTDEVICE>() as u32);
+        let rid_kbd = RAWINPUTDEVICE {
+            usUsagePage: 0x01,
+            usUsage: 0x06, // Generic Keyboard (for 0%-CPU Caps Lock HUD)
+            dwFlags: RIDEV_INPUTSINK,
+            hwndTarget: hwnd,
+        };
+        let _ = RegisterRawInputDevices(
+            &[rid, rid_kbd],
+            std::mem::size_of::<RAWINPUTDEVICE>() as u32,
+        );
     }
 
     // Event-driven foreground window hook (<1ms fullscreen auto-hide & taskbar topmost!)
@@ -1791,7 +1968,11 @@ fn main() {
             pending_gpu_trim: false,
             pending_font_reload: false,
             pending_font_delete: None,
+            pending_drag_out: None,
             last_default_audio_name: None,
+            low_battery_warned: false,
+            last_caps_lock: unsafe { (GetKeyState(VK_CAPITAL.0 as i32) & 1) != 0 },
+            picker_wait_release: false,
             _tray: tray_icon,
             visible: true,
             hidden_by_fullscreen: false,
@@ -1920,6 +2101,22 @@ fn main() {
                 }
             }
         });
+
+        let mut drag_out_paths: Option<Vec<String>> = None;
+        APP_CTX.with(|cell| {
+            if let Some(ctx) = cell.borrow_mut().as_mut() {
+                if let Some(paths) = ctx.pending_drag_out.take() {
+                    drag_out_paths = Some(paths);
+                }
+            }
+        });
+        if let Some(paths) = drag_out_paths {
+            let dropped = tools::start_file_drag_out(&paths);
+            if dropped {
+                sounds::play_system_sound(SystemSound::Drop);
+            }
+            continue 'main_loop;
+        }
 
         unsafe {
             match wait_us {

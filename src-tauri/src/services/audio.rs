@@ -9,9 +9,10 @@ use windows::Win32::Media::Audio::Endpoints::{
     IAudioEndpointVolume, IAudioEndpointVolumeCallback, IAudioEndpointVolumeCallback_Impl,
 };
 use windows::Win32::Media::Audio::{
-    eCommunications, eConsole, eMultimedia, eRender, EDataFlow, ERole, IMMDevice,
-    IMMDeviceCollection, IMMDeviceEnumerator, IMMNotificationClient, IMMNotificationClient_Impl,
-    MMDeviceEnumerator, AUDIO_VOLUME_NOTIFICATION_DATA, DEVICE_STATE, DEVICE_STATE_ACTIVE,
+    eCommunications, eConsole, eMultimedia, eRender, EDataFlow, ERole, IAudioSessionControl2,
+    IAudioSessionManager2, IMMDevice, IMMDeviceCollection, IMMDeviceEnumerator,
+    IMMNotificationClient, IMMNotificationClient_Impl, ISimpleAudioVolume, MMDeviceEnumerator,
+    AUDIO_VOLUME_NOTIFICATION_DATA, DEVICE_STATE, DEVICE_STATE_ACTIVE,
 };
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_ALL, COINIT_MULTITHREADED, STGM_READ,
@@ -48,6 +49,14 @@ pub struct AudioDevice {
     pub name: String,
     pub is_default: bool,
     pub is_headphone: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppAudioSession {
+    pub pid: u32,
+    pub name: String,
+    pub level: u32,
+    pub muted: bool,
 }
 
 #[repr(C)]
@@ -365,6 +374,192 @@ pub fn toggle_mute() -> Result<VolumeState, String> {
             muted: !muted,
         })
     })
+}
+
+fn friendly_pid_name(pid: u32) -> Option<String> {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+        PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut buf = [0u16; 260];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(
+            h,
+            PROCESS_NAME_WIN32,
+            PWSTR(buf.as_mut_ptr()),
+            &mut len,
+        )
+        .is_ok();
+        let _ = CloseHandle(h);
+        if !ok || len == 0 {
+            return None;
+        }
+        let full = String::from_utf16_lossy(&buf[..len as usize]);
+        let stem = full
+            .rsplit('\\')
+            .next()
+            .unwrap_or(&full)
+            .trim_end_matches(".exe")
+            .trim_end_matches(".EXE");
+        if stem.is_empty() {
+            return None;
+        }
+        let lower = stem.to_ascii_lowercase();
+        let pretty = match lower.as_str() {
+            "browser" | "coccoc" => "Cốc Cốc".to_string(),
+            "chrome" => "Chrome".to_string(),
+            "msedge" => "Edge".to_string(),
+            "spotify" => "Spotify".to_string(),
+            "discord" => "Discord".to_string(),
+            "firefox" => "Firefox".to_string(),
+            "brave" => "Brave".to_string(),
+            "vlc" => "VLC".to_string(),
+            _ => {
+                let mut cs = stem.chars();
+                match cs.next() {
+                    Some(c) => format!("{}{}", c.to_uppercase(), cs.as_str()),
+                    None => stem.to_string(),
+                }
+            }
+        };
+        Some(pretty)
+    }
+}
+
+/// On-demand enumeration of per-app audio sessions on the default output device (0% idle CPU).
+pub fn list_app_audio_sessions() -> Vec<AppAudioSession> {
+    let mut out = Vec::new();
+    let mut seen_pids = std::collections::HashSet::new();
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let Ok(enumerator): Result<IMMDeviceEnumerator, _> =
+            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
+        else {
+            return out;
+        };
+        let Ok(dev) = enumerator.GetDefaultAudioEndpoint(eRender, eMultimedia) else {
+            return out;
+        };
+        let Ok(mgr) = dev.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) else {
+            return out;
+        };
+        let Ok(sess_enum) = mgr.GetSessionEnumerator() else {
+            return out;
+        };
+        let count = sess_enum.GetCount().unwrap_or(0);
+        for i in 0..count {
+            let Ok(ctrl) = sess_enum.GetSession(i) else {
+                continue;
+            };
+            let Ok(ctrl2): Result<IAudioSessionControl2, _> = ctrl.cast() else {
+                continue;
+            };
+            if ctrl2.IsSystemSoundsSession() == windows::Win32::Foundation::S_OK {
+                continue;
+            }
+            let pid = ctrl2.GetProcessId().unwrap_or(0);
+            if pid == 0 || pid == std::process::id() || !seen_pids.insert(pid) {
+                continue;
+            }
+            let Ok(vol): Result<ISimpleAudioVolume, _> = ctrl.cast() else {
+                continue;
+            };
+            let scalar = vol.GetMasterVolume().unwrap_or(1.0);
+            let muted = vol.GetMute().map(|b| b.as_bool()).unwrap_or(false);
+            let name = friendly_pid_name(pid).unwrap_or_else(|| format!("App #{pid}"));
+            out.push(AppAudioSession {
+                pid,
+                name,
+                level: (scalar * 100.0).round().clamp(0.0, 100.0) as u32,
+                muted,
+            });
+            if out.len() >= 6 {
+                break;
+            }
+        }
+    }
+    out
+}
+
+pub fn set_app_session_volume(target_pid: u32, level: u32) -> bool {
+    let scalar = (level.min(100) as f32) / 100.0;
+    let mut updated = false;
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let Ok(enumerator): Result<IMMDeviceEnumerator, _> =
+            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
+        else {
+            return false;
+        };
+        let Ok(dev) = enumerator.GetDefaultAudioEndpoint(eRender, eMultimedia) else {
+            return false;
+        };
+        let Ok(mgr) = dev.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) else {
+            return false;
+        };
+        let Ok(sess_enum) = mgr.GetSessionEnumerator() else {
+            return false;
+        };
+        let count = sess_enum.GetCount().unwrap_or(0);
+        for i in 0..count {
+            let Ok(ctrl) = sess_enum.GetSession(i) else {
+                continue;
+            };
+            let Ok(ctrl2): Result<IAudioSessionControl2, _> = ctrl.cast() else {
+                continue;
+            };
+            if ctrl2.GetProcessId().unwrap_or(0) == target_pid {
+                if let Ok(vol) = ctrl.cast::<ISimpleAudioVolume>() {
+                    if vol.SetMasterVolume(scalar, &APP_AUDIO_CTX_GUID).is_ok() {
+                        updated = true;
+                    }
+                }
+            }
+        }
+    }
+    updated
+}
+
+pub fn toggle_app_session_mute(target_pid: u32) -> bool {
+    let mut updated = false;
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let Ok(enumerator): Result<IMMDeviceEnumerator, _> =
+            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
+        else {
+            return false;
+        };
+        let Ok(dev) = enumerator.GetDefaultAudioEndpoint(eRender, eMultimedia) else {
+            return false;
+        };
+        let Ok(mgr) = dev.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) else {
+            return false;
+        };
+        let Ok(sess_enum) = mgr.GetSessionEnumerator() else {
+            return false;
+        };
+        let count = sess_enum.GetCount().unwrap_or(0);
+        for i in 0..count {
+            let Ok(ctrl) = sess_enum.GetSession(i) else {
+                continue;
+            };
+            let Ok(ctrl2): Result<IAudioSessionControl2, _> = ctrl.cast() else {
+                continue;
+            };
+            if ctrl2.GetProcessId().unwrap_or(0) == target_pid {
+                if let Ok(vol) = ctrl.cast::<ISimpleAudioVolume>() {
+                    let cur = vol.GetMute().map(|b| b.as_bool()).unwrap_or(false);
+                    if vol.SetMute(!cur, &APP_AUDIO_CTX_GUID).is_ok() {
+                        updated = true;
+                    }
+                }
+            }
+        }
+    }
+    updated
 }
 
 /// Starts a 100% event-driven Core Audio volume & device monitor (ZERO periodic polling, 0.00% idle CPU).

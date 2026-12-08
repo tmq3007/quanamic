@@ -35,4 +35,4 @@ Preferences, pinned Quick Launch shortcuts, Quick Notes, and aggregate cleaner h
 
 ## 5. Contact
 For questions or security reports, please open an issue at:
-https://github.com/tmq3007/quandamic/issues
+https://github.com/tmq3007/quanamic/issues

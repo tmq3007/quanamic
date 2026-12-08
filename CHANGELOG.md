@@ -1,6 +1,6 @@
 # Changelog
 
-All notable changes to **Quanamic** (`github.com/tmq3007/quandamic`) are documented in this file.
+All notable changes to **Quanamic** (`github.com/tmq3007/quanamic`) are documented in this file.
 
 ## [1.0.0] — 2026-12-08
 

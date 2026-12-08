@@ -1465,7 +1465,7 @@ impl NativeRenderer {
         if let Some(fmt) = self.format_cache.get(&key) {
             return Some(fmt.clone());
         }
-        if self.format_cache.len() > 64 {
+        if self.format_cache.len() > 32 {
             self.format_cache.clear();
         }
 

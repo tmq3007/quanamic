@@ -159,6 +159,28 @@ pub fn draw_note_icon(r: &NativeRenderer, cx: f32, cy: f32, color: Rgba) {
     r.draw_line(cx - 2.4, cy + 1.4, cx + 1.2, cy + 1.4, 1.2, color.with_alpha(0.82));
 }
 
+pub fn draw_caffeine_icon(r: &NativeRenderer, cx: f32, cy: f32, color: Rgba) {
+    // Minimalist geometric coffee cup + handle + steam wisps
+    r.draw_rounded_rect(cx - 4.6, cy - 1.4, 7.6, 6.2, 1.8, 1.45, color);
+    r.draw_rounded_rect(cx + 3.0, cy - 0.2, 2.6, 3.6, 1.2, 1.35, color);
+    r.draw_line(cx - 2.2, cy - 3.2, cx - 2.2, cy - 5.2, 1.2, color.with_alpha(0.85));
+    r.draw_line(cx + 0.6, cy - 3.2, cx + 0.6, cy - 5.4, 1.2, color.with_alpha(0.85));
+}
+
+pub fn draw_timer_icon(r: &NativeRenderer, cx: f32, cy: f32, color: Rgba) {
+    r.draw_circle(cx, cy + 0.6, 4.6, 1.45, color);
+    r.draw_line(cx - 1.8, cy - 5.2, cx + 1.8, cy - 5.2, 1.4, color);
+    r.draw_line(cx, cy + 0.6, cx, cy - 1.8, 1.4, color);
+    r.draw_line(cx, cy + 0.6, cx + 2.2, cy + 1.8, 1.35, color);
+}
+
+pub fn draw_eyedropper_icon(r: &NativeRenderer, cx: f32, cy: f32, color: Rgba) {
+    r.draw_line(cx - 4.2, cy + 4.2, cx + 2.6, cy - 2.6, 1.6, color);
+    r.draw_line(cx + 0.8, cy - 4.0, cx + 4.0, cy - 0.8, 1.5, color);
+    r.fill_circle(cx + 3.2, cy - 3.2, 1.8, color);
+    r.fill_circle(cx - 4.4, cy + 4.4, 1.1, color);
+}
+
 pub fn draw_ram_icon(r: &NativeRenderer, cx: f32, cy: f32, s: f32, color: Rgba) {
     let w = 9.4 * s;
     let h = 6.8 * s;

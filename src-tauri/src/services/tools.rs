@@ -1,13 +1,31 @@
 use std::fs;
 use std::path::Path;
-use windows::Win32::Foundation::{HANDLE, HGLOBAL, HWND, POINT};
+use windows::core::{implement, Error, Result as WinResult};
+use windows::Win32::Foundation::{
+    BOOL, DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, DRAGDROP_S_USEDEFAULTCURSORS, DV_E_FORMATETC,
+    E_NOTIMPL, HANDLE, HGLOBAL, HWND, POINT, S_FALSE, S_OK,
+};
+use windows::Win32::Graphics::Gdi::{GetDC, GetPixel, ReleaseDC};
+use windows::Win32::System::Com::{
+    IAdviseSink, IDataObject, IDataObject_Impl, IEnumFORMATETC, IEnumSTATDATA, DVASPECT_CONTENT,
+    FORMATETC, STGMEDIUM, STGMEDIUM_0, TYMED_HGLOBAL,
+};
 use windows::Win32::System::DataExchange::{
     AddClipboardFormatListener, CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard,
     SetClipboardData,
 };
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+use windows::Win32::System::Ole::{
+    DoDragDrop, IDropSource, IDropSource_Impl, DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_LINK,
+};
+use windows::Win32::System::Power::{
+    SetThreadExecutionState, ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED,
+};
+use windows::Win32::System::SystemServices::{MK_LBUTTON, MODIFIERKEYS_FLAGS};
 use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, DROPFILES, HDROP};
-use windows::Win32::UI::WindowsAndMessaging::{ChangeWindowMessageFilterEx, MSGFLT_ALLOW};
+use windows::Win32::UI::WindowsAndMessaging::{
+    ChangeWindowMessageFilterEx, GetCursorPos, MSGFLT_ALLOW,
+};
 
 const CF_UNICODETEXT: u32 = 13;
 const CF_HDROP: u32 = 15;
@@ -294,6 +312,246 @@ pub fn write_clipboard_file_drop(hwnd: HWND, path: &str) -> bool {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct ColorSample {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+    pub hex: String,
+    pub rgb: String,
+    /// 9x9 screen pixels around cursor packed as 0xRRGGBB for Direct2D loupe preview.
+    pub grid: [u32; 81],
+}
+
+pub fn format_hex_rgb(r: u8, g: u8, b: u8) -> (String, String) {
+    (
+        format!("#{r:02X}{g:02X}{b:02X}"),
+        format!("rgb({r}, {g}, {b})"),
+    )
+}
+
+/// Samples a 9x9 pixel neighborhood around the cursor and releases the screen HDC immediately.
+pub fn sample_screen_color_at_cursor() -> Option<ColorSample> {
+    unsafe {
+        let mut pt = POINT::default();
+        if GetCursorPos(&mut pt).is_err() {
+            return None;
+        }
+        let hdc = GetDC(HWND::default());
+        if hdc.is_invalid() {
+            return None;
+        }
+        let mut grid = [0u32; 81];
+        for dy in -4..=4i32 {
+            for dx in -4..=4i32 {
+                let c = GetPixel(hdc, pt.x + dx, pt.y + dy).0;
+                let r = (c & 0xFF) as u32;
+                let g = ((c >> 8) & 0xFF) as u32;
+                let b = ((c >> 16) & 0xFF) as u32;
+                grid[((dy + 4) * 9 + (dx + 4)) as usize] = (r << 16) | (g << 8) | b;
+            }
+        }
+        let _ = ReleaseDC(HWND::default(), hdc);
+        let center = grid[40];
+        let r = ((center >> 16) & 0xFF) as u8;
+        let g = ((center >> 8) & 0xFF) as u8;
+        let b = (center & 0xFF) as u8;
+        let (hex, rgb) = format_hex_rgb(r, g, b);
+        Some(ColorSample {
+            r,
+            g,
+            b,
+            hex,
+            rgb,
+            grid,
+        })
+    }
+}
+
+/// Toggles Windows Caffeine mode via a single kernel syscall (`SetThreadExecutionState`).
+/// 0.00% CPU, 0 bytes RAM!
+pub fn set_caffeine_mode(active: bool) {
+    unsafe {
+        let flags = if active {
+            ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED
+        } else {
+            ES_CONTINUOUS
+        };
+        let _ = SetThreadExecutionState(flags);
+    }
+}
+
+fn build_hdrop_global(paths: &[String]) -> Option<HGLOBAL> {
+    if paths.is_empty() {
+        return None;
+    }
+    let mut wide: Vec<u16> = Vec::new();
+    for p in paths {
+        let trimmed = p.trim();
+        if !trimmed.is_empty() {
+            wide.extend(trimmed.encode_utf16());
+            wide.push(0);
+        }
+    }
+    if wide.is_empty() {
+        return None;
+    }
+    wide.push(0); // final double-null terminator
+    let header_sz = std::mem::size_of::<DROPFILES>();
+    let total_bytes = header_sz + wide.len() * std::mem::size_of::<u16>();
+    unsafe {
+        let hmem = GlobalAlloc(GMEM_MOVEABLE, total_bytes).ok()?;
+        let ptr = GlobalLock(hmem) as *mut u8;
+        if ptr.is_null() {
+            return None;
+        }
+        let df = DROPFILES {
+            pFiles: header_sz as u32,
+            pt: POINT { x: 0, y: 0 },
+            fNC: false.into(),
+            fWide: true.into(),
+        };
+        std::ptr::write(ptr as *mut DROPFILES, df);
+        std::ptr::copy_nonoverlapping(
+            wide.as_ptr(),
+            ptr.add(header_sz) as *mut u16,
+            wide.len(),
+        );
+        let _ = GlobalUnlock(hmem);
+        Some(hmem)
+    }
+}
+
+#[implement(IDropSource)]
+struct ShelfDropSource;
+
+impl IDropSource_Impl for ShelfDropSource_Impl {
+    fn QueryContinueDrag(&self, fescapepressed: BOOL, grfkeystate: MODIFIERKEYS_FLAGS) -> windows::core::HRESULT {
+        if fescapepressed.as_bool() {
+            DRAGDROP_S_CANCEL
+        } else if (grfkeystate.0 & MK_LBUTTON.0) == 0 {
+            DRAGDROP_S_DROP
+        } else {
+            S_OK
+        }
+    }
+
+    fn GiveFeedback(&self, _dweffect: DROPEFFECT) -> windows::core::HRESULT {
+        DRAGDROP_S_USEDEFAULTCURSORS
+    }
+}
+
+#[implement(IDataObject)]
+struct ShelfDataObject {
+    paths: Vec<String>,
+}
+
+impl ShelfDataObject {
+    fn matches_hdrop(fmt: *const FORMATETC) -> bool {
+        if fmt.is_null() {
+            return false;
+        }
+        unsafe {
+            let f = &*fmt;
+            f.cfFormat == CF_HDROP as u16
+                && (f.tymed & (TYMED_HGLOBAL.0 as u32)) != 0
+                && f.dwAspect == DVASPECT_CONTENT.0
+        }
+    }
+}
+
+impl IDataObject_Impl for ShelfDataObject_Impl {
+    fn GetData(&self, pformatetcin: *const FORMATETC) -> WinResult<STGMEDIUM> {
+        if !ShelfDataObject::matches_hdrop(pformatetcin) {
+            return Err(Error::from(DV_E_FORMATETC));
+        }
+        let hmem = build_hdrop_global(&self.paths).ok_or_else(|| Error::from(DV_E_FORMATETC))?;
+        Ok(STGMEDIUM {
+            tymed: TYMED_HGLOBAL.0 as u32,
+            u: STGMEDIUM_0 { hGlobal: hmem },
+            pUnkForRelease: std::mem::ManuallyDrop::new(None),
+        })
+    }
+
+    fn GetDataHere(&self, _pformatetcin: *const FORMATETC, _pmedium: *mut STGMEDIUM) -> WinResult<()> {
+        Err(Error::from(E_NOTIMPL))
+    }
+
+    fn QueryGetData(&self, pformatetcin: *const FORMATETC) -> windows::core::HRESULT {
+        if ShelfDataObject::matches_hdrop(pformatetcin) {
+            S_OK
+        } else {
+            DV_E_FORMATETC
+        }
+    }
+
+    fn GetCanonicalFormatEtc(
+        &self,
+        _pformatectin: *const FORMATETC,
+        pformatetcout: *mut FORMATETC,
+    ) -> windows::core::HRESULT {
+        if !pformatetcout.is_null() {
+            unsafe {
+                (*pformatetcout).ptd = std::ptr::null_mut();
+            }
+        }
+        S_FALSE
+    }
+
+    fn SetData(
+        &self,
+        _pformatetc: *const FORMATETC,
+        _pmedium: *const STGMEDIUM,
+        _frelease: BOOL,
+    ) -> WinResult<()> {
+        Err(Error::from(E_NOTIMPL))
+    }
+
+    fn EnumFormatEtc(&self, _dwdirection: u32) -> WinResult<IEnumFORMATETC> {
+        Err(Error::from(E_NOTIMPL))
+    }
+
+    fn DAdvise(
+        &self,
+        _pformatetc: *const FORMATETC,
+        _advf: u32,
+        _padvsink: Option<&IAdviseSink>,
+    ) -> WinResult<u32> {
+        Err(Error::from(E_NOTIMPL))
+    }
+
+    fn DUnadvise(&self, _dwconnection: u32) -> WinResult<()> {
+        Err(Error::from(E_NOTIMPL))
+    }
+
+    fn EnumDAdvise(&self) -> WinResult<IEnumSTATDATA> {
+        Err(Error::from(E_NOTIMPL))
+    }
+}
+
+/// Initiates native Windows OLE Drag-Out (`DoDragDrop` + `CF_HDROP`) for 1 or multiple files
+/// so the user can drop directly into Zalo, Discord, Chrome, or Explorer.
+pub fn start_file_drag_out(paths: &[String]) -> bool {
+    if paths.is_empty() {
+        return false;
+    }
+    let data_obj: IDataObject = ShelfDataObject {
+        paths: paths.to_vec(),
+    }
+    .into();
+    let drop_src: IDropSource = ShelfDropSource.into();
+    let mut effect = DROPEFFECT(0);
+    unsafe {
+        let hr = DoDragDrop(
+            &data_obj,
+            &drop_src,
+            DROPEFFECT_COPY | DROPEFFECT_LINK,
+            &mut effect,
+        );
+        hr == DRAGDROP_S_DROP
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -329,5 +587,12 @@ mod tests {
         shelf.remove_at(0);
         assert_eq!(shelf.items.len(), 1);
         assert_eq!(shelf.items[0].name, "photo.png");
+    }
+
+    #[test]
+    fn unit_color_picker_hex_rgb_format() {
+        let (hex, rgb) = format_hex_rgb(56, 189, 248);
+        assert_eq!(hex, "#38BDF8");
+        assert_eq!(rgb, "rgb(56, 189, 248)");
     }
 }

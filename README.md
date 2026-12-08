@@ -5,8 +5,8 @@
 **Native Liquid Glass Dynamic Island & Productivity Hub for Windows 10 / 11**
 
 [![Rust](https://img.shields.io/badge/Rust-Native%20Win32-orange?style=flat-square&logo=rust)](https://www.rust-lang.org/)
-[![Platform](https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-0078D6?style=flat-square&logo=windows)](https://github.com/tmq3007/quandamic)
-[![Binary Size](https://img.shields.io/badge/Binary-~1.06%20MB-34d399?style=flat-square)](#performance-budget)
+[![Platform](https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-0078D6?style=flat-square&logo=windows)](https://github.com/tmq3007/quanamic)
+[![Binary Size](https://img.shields.io/badge/Binary-~916%20KB-34d399?style=flat-square)](#performance-budget)
 [![Idle CPU](https://img.shields.io/badge/Idle%20CPU-0.0%25-38bdf8?style=flat-square)](#performance-budget)
 [![RAM](https://img.shields.io/badge/RAM-~11--13%20MB-a78bfa?style=flat-square)](#performance-budget)
 [![License](https://img.shields.io/badge/License-GPL--3.0-blue?style=flat-square)](LICENSE)
@@ -54,7 +54,7 @@
 
 | Metric | Target / Measured |
 |---|---|
-| **Standalone Binary (`quanamic.exe`)** | `~1.06 MB` (`opt-level = "s"`, LTO, stripped) |
+| **Standalone Binary (`quanamic.exe`)** | `~916 KB` (`opt-level = "z"`, LTO, stripped) |
 | **Idle CPU Usage** | `0.0%` (demand-driven `MsgWaitForMultipleObjectsEx(INFINITE)`) |
 | **Working Set RAM** | `~11–13 MB` (zero per-frame Direct2D allocations, idle DXGI/working-set trim) |
 | **Third-Party Dependencies** | Strictly `serde`, `serde_json`, `windows-core`, `windows` |
@@ -88,7 +88,7 @@ src-tauri/src/
 # Run unit, integration & security tests
 cargo test --manifest-path src-tauri/Cargo.toml
 
-# Build optimized standalone release executable (~1.06 MB)
+# Build optimized standalone release executable (~916 KB)
 cargo build --release --manifest-path src-tauri/Cargo.toml
 
 # Output binary:
@@ -105,5 +105,5 @@ Quanamic is **local-first** with zero telemetry, zero analytics, and zero accoun
 
 ## Author & License
 
-- **Author:** **tmq3007** (`tmq3007@gmail.com`) — [github.com/tmq3007/quandamic](https://github.com/tmq3007/quandamic)
+- **Author:** **tmq3007** (`tmq3007@gmail.com`) — [github.com/tmq3007/quanamic](https://github.com/tmq3007/quanamic)
 - **License:** [GNU General Public License v3.0](LICENSE)
