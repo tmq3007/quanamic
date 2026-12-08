@@ -1,4 +1,5 @@
 // Quanamic — Event-Driven Windows Background Services
+pub mod airclip;
 pub mod audio;
 pub mod fonts;
 pub mod lyrics;

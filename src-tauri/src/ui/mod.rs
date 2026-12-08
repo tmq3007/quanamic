@@ -9,6 +9,7 @@ use crate::core::config::{AppConfig, QuickApp};
 use crate::core::i18n::{self, Lang};
 use crate::core::perf::HardwareProfile;
 use crate::graphics::renderer::{DecodedArt, NativeRenderer, Rgba, TextAlign};
+use crate::services::airclip::QrMatrix;
 use crate::services::audio::{AppAudioSession, AudioDevice, VolumeState};
 use crate::services::lyrics::{LyricStatus, TrackLyrics};
 use crate::services::media::{MediaCommand, MediaInfo};
@@ -112,7 +113,6 @@ pub enum WidgetAction {
     ShelfClear,
     ClipboardCopy(String),
     ClipboardRemove(usize),
-    ClipboardClear,
     ToggleAppMute(u32),
     ToggleCaffeine,
     SetCaffeineMins(u32),
@@ -121,6 +121,7 @@ pub enum WidgetAction {
     TimerReset,
     StartColorPicker,
     CancelColorPicker,
+    ToggleAirClip,
     NoteAdd,
     NoteRemove(usize),
     LaunchQuickApp(String),
@@ -252,6 +253,8 @@ pub enum UiEffect {
     SetCaffeine(bool),
     PlaySound(SystemSound),
     SetColorPickerActive(bool),
+    ToggleAirClip(bool),
+    SyncAirClipShelf,
 }
 
 pub struct CleanerUiState {
@@ -381,7 +384,7 @@ pub struct UiState {
     pub settings_open: bool,
     pub audio_picker_open: bool,
     pub quick_launcher_open: bool,
-    pub drawer_tab: u8, // 0 = Apps, 1 = File Shelf, 2 = Clipboard, 3 = Timer, 4 = Notes
+    pub drawer_tab: u8, // 0 = Apps, 1 = Share (Shelf + Clip + QR), 2 = Timer, 3 = Notes
     pub shelf: FileShelf,
     pub clipboard: ClipboardHistory,
     pub clip_copied_flash: Option<(String, Instant)>,
@@ -394,6 +397,10 @@ pub struct UiState {
     pub pomo_last_tick: Instant,
     pub color_picker_active: bool,
     pub color_sample: Option<ColorSample>,
+    pub airclip_running: bool,
+    pub airclip_url: String,
+    pub airclip_pin: String,
+    pub airclip_qr: Option<QrMatrix>,
     pub quick_editor_open: bool,
     pub quick_editor_tab: u8, // 0 = My Apps, 1 = Pick Installed App, 2 = Add Web Link
     pub qa_draft_name: String,
@@ -523,6 +530,10 @@ impl UiState {
             pomo_last_tick: Instant::now(),
             color_picker_active: false,
             color_sample: None,
+            airclip_running: false,
+            airclip_url: String::new(),
+            airclip_pin: String::new(),
+            airclip_qr: None,
             quick_editor_open: false,
             quick_editor_tab: 1,
             qa_draft_name: String::new(),
@@ -717,7 +728,7 @@ impl UiState {
     }
 
     pub fn on_clipboard_text(&mut self, text: String) {
-        if self.clipboard.push(text) && self.quick_launcher_open && self.drawer_tab == 2 {
+        if self.clipboard.push(text) && self.quick_launcher_open && self.drawer_tab == 1 {
             self.dirty = true;
         }
     }
@@ -858,16 +869,20 @@ impl UiState {
             } else if self.quick_launcher_open {
                 match self.drawer_tab {
                     1 => {
-                        let rows = self.shelf.items.len().clamp(1, 4) as f32;
-                        34.0 + rows * 32.0 + 10.0
-                    }
-                    2 => {
-                        let rows = self.clipboard.items.len().clamp(1, 5) as f32;
+                        let air_h = if self.airclip_running { 90.0 } else { 0.0 };
                         let picker_h = if self.color_picker_active { 74.0 } else { 0.0 };
-                        34.0 + picker_h + rows * 28.0 + 10.0
+                        let f_rows = self.shelf.items.len().min(3) as f32;
+                        let c_rows = self.clipboard.items.len().min(4) as f32;
+                        let body_h = if f_rows == 0.0 && c_rows == 0.0 {
+                            30.0
+                        } else {
+                            let sep = if f_rows > 0.0 && c_rows > 0.0 { 8.0 } else { 0.0 };
+                            f_rows * 32.0 + sep + c_rows * 28.0
+                        };
+                        34.0 + air_h + picker_h + body_h + 10.0
                     }
-                    3 => 136.0,
-                    4 => {
+                    2 => 136.0,
+                    3 => {
                         let rows = self.config.sticky_notes.len().clamp(1, 4) as f32;
                         68.0 + rows * 26.0 + 10.0
                     }
@@ -1541,12 +1556,12 @@ impl UiState {
                     }
                 }
                 WidgetAction::SetDrawerTab(tab) => {
-                    self.drawer_tab = tab.min(4);
-                    if self.drawer_tab != 4 && self.focused_field == Some(FieldId::StickyNoteInput) {
+                    self.drawer_tab = tab.min(3);
+                    if self.drawer_tab != 3 && self.focused_field == Some(FieldId::StickyNoteInput) {
                         self.focused_field = None;
                         effects.push(UiEffect::SetFocusable(false));
                     }
-                    if self.drawer_tab != 2 && self.color_picker_active {
+                    if self.drawer_tab != 1 && self.color_picker_active {
                         self.color_picker_active = false;
                         self.color_sample = None;
                         effects.push(UiEffect::SetColorPickerActive(false));
@@ -1570,9 +1585,12 @@ impl UiState {
                 }
                 WidgetAction::ShelfRemove(idx) => {
                     self.shelf.remove_at(idx);
+                    effects.push(UiEffect::SyncAirClipShelf);
                 }
                 WidgetAction::ShelfClear => {
                     self.shelf.clear();
+                    self.clipboard.clear();
+                    effects.push(UiEffect::SyncAirClipShelf);
                 }
                 WidgetAction::ClipboardCopy(text) => {
                     self.clip_copied_flash = Some((
@@ -1584,9 +1602,6 @@ impl UiState {
                 }
                 WidgetAction::ClipboardRemove(idx) => {
                     self.clipboard.remove_at(idx);
-                }
-                WidgetAction::ClipboardClear => {
-                    self.clipboard.clear();
                 }
                 WidgetAction::ToggleAppMute(pid) => {
                     if let Some(s) = self.app_audio_sessions.iter_mut().find(|a| a.pid == pid) {
@@ -1638,6 +1653,15 @@ impl UiState {
                     self.color_picker_active = false;
                     self.color_sample = None;
                     effects.push(UiEffect::SetColorPickerActive(false));
+                }
+                WidgetAction::ToggleAirClip => {
+                    let next = !self.airclip_running;
+                    if next {
+                        self.quick_launcher_open = true;
+                        self.audio_picker_open = false;
+                        self.drawer_tab = 1;
+                    }
+                    effects.push(UiEffect::ToggleAirClip(next));
                 }
                 WidgetAction::NoteAdd => {
                     if self.focused_field == Some(FieldId::StickyNoteInput) {
@@ -4413,43 +4437,55 @@ impl UiState {
             });
         }
 
-        // Liquid Glass PC Boost, Audio Output Switcher & Settings Gear buttons (top-right)
+        // Liquid Glass top-right action cluster (Caffeine, AirClip QR, Drawer, PC Boost, Audio, Settings)
+        let btn_s = 26.0;
+        let btn_step = 30.0;
         let gear_rect = RectF {
-            x: cx + cw - pad_x - 27.0,
+            x: cx + cw - pad_x - btn_s,
             y: art_y - 2.0,
-            w: 27.0,
-            h: 27.0,
+            w: btn_s,
+            h: btn_s,
         };
         let out_rect = RectF {
-            x: gear_rect.x - 33.0,
+            x: gear_rect.x - btn_step,
             y: art_y - 2.0,
-            w: 27.0,
-            h: 27.0,
+            w: btn_s,
+            h: btn_s,
         };
         let boost_rect = RectF {
-            x: out_rect.x - 33.0,
+            x: out_rect.x - btn_step,
             y: art_y - 2.0,
-            w: 27.0,
-            h: 27.0,
+            w: btn_s,
+            h: btn_s,
         };
         let apps_rect = RectF {
-            x: boost_rect.x - 33.0,
+            x: boost_rect.x - btn_step,
             y: art_y - 2.0,
-            w: 27.0,
-            h: 27.0,
+            w: btn_s,
+            h: btn_s,
+        };
+        let air_rect = RectF {
+            x: apps_rect.x - btn_step,
+            y: art_y - 2.0,
+            w: btn_s,
+            h: btn_s,
         };
         let caf_rect = RectF {
-            x: apps_rect.x - 33.0,
+            x: air_rect.x - btn_step,
             y: art_y - 2.0,
-            w: 27.0,
-            h: 27.0,
+            w: btn_s,
+            h: btn_s,
         };
+        let mut hover_tip: Option<(&str, RectF)> = None;
         let caf_hov = caf_rect.contains(self.mouse_x, self.mouse_y);
+        if caf_hov {
+            hover_tip = Some((tr.tip_caffeine, caf_rect));
+        }
         let caf_amber = Rgba::u8(251, 191, 36, 1.0);
         r.draw_glass_circle_btn(
-            caf_rect.x + 13.5,
-            caf_rect.y + 13.5,
-            13.5,
+            caf_rect.x + btn_s * 0.5,
+            caf_rect.y + btn_s * 0.5,
+            btn_s * 0.5,
             caf_hov,
             self.caffeine_active,
             false,
@@ -4457,8 +4493,8 @@ impl UiState {
         );
         draw_caffeine_icon(
             r,
-            caf_rect.x + 13.5,
-            caf_rect.y + 13.5,
+            caf_rect.x + btn_s * 0.5,
+            caf_rect.y + btn_s * 0.5,
             if self.caffeine_active {
                 caf_amber
             } else {
@@ -4469,7 +4505,38 @@ impl UiState {
             rect: caf_rect,
             action: WidgetAction::ToggleCaffeine,
         });
+        let air_hov = air_rect.contains(self.mouse_x, self.mouse_y);
+        if air_hov {
+            hover_tip = Some((tr.tip_airclip, air_rect));
+        }
+        let air_green = Rgba::u8(52, 211, 153, 1.0);
+        r.draw_glass_circle_btn(
+            air_rect.x + btn_s * 0.5,
+            air_rect.y + btn_s * 0.5,
+            btn_s * 0.5,
+            air_hov,
+            self.airclip_running,
+            false,
+            air_green,
+        );
+        draw_airclip_icon(
+            r,
+            air_rect.x + btn_s * 0.5,
+            air_rect.y + btn_s * 0.5,
+            if self.airclip_running {
+                air_green
+            } else {
+                Rgba::new(1.0, 1.0, 1.0, 0.92)
+            },
+        );
+        self.widgets.push(HitItem {
+            rect: air_rect,
+            action: WidgetAction::ToggleAirClip,
+        });
         let apps_hov = apps_rect.contains(self.mouse_x, self.mouse_y);
+        if apps_hov {
+            hover_tip = Some((tr.tip_drawer, apps_rect));
+        }
         r.draw_glass_circle_btn(
             apps_rect.x + 13.5,
             apps_rect.y + 13.5,
@@ -4493,6 +4560,9 @@ impl UiState {
             action: WidgetAction::ToggleQuickLauncher,
         });
         let boost_hov = boost_rect.contains(self.mouse_x, self.mouse_y);
+        if boost_hov {
+            hover_tip = Some((tr.tip_boost, boost_rect));
+        }
         let ram_high = self.stats.ram_percent >= 80;
         let boost_active = self.cleaner.snapshot.boosting || ram_high;
         r.draw_glass_circle_btn(
@@ -4521,6 +4591,9 @@ impl UiState {
             action: WidgetAction::PcBoost,
         });
         let out_hov = out_rect.contains(self.mouse_x, self.mouse_y);
+        if out_hov {
+            hover_tip = Some((tr.tip_audio, out_rect));
+        }
         let active_is_hp = self
             .audio_devices
             .iter()
@@ -4552,6 +4625,9 @@ impl UiState {
         });
 
         let gear_hov = gear_rect.contains(self.mouse_x, self.mouse_y);
+        if gear_hov {
+            hover_tip = Some((tr.tip_studio, gear_rect));
+        }
         r.draw_glass_circle_btn(
             gear_rect.x + 13.5,
             gear_rect.y + 13.5,
@@ -5038,18 +5114,17 @@ impl UiState {
                 Rgba::new(1.0, 1.0, 1.0, 0.16),
             );
 
-            // Compact 5-tab switcher header: Apps | Shelf | Clip | Timer | Notes
+            // Compact 4-tab switcher header: Apps | Share (Shelf+Clip) | Timer | Notes
             let tab_y = picker_top + 4.0;
             let mut tx_tab = cx + pad_x;
-            let tab_defs: [(u8, &str); 5] = [
+            let tab_defs: [(u8, &str); 4] = [
                 (0, "Apps"),
-                (1, "Shelf"),
-                (2, "Clip"),
-                (3, "Timer"),
-                (4, "Notes"),
+                (1, "Share"),
+                (2, "Timer"),
+                (3, "Notes"),
             ];
             for (tid, tlbl) in tab_defs {
-                let tw = (r.measure_text_width(tlbl, family, 9.2 * fscale, 600) + 23.0).max(48.0);
+                let tw = (r.measure_text_width(tlbl, family, 9.2 * fscale, 600) + 23.0).max(50.0);
                 let tr_tab = RectF {
                     x: tx_tab,
                     y: tab_y,
@@ -5091,8 +5166,7 @@ impl UiState {
                 match tid {
                     0 => draw_apps_icon(r, ic_x, ic_y, ic_col),
                     1 => draw_shelf_icon(r, ic_x, ic_y, ic_col),
-                    2 => draw_clipboard_icon(r, ic_x, ic_y, ic_col),
-                    3 => draw_timer_icon(r, ic_x, ic_y, ic_col),
+                    2 => draw_timer_icon(r, ic_x, ic_y, ic_col),
                     _ => draw_note_icon(r, ic_x, ic_y, ic_col),
                 }
                 r.draw_text(
@@ -5149,77 +5223,9 @@ impl UiState {
                     rect: edit_btn,
                     action: WidgetAction::OpenQuickEditor,
                 });
-            } else if self.drawer_tab == 1 && !self.shelf.items.is_empty() {
-                let clr_w = 42.0;
-                let clr_btn = RectF {
-                    x: cx + cw - pad_x - clr_w,
-                    y: tab_y + 1.0,
-                    w: clr_w,
-                    h: 18.0,
-                };
-                let chov = clr_btn.contains(self.mouse_x, self.mouse_y);
-                r.fill_rounded_rect(
-                    clr_btn.x,
-                    clr_btn.y,
-                    clr_btn.w,
-                    clr_btn.h,
-                    7.0,
-                    Rgba::u8(248, 113, 113, if chov { 0.28 } else { 0.14 }),
-                );
-                r.draw_text(
-                    tr.shelf_clear,
-                    clr_btn.x,
-                    clr_btn.y,
-                    clr_btn.w,
-                    clr_btn.h,
-                    family,
-                    9.0 * fscale,
-                    600,
-                    Rgba::u8(252, 165, 165, 0.96),
-                    TextAlign::Center,
-                    crisp,
-                );
-                self.widgets.push(HitItem {
-                    rect: clr_btn,
-                    action: WidgetAction::ShelfClear,
-                });
-
-                let drag_all_w = 54.0;
-                let da_btn = RectF {
-                    x: clr_btn.x - drag_all_w - 4.0,
-                    y: tab_y + 1.0,
-                    w: drag_all_w,
-                    h: 18.0,
-                };
-                let dhov = da_btn.contains(self.mouse_x, self.mouse_y);
-                r.fill_rounded_rect(
-                    da_btn.x,
-                    da_btn.y,
-                    da_btn.w,
-                    da_btn.h,
-                    7.0,
-                    accent.with_alpha(if dhov { 0.32 } else { 0.20 }),
-                );
-                r.draw_text(
-                    tr.shelf_drag_all,
-                    da_btn.x,
-                    da_btn.y,
-                    da_btn.w,
-                    da_btn.h,
-                    family,
-                    8.8 * fscale,
-                    600,
-                    Rgba::new(0.88, 0.96, 1.0, 0.96),
-                    TextAlign::Center,
-                    crisp,
-                );
-                self.widgets.push(HitItem {
-                    rect: da_btn,
-                    action: WidgetAction::ShelfDragAll,
-                });
-            } else if self.drawer_tab == 2 {
+            } else if self.drawer_tab == 1 {
                 let mut right_x = cx + cw - pad_x;
-                if !self.clipboard.items.is_empty() {
+                if !self.shelf.items.is_empty() || !self.clipboard.items.is_empty() {
                     let clr_w = 42.0;
                     right_x -= clr_w;
                     let clr_btn = RectF {
@@ -5238,7 +5244,7 @@ impl UiState {
                         Rgba::u8(248, 113, 113, if chov { 0.28 } else { 0.14 }),
                     );
                     r.draw_text(
-                        tr.clip_clear,
+                        tr.shelf_clear,
                         clr_btn.x,
                         clr_btn.y,
                         clr_btn.w,
@@ -5252,12 +5258,50 @@ impl UiState {
                     );
                     self.widgets.push(HitItem {
                         rect: clr_btn,
-                        action: WidgetAction::ClipboardClear,
+                        action: WidgetAction::ShelfClear,
                     });
                     right_x -= 4.0;
                 }
+                if !self.shelf.items.is_empty() {
+                    let drag_all_w = 48.0;
+                    right_x -= drag_all_w;
+                    let da_btn = RectF {
+                        x: right_x,
+                        y: tab_y + 1.0,
+                        w: drag_all_w,
+                        h: 18.0,
+                    };
+                    let dhov = da_btn.contains(self.mouse_x, self.mouse_y);
+                    r.fill_rounded_rect(
+                        da_btn.x,
+                        da_btn.y,
+                        da_btn.w,
+                        da_btn.h,
+                        7.0,
+                        accent.with_alpha(if dhov { 0.32 } else { 0.20 }),
+                    );
+                    r.draw_text(
+                        tr.shelf_drag_all,
+                        da_btn.x,
+                        da_btn.y,
+                        da_btn.w,
+                        da_btn.h,
+                        family,
+                        8.8 * fscale,
+                        600,
+                        Rgba::new(0.88, 0.96, 1.0, 0.96),
+                        TextAlign::Center,
+                        crisp,
+                    );
+                    self.widgets.push(HitItem {
+                        rect: da_btn,
+                        action: WidgetAction::ShelfDragAll,
+                    });
+                    right_x -= 4.0;
+                }
+
                 // Instant Pixel Color Picker button
-                let cp_w = 22.0;
+                let cp_w = 20.0;
                 right_x -= cp_w;
                 let cp_btn = RectF {
                     x: right_x,
@@ -5266,6 +5310,9 @@ impl UiState {
                     h: 18.0,
                 };
                 let cphov = cp_btn.contains(self.mouse_x, self.mouse_y);
+                if cphov {
+                    hover_tip = Some((tr.tip_color_picker, cp_btn));
+                }
                 r.fill_rounded_rect(
                     cp_btn.x,
                     cp_btn.y,
@@ -5296,6 +5343,70 @@ impl UiState {
                         WidgetAction::StartColorPicker
                     },
                 });
+                right_x -= 4.0;
+
+                // Explicit Share toggle pill — only shares pinned Shelf + Clip when ON!
+                let sh_lbl = if self.airclip_running {
+                    tr.shelf_sharing
+                } else {
+                    tr.shelf_share
+                };
+                let sh_w = (r.measure_text_width(sh_lbl, family, 8.8 * fscale, 600) + 22.0)
+                    .clamp(54.0, 86.0);
+                right_x -= sh_w;
+                let sh_btn = RectF {
+                    x: right_x,
+                    y: tab_y + 1.0,
+                    w: sh_w,
+                    h: 18.0,
+                };
+                let shov = sh_btn.contains(self.mouse_x, self.mouse_y);
+                if shov {
+                    hover_tip = Some((tr.tip_airclip, sh_btn));
+                }
+                r.fill_rounded_rect(
+                    sh_btn.x,
+                    sh_btn.y,
+                    sh_btn.w,
+                    sh_btn.h,
+                    7.0,
+                    if self.airclip_running {
+                        Rgba::u8(52, 211, 153, if shov { 0.38 } else { 0.26 })
+                    } else {
+                        Rgba::new(1.0, 1.0, 1.0, if shov { 0.20 } else { 0.11 })
+                    },
+                );
+                draw_airclip_icon(
+                    r,
+                    sh_btn.x + 10.0,
+                    sh_btn.y + sh_btn.h * 0.5,
+                    if self.airclip_running {
+                        Rgba::u8(167, 243, 208, 1.0)
+                    } else {
+                        Rgba::new(1.0, 1.0, 1.0, 0.88)
+                    },
+                );
+                r.draw_text(
+                    sh_lbl,
+                    sh_btn.x + 17.0,
+                    sh_btn.y,
+                    sh_btn.w - 20.0,
+                    sh_btn.h,
+                    family,
+                    8.8 * fscale,
+                    600,
+                    if self.airclip_running {
+                        Rgba::u8(167, 243, 208, 1.0)
+                    } else {
+                        Rgba::new(1.0, 1.0, 1.0, 0.92)
+                    },
+                    TextAlign::Center,
+                    crisp,
+                );
+                self.widgets.push(HitItem {
+                    rect: sh_btn,
+                    action: WidgetAction::ToggleAirClip,
+                });
             }
 
             let body_y = picker_top + 28.0;
@@ -5303,12 +5414,166 @@ impl UiState {
 
             match self.drawer_tab {
                 1 => {
-                    // Tab 1: File Drop Shelf
-                    if self.shelf.items.is_empty() {
+                    // Tab 1: Unified File Drop Shelf + On-Demand AirClip Share (QR)
+                    let mut shelf_top = body_y;
+                    if self.airclip_running {
+                        let ac_r = RectF {
+                            x: cx + pad_x,
+                            y: shelf_top,
+                            w: row_w,
+                            h: 84.0,
+                        };
+                        r.fill_rounded_rect(
+                            ac_r.x,
+                            ac_r.y,
+                            ac_r.w,
+                            ac_r.h,
+                            10.0,
+                            Rgba::u8(52, 211, 153, 0.11),
+                        );
+                        r.draw_rounded_rect(
+                            ac_r.x,
+                            ac_r.y,
+                            ac_r.w,
+                            ac_r.h,
+                            10.0,
+                            1.0,
+                            Rgba::u8(52, 211, 153, 0.32),
+                        );
+
+                        // Scannable QR Code (29×29 V3-L + white quiet zone for instant iPhone Camera lock)
+                        let qr_box = 74.0;
+                        let qr_x = (ac_r.x + 5.0).round();
+                        let qr_y = (ac_r.y + 5.0).round();
+                        r.fill_rounded_rect(
+                            qr_x,
+                            qr_y,
+                            qr_box,
+                            qr_box,
+                            6.0,
+                            Rgba::new(1.0, 1.0, 1.0, 1.0),
+                        );
+                        if let Some(ref qr) = self.airclip_qr {
+                            let pad_q = 5.0;
+                            let cell = (qr_box - pad_q * 2.0) / (qr.size as f32);
+                            let black = Rgba::new(0.04, 0.05, 0.07, 1.0);
+                            for row in 0..qr.size {
+                                for col in 0..qr.size {
+                                    if qr.is_dark(row, col) {
+                                        r.fill_rounded_rect(
+                                            qr_x + pad_q + col as f32 * cell,
+                                            qr_y + pad_q + row as f32 * cell,
+                                            cell + 0.15,
+                                            cell + 0.15,
+                                            0.0,
+                                            black,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+
+                        // Right info column: Title + Scan Hint + URL/PIN + Copy URL button
+                        let tx = qr_x + qr_box + 10.0;
+                        let tw = (ac_r.x + ac_r.w - tx - 8.0).max(80.0);
+                        draw_airclip_icon(
+                            r,
+                            tx + 5.0,
+                            ac_r.y + 14.0,
+                            Rgba::u8(52, 211, 153, 0.98),
+                        );
+                        r.draw_text(
+                            "AirClip · Handoff",
+                            tx + 15.0,
+                            ac_r.y + 6.0,
+                            tw - 15.0,
+                            16.0,
+                            family,
+                            10.6 * fscale,
+                            700,
+                            Rgba::u8(167, 243, 208, 1.0),
+                            TextAlign::Left,
+                            crisp,
+                        );
+                        r.draw_text(
+                            tr.airclip_scan_hint,
+                            tx,
+                            ac_r.y + 23.0,
+                            tw,
+                            15.0,
+                            family,
+                            9.6 * fscale,
+                            500,
+                            Rgba::new(1.0, 1.0, 1.0, 0.72),
+                            TextAlign::Left,
+                            crisp,
+                        );
+                        let info_line = format!("{}  •  PIN {}", self.airclip_url, self.airclip_pin);
+                        r.draw_text(
+                            &info_line,
+                            tx,
+                            ac_r.y + 39.0,
+                            tw,
+                            15.0,
+                            family,
+                            9.6 * fscale,
+                            600,
+                            Rgba::new(0.92, 1.0, 0.96, 0.96),
+                            TextAlign::Left,
+                            crisp,
+                        );
+
+                        let full_url = format!("{}/?pin={}", self.airclip_url, self.airclip_pin);
+                        let is_url_copied = self
+                            .clip_copied_flash
+                            .as_ref()
+                            .map(|(s, _)| s == &full_url)
+                            .unwrap_or(false);
+                        let cu_lbl = if is_url_copied {
+                            tr.clip_copied
+                        } else {
+                            tr.airclip_copy_url
+                        };
+                        let cu_w = (r.measure_text_width(cu_lbl, family, 9.2 * fscale, 600) + 16.0)
+                            .max(66.0);
+                        let cu_r = RectF {
+                            x: tx,
+                            y: ac_r.y + 58.0,
+                            w: cu_w,
+                            h: 20.0,
+                        };
+                        r.fill_rounded_rect(
+                            cu_r.x,
+                            cu_r.y,
+                            cu_r.w,
+                            cu_r.h,
+                            6.0,
+                            Rgba::u8(52, 211, 153, if is_url_copied { 0.38 } else { 0.22 }),
+                        );
+                        r.draw_text(
+                            cu_lbl,
+                            cu_r.x,
+                            cu_r.y,
+                            cu_r.w,
+                            cu_r.h,
+                            family,
+                            9.2 * fscale,
+                            600,
+                            Rgba::u8(167, 243, 208, 1.0),
+                            TextAlign::Center,
+                            crisp,
+                        );
+                        self.widgets.push(HitItem {
+                            rect: cu_r,
+                            action: WidgetAction::ClipboardCopy(full_url),
+                        });
+                        shelf_top += 90.0;
+                    }
+                    if self.shelf.items.is_empty() && self.clipboard.items.is_empty() && !self.color_picker_active {
                         r.draw_text(
                             tr.shelf_empty,
                             cx + pad_x,
-                            body_y + 4.0,
+                            shelf_top + 4.0,
                             row_w,
                             24.0,
                             family,
@@ -5318,9 +5583,11 @@ impl UiState {
                             TextAlign::Center,
                             crisp,
                         );
-                    } else {
-                        for (idx, item) in self.shelf.items.iter().take(4).enumerate() {
-                            let ry = body_y + idx as f32 * 32.0;
+                    }
+                    let mut list_top = shelf_top;
+                    if !self.shelf.items.is_empty() {
+                        for (idx, item) in self.shelf.items.iter().take(3).enumerate() {
+                            let ry = list_top + idx as f32 * 32.0;
                             if ry + 28.0 > cy + ch - 4.0 {
                                 break;
                             }
@@ -5493,15 +5760,25 @@ impl UiState {
                                 crisp,
                             );
                         }
+                        list_top += self.shelf.items.len().min(3) as f32 * 32.0;
+                        if !self.clipboard.items.is_empty() {
+                            r.fill_rounded_rect(
+                                cx + pad_x,
+                                list_top + 3.0,
+                                row_w,
+                                1.0,
+                                0.5,
+                                Rgba::new(1.0, 1.0, 1.0, 0.12),
+                            );
+                            list_top += 8.0;
+                        }
                     }
-                }
-                2 => {
-                    // Tab 2: Clipboard History (RAM-only) + Instant Pixel Color Picker Loupe
-                    let mut list_top = body_y;
+
+                    // Unified Clipboard History + Instant Pixel Color Picker right inside Share tab
                     if self.color_picker_active {
                         let box_r = RectF {
                             x: cx + pad_x,
-                            y: body_y,
+                            y: list_top,
                             w: row_w,
                             h: 66.0,
                         };
@@ -5612,22 +5889,8 @@ impl UiState {
                         );
                         list_top += 72.0;
                     }
-                    if self.clipboard.items.is_empty() {
-                        r.draw_text(
-                            tr.clip_empty,
-                            cx + pad_x,
-                            list_top + 4.0,
-                            row_w,
-                            24.0,
-                            family,
-                            10.5 * fscale,
-                            500,
-                            Rgba::new(1.0, 1.0, 1.0, 0.56),
-                            TextAlign::Center,
-                            crisp,
-                        );
-                    } else {
-                        for (idx, txt) in self.clipboard.items.iter().take(5).enumerate() {
+                    if !self.clipboard.items.is_empty() {
+                        for (idx, txt) in self.clipboard.items.iter().take(4).enumerate() {
                             let ry = list_top + idx as f32 * 28.0;
                             if ry + 24.0 > cy + ch - 4.0 {
                                 break;
@@ -5738,8 +6001,8 @@ impl UiState {
                         }
                     }
                 }
-                3 => {
-                    // Tab 3: Minimalist Pomodoro Focus Timer + Caffeine Duration Controls
+                2 => {
+                    // Tab 2: Minimalist Pomodoro Focus Timer + Caffeine Duration Controls
                     let mm = self.pomo_remaining_secs / 60;
                     let ss = self.pomo_remaining_secs % 60;
                     let time_str = if self.pomo_total_secs > 0 {
@@ -6005,8 +6268,8 @@ impl UiState {
                         ox += 48.0;
                     }
                 }
-                4 => {
-                    // Tab 4: Quick Sticky Notes
+                3 => {
+                    // Tab 3: Quick Sticky Notes
                     let add_w = 48.0;
                     let inp_r = RectF {
                         x: cx + pad_x,
@@ -6494,6 +6757,49 @@ impl UiState {
                 }
             }
             r.pop_rect_clip();
+        }
+
+        // Floating Liquid Glass hover tooltip rendered cleanly on top of Expanded Island
+        if let Some((tip_text, anchor)) = hover_tip {
+            let tip_h = 20.0;
+            let tip_w = (r.measure_text_width(tip_text, family, 9.4 * fscale, 600) + 14.0)
+                .clamp(48.0, cw - 16.0);
+            let mut tip_x = (anchor.x + anchor.w * 0.5 - tip_w * 0.5).round();
+            tip_x = tip_x.clamp(cx + 8.0, cx + cw - tip_w - 8.0);
+            let mut tip_y = (anchor.y + anchor.h + 5.0).round();
+            if tip_y + tip_h > cy + ch - 4.0 {
+                tip_y = (anchor.y - tip_h - 5.0).max(cy + 4.0).round();
+            }
+            r.fill_rounded_rect(
+                tip_x,
+                tip_y,
+                tip_w,
+                tip_h,
+                7.0,
+                Rgba::new(0.06, 0.08, 0.11, 0.94),
+            );
+            r.draw_rounded_rect(
+                tip_x,
+                tip_y,
+                tip_w,
+                tip_h,
+                7.0,
+                1.0,
+                Rgba::new(1.0, 1.0, 1.0, 0.22),
+            );
+            r.draw_text(
+                tip_text,
+                tip_x,
+                tip_y,
+                tip_w,
+                tip_h,
+                family,
+                9.4 * fscale,
+                600,
+                Rgba::new(0.96, 0.98, 1.0, 0.98),
+                TextAlign::Center,
+                crisp,
+            );
         }
     }
 

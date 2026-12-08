@@ -16,6 +16,7 @@ use core::i18n;
 use core::perf::{self, HighResTimer, PerfState};
 use core::tray::{self, TrayIcon, CMD_OPEN_CLEANER, CMD_OPEN_STUDIO, CMD_QUIT, CMD_TOGGLE_VISIBLE};
 use graphics::renderer::NativeRenderer;
+use services::airclip::{AirClipController, AirClipEvent};
 use services::audio::{self, AudioDevice, VolumeState};
 use services::fonts::{self, FontController};
 use services::lyrics::{self, LyricsController};
@@ -87,6 +88,7 @@ const WM_APP_LYRICS: u32 = WM_APP + 8;
 const WM_APP_CLEANER: u32 = WM_APP + 9;
 const WM_APP_WEATHER: u32 = WM_APP + 10;
 const WM_APP_FONT: u32 = WM_APP + 11;
+const WM_APP_AIRCLIP: u32 = WM_APP + 12;
 const WM_DROPFILES_MSG: u32 = 0x0233;
 const WM_CLIPBOARDUPDATE_MSG: u32 = 0x031D;
 const WM_MOUSEACTIVATE_MSG: u32 = 0x0021;
@@ -129,6 +131,7 @@ struct AppContext {
     cleaner_ctrl: CleanerController,
     weather_ctrl: WeatherController,
     font_ctrl: FontController,
+    airclip_ctrl: AirClipController,
     volume_latest: Arc<Mutex<VolumeState>>,
     audio_devices_latest: Arc<Mutex<Vec<AudioDevice>>>,
     drag: DragState,
@@ -1069,6 +1072,38 @@ fn apply_effects(ctx: &mut AppContext, effects: Vec<UiEffect>) {
                     let _ = KillTimer(ctx.hwnd, TIMER_COLOR_PICKER_ID);
                 }
             },
+            UiEffect::ToggleAirClip(enable) => {
+                if enable {
+                    if let Some(cur) = tools::read_clipboard_text() {
+                        ctx.airclip_ctrl.update_pc_clipboard(&cur);
+                    }
+                    let shelf_paths: Vec<String> =
+                        ctx.ui.shelf.items.iter().map(|i| i.path.clone()).collect();
+                    ctx.airclip_ctrl.sync_shelf_files(&shelf_paths);
+                    if let Ok((url, pin)) = ctx.airclip_ctrl.start(ctx.hwnd, WM_APP_AIRCLIP) {
+                        ctx.ui.airclip_running = true;
+                        ctx.ui.airclip_url = url;
+                        ctx.ui.airclip_pin = pin;
+                        ctx.ui.airclip_qr =
+                            services::airclip::encode_qr_v3_l(&ctx.airclip_ctrl.qr_url());
+                        sounds::play_system_sound(SystemSound::Connect);
+                    }
+                } else {
+                    ctx.airclip_ctrl.stop();
+                    ctx.ui.airclip_running = false;
+                    ctx.ui.airclip_url.clear();
+                    ctx.ui.airclip_pin.clear();
+                    ctx.ui.airclip_qr = None;
+                }
+                ctx.ui.dirty = true;
+            }
+            UiEffect::SyncAirClipShelf => {
+                if ctx.ui.airclip_running {
+                    let shelf_paths: Vec<String> =
+                        ctx.ui.shelf.items.iter().map(|i| i.path.clone()).collect();
+                    ctx.airclip_ctrl.sync_shelf_files(&shelf_paths);
+                }
+            }
         }
     }
 }
@@ -1450,6 +1485,11 @@ unsafe extern "system" fn wnd_proc(
             }
             with_ctx(|ctx| {
                 ctx.ui.on_files_dropped(paths);
+                if ctx.ui.airclip_running {
+                    let shelf_paths: Vec<String> =
+                        ctx.ui.shelf.items.iter().map(|i| i.path.clone()).collect();
+                    ctx.airclip_ctrl.sync_shelf_files(&shelf_paths);
+                }
             });
             LRESULT(0)
         }
@@ -1460,12 +1500,94 @@ unsafe extern "system" fn wnd_proc(
                     for f in files {
                         ctx.ui.shelf.add_path(f);
                     }
+                    if ctx.ui.airclip_running {
+                        let shelf_paths: Vec<String> =
+                            ctx.ui.shelf.items.iter().map(|i| i.path.clone()).collect();
+                        ctx.airclip_ctrl.sync_shelf_files(&shelf_paths);
+                    }
                     ctx.ui.dirty = true;
                 });
             } else if let Some(text) = tools::read_clipboard_text() {
                 with_ctx(|ctx| {
+                    ctx.airclip_ctrl.update_pc_clipboard(&text);
                     ctx.ui.on_clipboard_text(text);
                 });
+            }
+            LRESULT(0)
+        }
+        WM_APP_AIRCLIP => {
+            let mut urls_to_open: Vec<String> = Vec::new();
+            with_ctx(|ctx| {
+                let events = ctx.airclip_ctrl.take_events();
+                let tr = core::i18n::tr(core::i18n::Lang::from_code(&ctx.ui.config.language));
+                for ev in events {
+                    match ev {
+                        AirClipEvent::ClipboardPush { text, sender } => {
+                            let _ = tools::write_clipboard_text(ctx.hwnd, &text);
+                            ctx.airclip_ctrl.update_pc_clipboard(&text);
+                            let preview: String = text.replace('\n', " ").chars().take(44).collect();
+                            ctx.ui.on_clipboard_text(text);
+                            ctx.ui.push_device_banner(
+                                "AirClip",
+                                &format!("{sender} -> PC"),
+                                &preview,
+                                "#34d399",
+                            );
+                            sounds::play_system_sound(SystemSound::Connect);
+                        }
+                        AirClipEvent::HandoffUrl { url, sender } => {
+                            let preview: String = url.chars().take(48).collect();
+                            ctx.ui.on_clipboard_text(url.clone());
+                            ctx.ui.push_device_banner(
+                                tr.airclip_handoff_title,
+                                &format!("{sender} -> PC"),
+                                &preview,
+                                "#38bdf8",
+                            );
+                            sounds::play_system_sound(SystemSound::Connect);
+                            urls_to_open.push(url);
+                        }
+                        AirClipEvent::FileReceived {
+                            path,
+                            file_name,
+                            size_bytes,
+                            sender,
+                        } => {
+                            ctx.ui.shelf.add_path(path.clone());
+                            if ctx.ui.airclip_running {
+                                let shelf_paths: Vec<String> =
+                                    ctx.ui.shelf.items.iter().map(|i| i.path.clone()).collect();
+                                ctx.airclip_ctrl.sync_shelf_files(&shelf_paths);
+                            }
+                            let _ = tools::write_clipboard_file_drop(ctx.hwnd, &path);
+                            let sz = if size_bytes >= 1024 * 1024 {
+                                format!("{:.1} MB", size_bytes as f64 / (1024.0 * 1024.0))
+                            } else {
+                                format!("{} KB", (size_bytes / 1024).max(1))
+                            };
+                            ctx.ui.push_device_banner(
+                                "AirClip",
+                                &format!("{sender} -> Shelf ({sz})"),
+                                &file_name,
+                                "#a78bfa",
+                            );
+                            sounds::play_system_sound(SystemSound::Drop);
+                        }
+                    }
+                }
+            });
+            for url in urls_to_open {
+                let wide: Vec<u16> = url.encode_utf16().chain(std::iter::once(0)).collect();
+                unsafe {
+                    let _ = windows::Win32::UI::Shell::ShellExecuteW(
+                        None,
+                        windows::core::w!("open"),
+                        windows::core::PCWSTR(wide.as_ptr()),
+                        None,
+                        None,
+                        windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL,
+                    );
+                }
             }
             LRESULT(0)
         }
@@ -1951,6 +2073,7 @@ fn main() {
             cleaner_ctrl,
             weather_ctrl,
             font_ctrl,
+            airclip_ctrl: AirClipController::new(),
             volume_latest,
             audio_devices_latest,
             drag: DragState::default(),

@@ -146,6 +146,7 @@ pub fn draw_shelf_icon(r: &NativeRenderer, cx: f32, cy: f32, color: Rgba) {
     r.draw_line(cx + 2.4, cy - 1.0, cx, cy + 1.5, 1.5, color);
 }
 
+#[allow(dead_code)]
 pub fn draw_clipboard_icon(r: &NativeRenderer, cx: f32, cy: f32, color: Rgba) {
     r.draw_rounded_rect(cx - 4.4, cy - 4.0, 8.8, 9.4, 1.6, 1.45, color);
     r.fill_rounded_rect(cx - 2.2, cy - 5.4, 4.4, 2.4, 1.0, color);
@@ -329,4 +330,27 @@ pub fn draw_battery_icon(
     let inner_h = (bh - inset * 2.0).max(2.0);
     let fill_w = (inner_w * (percent.min(100) as f32 / 100.0)).max(2.0);
     r.fill_rounded_rect(bx + inset, by + inset, fill_w, inner_h, 1.1 * s, col);
+}
+
+/// Minimalist AirClip / Handoff wireless link icon (concentric broadcast rings + dot).
+pub fn draw_airclip_icon(r: &NativeRenderer, cx: f32, cy: f32, color: Rgba) {
+    r.draw_rounded_rect(
+        cx - 4.8,
+        cy - 4.8,
+        9.6,
+        9.6,
+        4.8,
+        1.3,
+        color.with_alpha(color.a * 0.48),
+    );
+    r.draw_rounded_rect(
+        cx - 2.7,
+        cy - 2.7,
+        5.4,
+        5.4,
+        2.7,
+        1.3,
+        color.with_alpha(color.a * 0.80),
+    );
+    r.fill_circle(cx, cy, 1.15, color);
 }

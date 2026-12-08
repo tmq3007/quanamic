@@ -2,6 +2,27 @@
 
 All notable changes to **Quanamic** (`github.com/tmq3007/quanamic`) are documented in this file.
 
+## [1.1.0] — 2026-12-08
+
+### Added
+- **Unified `Share` Tab (File Shelf + Clipboard + On-Demand AirClip Handoff):**
+  - Merged File Shelf, Clipboard History, Color Picker, and LAN AirClip/Handoff into a single streamlined 4-tab Drawer (`Apps | Share | Timer | Notes`).
+  - **Pure-Rust ISO/IEC 18004 QR Code (Version 3-L, 29×29):** Scannable directly from iPhone/Android Camera with auto-filled 4-digit PIN — zero external crates.
+  - **2-Way LAN Transfer (iPhone / iPad / Android ↔ Windows):** Clipboard text sync, Web Handoff (`http(s)://` validation), and **streaming Photo/Video/File transfer (up to 250 MB via 8 KB buffer, zero RAM bloat)** with live iOS Safari image thumbnails and 1-tap Apple Shortcuts Back-Tap support.
+  - **True OLE Drag-Out (`DoDragDrop` + `CF_HDROP`):** Drag pinned files directly out of Quanamic into Zalo, Discord, browsers, or folders.
+- **Productivity & Hardware Upgrades:**
+  - **Per-App Volume Mixer:** On-demand `IAudioSessionManager2` sliders & mute toggles inside the Audio Picker.
+  - **Caffeine Mode:** One-tap keep-awake (`SetThreadExecutionState`) with `Off / 30m / 1h / ∞` presets.
+  - **Minimalist Pomodoro Timer:** `15m / 25m / 45m` presets with exact 1-second `MM:SS` ticking on both Idle Pill and Expanded Island.
+  - **Instant 9×9 Pixel Color Picker:** Magnified Direct2D pixel loupe copying `#HEX` / `rgb(...)` directly to Clipboard.
+  - **Smart Hardware HUD & System Sounds (`sounds/`):** Event-driven banners and subtle `.wav` feedback for charging, low battery, audio device connect, and Caps Lock.
+  - **Floating Liquid Glass Tooltips:** Localized (`EN / VI / ZH`) hover tooltips on all top-right action buttons and Share toolbar icons.
+- **Bilingual Documentation:** Added [README.vi.md](README.vi.md) with 1-click English / Tiếng Việt switching.
+
+### Fixed & Optimized
+- **Instant Vietnamese/CJK Typing (IMM32 Live Composition):** Handled `WM_IME_COMPOSITION` (`GCS_COMPSTR` + `GCS_RESULTSTR`) so every keystroke renders immediately inside Direct2D text inputs with zero legacy white IME popup.
+- **Binary & RAM Optimization:** Switched release profile to `opt-level = "z"`, `lto = "fat"`, `overflow-checks = false`, and added aggressive transient buffer shrinking on collapse — keeping the full feature set at **`~982 KB`** (`0.0%` idle CPU, 27/27 tests passing).
+
 ## [1.0.0] — 2026-12-08
 
 ### Added
