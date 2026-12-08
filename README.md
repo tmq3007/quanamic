@@ -34,6 +34,11 @@
 ## Core Features
 
 ### 1. Liquid Glass Dynamic Island
+
+<p align="center">
+  <img src="assets/feature-island-hud.svg" alt="Liquid Glass Dynamic Island, Per-App Volume Mixer, Smart Hardware HUD &amp; Caffeine" width="100%" />
+</p>
+
 - **Taskbar-Friendly Idle Pill (`38 DIP`):** Live Clock, Pomodoro `MM:SS` countdown, Open-Meteo Weather (`°C`), Battery & Charging state, color-coded RAM telemetry, Caffeine amber dot, Privacy Dots (Camera/Mic), and single-row Live Synced Lyrics with zero-overlap transitions (`Fade`, `Slide`, `Wipe`, `None`).
 - **Smart Media Control (SMTC) & Per-App Volume Mixer:** Works with Spotify, YouTube, SoundCloud, VLC, and browsers (automatically ignoring Facebook/Messenger Stories & Reels tabs). Open the Audio Picker to switch output devices and adjust **per-app volume & mute** (`IAudioSessionManager2`) on demand.
 - **Smart Hardware HUD & Subtle System Sounds:** Event-driven Liquid Glass banners + optional `.wav` feedback (`sounds/`) for charging/unplugging, low battery (`≤20%`), Bluetooth/USB audio device connections, and Caps Lock status.
@@ -41,6 +46,11 @@
 - **Fullscreen Auto-Hide & Ghost Mode:** Automatically hides during fullscreen games/videos and optionally excludes itself from screen capture (`WDA_EXCLUDEFROMCAPTURE`).
 
 ### 2. Unified 4-Tab Productivity Drawer (`Apps | Share | Timer | Notes`)
+
+<p align="center">
+  <img src="assets/feature-share-handoff.svg" alt="Unified Share Tab — AirClip QR Handoff, 2-Way Photo/Video/Clipboard Transfer, Color Picker, Pomodoro &amp; Notes" width="100%" />
+</p>
+
 - **Quick Launch (`Apps`):** Launch pinned desktop apps or web links in 1 click, with a built-in Start Menu `.lnk` Installed Apps Picker.
 - **Unified File Shelf, Clipboard & AirClip Handoff (`Share`):**
   - **File Drop Shelf + True OLE Drag-Out:** Drag & drop files onto the Island (or `Ctrl+C` in Explorer) to pin them; drag directly **out** (`DoDragDrop` + `CF_HDROP`) into Zalo, Discord, browsers, or folders.
@@ -50,6 +60,11 @@
 - **Quick Sticky Notes (`Notes`):** Jot down and pin up to 6 short reminders with instant live **IMM32 Vietnamese/CJK IME** composition (no legacy white Windows popup).
 
 ### 3. Quanamic Studio (`536 × 412 DIP`)
+
+<p align="center">
+  <img src="assets/feature-studio-glass.svg" alt="Quanamic Studio — 6 Liquid Glass Customizations, On-Demand Font Manager &amp; Safe PC Cleaner" width="100%" />
+</p>
+
 - **Full Liquid Glass Customization:** Tune **Backdrop Blur (`0–36 px`)**, **Prismatic Rainbow Rim (`0–100%`)**, **Interactive Cursor Liquid Sheen**, **Adaptive Album / Manual Glass Tint (`Clear | Album | Ice | Violet | Warm`)**, **Glass Mode (`Dark | Light | Auto Windows Theme`)**, **Border Weight (`0.5–2.2 px`)**, and **Corner Softness (`50–135%`)**.
 - **On-Demand Font Search & Downloader:** Search, filter (*All / Vietnamese / Local / Cloud*), download official SIL OFL fonts directly to `%APPDATA%\Quanamic\fonts\` via DirectWrite `IDWriteFactory5`, and delete cached fonts anytime.
 - **PC Boost, Process Manager & System Cleaner:**

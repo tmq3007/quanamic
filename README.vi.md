@@ -34,6 +34,11 @@
 ## Tính năng Nổi bật
 
 ### 1. Dynamic Island Liquid Glass
+
+<p align="center">
+  <img src="assets/feature-island-hud.svg" alt="Dynamic Island Liquid Glass, Trộn Âm lượng từng App, HUD Phần cứng &amp; Caffeine" width="100%" />
+</p>
+
 - **Thanh Idle Pill gọn gàng (`38 DIP`, vừa khít Taskbar Windows 11):** Đồng hồ, đếm ngược Pomodoro `MM:SS`, Thời tiết Open-Meteo (`°C`), Pin & Sạc, RAM theo màu cảnh báo, chấm báo Caffeine, chấm Quyền riêng tư (Camera/Mic) và Lời bài hát đồng bộ 1 dòng không chồng chữ (`Fade`, `Slide`, `Wipe`, `None`).
 - **Điều khiển Nhạc thông minh (SMTC) & Trộn Âm lượng từng App:** Hỗ trợ Spotify, YouTube, SoundCloud, VLC, trình duyệt (tự động lọc bỏ Facebook/Messenger Story & Reels để không phá thanh nhạc). Mở bộ chọn âm thanh để đổi thiết bị phát và **chỉnh âm lượng / tắt tiếng riêng từng ứng dụng** (`IAudioSessionManager2`) ngay lập tức.
 - **HUD Phần cứng thông minh & Âm thanh hệ thống:** Tự trượt thông báo Liquid Glass kèm âm thanh `.wav` tinh tế (`sounds/`) khi cắm/rút sạc, pin yếu (`≤20%`), kết nối tai nghe Bluetooth/USB hoặc bật/tắt Caps Lock.
@@ -41,6 +46,11 @@
 - **Tự ẩn khi Toàn màn hình & Ghost Mode:** Tự ẩn khi chơi game/xem phim fullscreen và hỗ trợ ẩn khỏi phần mềm quay/chụp màn hình (`WDA_EXCLUDEFROMCAPTURE`).
 
 ### 2. Ngăn Tiện ích 4 Tab (`Apps | Share | Timer | Notes`)
+
+<p align="center">
+  <img src="assets/feature-share-handoff.svg" alt="Tab Share hợp nhất — AirClip QR Handoff, Truyền Ảnh/Video/Clipboard 2 chiều, Chấm màu 9×9, Pomodoro &amp; Notes" width="100%" />
+</p>
+
 - **Mở nhanh (`Apps`):** Ghim ứng dụng desktop hoặc đường link web mở trong 1 chạm, kèm danh sách tự quét ứng dụng đã cài từ Start Menu.
 - **Ghim File, Clipboard & AirClip Handoff (`Share`):**
   - **Kệ File (`Shelf`) + Kéo-thả ngược chuẩn OLE (`Dropover`):** Kéo-thả file vào Island (hoặc `Ctrl+C` trong Explorer) để ghim; giữ chuột **kéo ngược trực tiếp** (`DoDragDrop` + `CF_HDROP`) thả thẳng vào khung chat Zalo, Discord, trình duyệt hoặc thư mục khác.
@@ -50,6 +60,11 @@
 - **Ghi chú nhanh (`Notes`):** Ghim tối đa 6 ghi chú ngắn, hỗ trợ gõ tiếng Việt **IMM32 trực tiếp tức thì** (không hiện hộp trắng IME cũ của Windows).
 
 ### 3. Quanamic Studio (`536 × 412 DIP`)
+
+<p align="center">
+  <img src="assets/feature-studio-glass.svg" alt="Quanamic Studio — 6 Tùy biến Kính Lỏng, Tải Font trực tuyến &amp; Dọn dẹp hệ thống an toàn" width="100%" />
+</p>
+
 - **Tùy biến Kính Lỏng toàn diện:** Chỉnh trực tiếp **Độ mờ kính (`0–36 px`)**, **Viền khúc xạ lăng kính (`0–100%`)**, **Ánh sáng lỏng theo con trỏ chuột**, **Tông màu kính (`Trong | Ảnh bìa | Xanh băng | Tím khói | Ấm`)**, **Chế độ Kính (`Tối | Sáng | Tự động theo Windows`)**, **Độ dày viền (`0.5–2.2 px`)** và **Độ bo góc (`50–135%`)**.
 - **Tìm & Tải Font trực tuyến theo nhu cầu:** Tìm kiếm, lọc (*Tất cả / Tiếng Việt / Đã cài / Cloud*), tải font SIL OFL trực tiếp vào `%APPDATA%\Quanamic\fonts\` qua DirectWrite `IDWriteFactory5` và xóa font đệm bất cứ lúc nào.
 - **PC Boost, Quản lý Tiến trình & Dọn dẹp Hệ thống an toàn:**

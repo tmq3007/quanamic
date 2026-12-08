@@ -1,0 +1,85 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 340" width="1120" height="340" role="img" aria-label="Liquid Glass Dynamic Island, Per-App Volume Mixer, Hardware HUD &amp; Caffeine">
+  <defs>
+    <linearGradient id="bg1" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#070c16"/>
+      <stop offset="100%" stop-color="#0d1b2a"/>
+    </linearGradient>
+    <linearGradient id="gcard1" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#1e293b" stop-opacity="0.82"/>
+      <stop offset="100%" stop-color="#0b1322" stop-opacity="0.92"/>
+    </linearGradient>
+    <linearGradient id="prism1" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#7dd3fc" stop-opacity="0.8"/>
+      <stop offset="50%" stop-color="#34d399" stop-opacity="0.65"/>
+      <stop offset="100%" stop-color="#c084fc" stop-opacity="0.75"/>
+    </linearGradient>
+  </defs>
+  <rect width="1120" height="340" rx="20" fill="url(#bg1)"/>
+
+  <!-- 1. Idle Pill + Live Lyrics -->
+  <rect x="28" y="24" width="1064" height="54" rx="27" fill="url(#gcard1)" stroke="url(#prism1)" stroke-width="1.3"/>
+  <text x="56" y="56" fill="#f8fafc" font-family="Segoe UI,system-ui,sans-serif" font-size="14" font-weight="700">16:45</text>
+  <circle cx="108" cy="51" r="2.5" fill="#34d399"/>
+  <text x="118" y="56" fill="#6ee7b7" font-family="Segoe UI,system-ui,sans-serif" font-size="13" font-weight="600">24:18</text>
+  <text x="172" y="56" fill="#cbd5e1" font-family="Segoe UI,system-ui,sans-serif" font-size="12.5">29°C · 88% · RAM 46%</text>
+  <circle cx="326" cy="51" r="4" fill="#fbbf24"/>
+  <text x="338" y="55" fill="#fde68a" font-family="Segoe UI,system-ui,sans-serif" font-size="11" font-weight="600">Caffeine</text>
+  <line x1="406" y1="38" x2="406" y2="64" stroke="#ffffff" stroke-opacity="0.18"/>
+  <rect x="424" y="39" width="24" height="24" rx="12" fill="#38bdf8" fill-opacity="0.35" stroke="#7dd3fc"/>
+  <text x="460" y="56" fill="#f8fafc" font-family="Segoe UI,system-ui,sans-serif" font-size="13.5" font-weight="600">Live Synced Lyrics (LRCLIB) · Zero-Overlap Fade / Slide / Wipe</text>
+  <rect x="1050" y="45" width="3" height="12" rx="1.5" fill="#34d399"/>
+  <rect x="1056" y="40" width="3" height="17" rx="1.5" fill="#38bdf8"/>
+  <rect x="1062" y="47" width="3" height="10" rx="1.5" fill="#a78bfa"/>
+
+  <!-- 2. Left Card: Smart Hardware Banners -->
+  <rect x="28" y="98" width="520" height="218" rx="18" fill="url(#gcard1)" stroke="#ffffff" stroke-opacity="0.16"/>
+  <text x="50" y="126" fill="#94a3b8" font-family="Segoe UI,system-ui,sans-serif" font-size="11" font-weight="700" letter-spacing="1">SMART HARDWARE HUD &amp; SYSTEM SOUNDS (0.0% IDLE CPU)</text>
+
+  <rect x="48" y="140" width="480" height="46" rx="13" fill="#34d399" fill-opacity="0.12" stroke="#34d399" stroke-opacity="0.35"/>
+  <rect x="64" y="157" width="18" height="11" rx="2.5" fill="none" stroke="#34d399" stroke-width="1.4"/>
+  <rect x="67" y="160" width="11" height="5" rx="1" fill="#34d399"/>
+  <text x="96" y="160" fill="#ecfdf5" font-family="Segoe UI,system-ui,sans-serif" font-size="12.5" font-weight="700">Charging Connected · 88%</text>
+  <text x="96" y="177" fill="#6ee7b7" font-family="Segoe UI,system-ui,sans-serif" font-size="11">WM_POWERBROADCAST interrupt + charge.wav</text>
+
+  <rect x="48" y="196" width="480" height="46" rx="13" fill="#38bdf8" fill-opacity="0.12" stroke="#38bdf8" stroke-opacity="0.35"/>
+  <path d="M67 222 v-2 a6 6 0 0 1 12 0 v2" fill="none" stroke="#7dd3fc" stroke-width="1.5"/>
+  <rect x="66" y="221" width="2.8" height="5" rx="1" fill="#7dd3fc"/>
+  <rect x="77.2" y="221" width="2.8" height="5" rx="1" fill="#7dd3fc"/>
+  <text x="96" y="216" fill="#f0f9ff" font-family="Segoe UI,system-ui,sans-serif" font-size="12.5" font-weight="700">AirPods Pro Connected</text>
+  <text x="96" y="233" fill="#7dd3fc" font-family="Segoe UI,system-ui,sans-serif" font-size="11">IMMNotificationClient callback + connect.wav</text>
+
+  <rect x="48" y="252" width="480" height="46" rx="13" fill="#fbbf24" fill-opacity="0.12" stroke="#fbbf24" stroke-opacity="0.35"/>
+  <rect x="65" y="266" width="14" height="14" rx="3" fill="none" stroke="#fbbf24" stroke-width="1.4"/>
+  <text x="72" y="277" text-anchor="middle" fill="#fbbf24" font-family="Segoe UI,system-ui,sans-serif" font-size="10" font-weight="700">A</text>
+  <text x="96" y="272" fill="#fffbeb" font-family="Segoe UI,system-ui,sans-serif" font-size="12.5" font-weight="700">Caps Lock ON · Low Battery Alert (≤ 20%)</text>
+  <text x="96" y="289" fill="#fde68a" font-family="Segoe UI,system-ui,sans-serif" font-size="11">Raw Input event + Caffeine Keep-Awake (SetThreadExecutionState)</text>
+
+  <!-- 3. Right Card: Per-App Volume Mixer -->
+  <rect x="572" y="98" width="520" height="218" rx="18" fill="url(#gcard1)" stroke="#ffffff" stroke-opacity="0.16"/>
+  <text x="594" y="126" fill="#94a3b8" font-family="Segoe UI,system-ui,sans-serif" font-size="11" font-weight="700" letter-spacing="1">PER-APP VOLUME MIXER &amp; AUDIO SWITCHER</text>
+
+  <rect x="594" y="142" width="150" height="26" rx="8" fill="#38bdf8" fill-opacity="0.22" stroke="#38bdf8" stroke-opacity="0.5"/>
+  <text x="669" y="159" text-anchor="middle" fill="#bae6fd" font-family="Segoe UI,system-ui,sans-serif" font-size="11" font-weight="600">AirPods Pro (Active)</text>
+  <rect x="752" y="142" width="146" height="26" rx="8" fill="#ffffff" fill-opacity="0.07"/>
+  <text x="825" y="159" text-anchor="middle" fill="#cbd5e1" font-family="Segoe UI,system-ui,sans-serif" font-size="11">Speakers (Realtek)</text>
+  <rect x="906" y="142" width="164" height="26" rx="8" fill="#ffffff" fill-opacity="0.07"/>
+  <text x="988" y="159" text-anchor="middle" fill="#cbd5e1" font-family="Segoe UI,system-ui,sans-serif" font-size="11">HDMI Monitor Audio</text>
+
+  <text x="594" y="202" fill="#f8fafc" font-family="Segoe UI,system-ui,sans-serif" font-size="12.5" font-weight="600">Spotify</text>
+  <rect x="692" y="195" width="318" height="6" rx="3" fill="#ffffff" fill-opacity="0.14"/>
+  <rect x="692" y="195" width="248" height="6" rx="3" fill="#34d399"/>
+  <circle cx="940" cy="198" r="6" fill="#ffffff"/>
+  <text x="1028" y="202" fill="#cbd5e1" font-family="Segoe UI,system-ui,sans-serif" font-size="11.5" font-weight="600">78%</text>
+
+  <text x="594" y="242" fill="#f8fafc" font-family="Segoe UI,system-ui,sans-serif" font-size="12.5" font-weight="600">Chrome</text>
+  <rect x="692" y="235" width="318" height="6" rx="3" fill="#ffffff" fill-opacity="0.14"/>
+  <rect x="692" y="235" width="150" height="6" rx="3" fill="#38bdf8"/>
+  <circle cx="842" cy="238" r="6" fill="#ffffff"/>
+  <text x="1028" y="242" fill="#cbd5e1" font-family="Segoe UI,system-ui,sans-serif" font-size="11.5" font-weight="600">47%</text>
+
+  <text x="594" y="282" fill="#f8fafc" font-family="Segoe UI,system-ui,sans-serif" font-size="12.5" font-weight="600">Discord</text>
+  <rect x="692" y="275" width="318" height="6" rx="3" fill="#ffffff" fill-opacity="0.14"/>
+  <rect x="692" y="275" width="280" height="6" rx="3" fill="#a78bfa"/>
+  <circle cx="972" cy="278" r="6" fill="#ffffff"/>
+  <text x="1028" y="282" fill="#cbd5e1" font-family="Segoe UI,system-ui,sans-serif" font-size="11.5" font-weight="600">88%</text>
+</svg>
