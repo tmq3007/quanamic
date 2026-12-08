@@ -4,11 +4,15 @@
 
 **Dynamic Island Liquid Glass & Trung tâm Tiện ích thuần Rust cho Windows 10 / 11**
 
-[English](README.md) · **Tiếng Việt**
+<p>
+  <a href="README.md"><img src="https://img.shields.io/badge/English-Switch-1e293b?style=for-the-badge" alt="English" /></a>
+  &nbsp;
+  <a href="README.vi.md"><img src="https://img.shields.io/badge/Ti%E1%BA%BFng%20Vi%E1%BB%87t-%C4%90ang%20xem-34d399?style=for-the-badge" alt="Tiếng Việt" /></a>
+</p>
 
 [![Rust](https://img.shields.io/badge/Rust-Native%20Win32-orange?style=flat-square&logo=rust)](https://www.rust-lang.org/)
 [![Platform](https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-0078D6?style=flat-square&logo=windows)](https://github.com/tmq3007/quanamic)
-[![Binary Size](https://img.shields.io/badge/Dung%20lượng-~982%20KB-34d399?style=flat-square)](#hiệu-năng--tài-nguyên)
+[![Binary Size](https://img.shields.io/badge/Dung%20lượng-~996%20KB-34d399?style=flat-square)](#hiệu-năng--tài-nguyên)
 [![Idle CPU](https://img.shields.io/badge/Idle%20CPU-0.0%25-38bdf8?style=flat-square)](#hiệu-năng--tài-nguyên)
 [![RAM](https://img.shields.io/badge/RAM-~11--13%20MB-a78bfa?style=flat-square)](#hiệu-năng--tài-nguyên)
 [![License](https://img.shields.io/badge/Giấy%20phép-GPL--3.0-blue?style=flat-square)](LICENSE)
@@ -46,6 +50,7 @@
 - **Ghi chú nhanh (`Notes`):** Ghim tối đa 6 ghi chú ngắn, hỗ trợ gõ tiếng Việt **IMM32 trực tiếp tức thì** (không hiện hộp trắng IME cũ của Windows).
 
 ### 3. Quanamic Studio (`536 × 412 DIP`)
+- **Tùy biến Kính Lỏng toàn diện:** Chỉnh trực tiếp **Độ mờ kính (`0–36 px`)**, **Viền khúc xạ lăng kính (`0–100%`)**, **Ánh sáng lỏng theo con trỏ chuột**, **Tông màu kính (`Trong | Ảnh bìa | Xanh băng | Tím khói | Ấm`)**, **Chế độ Kính (`Tối | Sáng | Tự động theo Windows`)**, **Độ dày viền (`0.5–2.2 px`)** và **Độ bo góc (`50–135%`)**.
 - **Tìm & Tải Font trực tuyến theo nhu cầu:** Tìm kiếm, lọc (*Tất cả / Tiếng Việt / Đã cài / Cloud*), tải font SIL OFL trực tiếp vào `%APPDATA%\Quanamic\fonts\` qua DirectWrite `IDWriteFactory5` và xóa font đệm bất cứ lúc nào.
 - **PC Boost, Quản lý Tiến trình & Dọn dẹp Hệ thống an toàn:**
   - **PC Boost 1 chạm:** Giải phóng RAM working-set an toàn trên các tiến trình người dùng.
@@ -59,7 +64,7 @@
 
 | Chỉ số | Mục tiêu / Thực đo |
 |---|---|
-| **Dung lượng file chạy (`quanamic.exe`)** | `~982 KB` (`opt-level = "z"`, fat LTO, strip) |
+| **Dung lượng file chạy (`quanamic.exe`)** | `~996 KB` (`opt-level = "z"`, fat LTO, strip) |
 | **CPU khi nhàn rỗi (Idle)** | `0.0%` (`MsgWaitForMultipleObjectsEx(INFINITE)`) |
 | **RAM sử dụng (Working Set)** | `~11–13 MB` (không cấp phát Direct2D theo khung hình, tự dọn GPU/RAM khi nghỉ) |
 | **Thư viện ngoài (`Cargo.toml`)** | Chỉ đúng `serde`, `serde_json`, `windows-core`, `windows` |

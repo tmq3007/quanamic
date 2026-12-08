@@ -184,7 +184,7 @@ pub struct CompositionBackdrop {
     backdrop_visual: SpriteVisual,
     clear_brush: windows::UI::Composition::CompositionEffectBrush,
     frosted_brush: Option<windows::UI::Composition::CompositionEffectBrush>,
-    using_frosted: bool,
+    last_blur_q: i32,
     clip_geom: CompositionRoundedRectangleGeometry,
     content_visual: SpriteVisual,
     last_rect: (f32, f32, f32, f32, f32, f32),
@@ -322,7 +322,7 @@ impl CompositionBackdrop {
                 backdrop_visual,
                 clear_brush,
                 frosted_brush: None,
-                using_frosted: false,
+                last_blur_q: 11, // 5.5 px default
                 clip_geom,
                 content_visual,
                 last_rect: (-1.0, -1.0, -1.0, -1.0, -1.0, -1.0),
@@ -330,20 +330,30 @@ impl CompositionBackdrop {
         }
     }
 
-    pub fn set_frosted_mode(&mut self, frosted: bool) {
-        if self.using_frosted != frosted {
-            self.using_frosted = frosted;
-            if frosted {
-                if self.frosted_brush.is_none() {
-                    self.frosted_brush =
-                        build_blur_brush(&self.compositor, &self.host_backdrop, 18.0, 1.35).ok();
-                }
-                if let Some(ref fb) = self.frosted_brush {
-                    let _ = self.backdrop_visual.SetBrush(fb);
-                }
-            } else {
-                let _ = self.backdrop_visual.SetBrush(&self.clear_brush);
-            }
+    /// Dynamically updates the GPU Gaussian blur radius (0.0..=36.0 px) with 0.5px quantization
+    /// so it rebuilds ONLY when the user actually adjusts the Blur slider (zero idle overhead!).
+    pub fn set_blur_amount(&mut self, blur_px: f32, preset: &str) {
+        let sigma = blur_px.clamp(0.0, 36.0);
+        let sat: f32 = match preset {
+            "frosted" => 1.35,
+            "smoked" => 1.25,
+            "crystal" => 1.65,
+            _ => 1.55,
+        };
+        let q = (sigma * 2.0).round() as i32 + ((sat * 20.0).round() as i32) * 1000;
+        if self.last_blur_q == q {
+            return;
+        }
+        self.last_blur_q = q;
+        if sigma < 0.25 {
+            let _ = self.backdrop_visual.SetBrush(&self.host_backdrop);
+            return;
+        }
+        if let Ok(fb) = build_blur_brush(&self.compositor, &self.host_backdrop, sigma, sat) {
+            let _ = self.backdrop_visual.SetBrush(&fb);
+            self.frosted_brush = Some(fb);
+        } else {
+            let _ = self.backdrop_visual.SetBrush(&self.clear_brush);
         }
     }
 

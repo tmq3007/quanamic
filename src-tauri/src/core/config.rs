@@ -16,8 +16,16 @@ pub struct QuickApp {
 #[serde(rename_all = "camelCase", default)]
 pub struct AppConfig {
     pub glass_preset: String,       // "liquid" | "frosted" | "smoked" | "crystal"
+    pub glass_theme: String,        // "dark" | "light" | "auto"
+    pub glass_blur: f32,            // 0.0..36.0 px Gaussian blur radius
     pub glass_opacity: f32,         // 0.20..0.88
     pub specular_intensity: f32,    // 0.0..1.0
+    pub glass_prismatic: f32,       // 0.0..1.0 chromatic prismatic rim light
+    pub glass_cursor_sheen: bool,   // interactive cursor-tracking specular sheen
+    pub glass_tint_mode: String,    // "clear" | "album" | "ice" | "violet" | "warm"
+    pub glass_tint_strength: f32,   // 0.0..1.0 glass tint intensity
+    pub glass_border_width: f32,    // 0.5..2.2 DIP rim stroke weight
+    pub glass_corner_softness: f32, // 0.5..1.35 corner radius multiplier
     pub shadow_intensity: f32,      // 0.0..1.0 (0.0 = Off)
     pub accent_color: String,       // hex color
     pub dock_position: String,      // "taskbar-left" | "top-center" | "top-left" | "top-right" | "custom"
@@ -89,8 +97,16 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             glass_preset: "liquid".to_string(),
+            glass_theme: "dark".to_string(),
+            glass_blur: 10.0,
             glass_opacity: 0.46,
             specular_intensity: 0.86,
+            glass_prismatic: 0.42,
+            glass_cursor_sheen: true,
+            glass_tint_mode: "album".to_string(),
+            glass_tint_strength: 0.35,
+            glass_border_width: 1.25,
+            glass_corner_softness: 1.0,
             shadow_intensity: 0.45,
             accent_color: "#38bdf8".to_string(),
             dock_position: "top-center".to_string(),

@@ -794,3 +794,30 @@ pub fn start_system_monitor(
         privacy_flag,
     }
 }
+
+/// Reads Windows Apps Light/Dark theme from HKCU Personalize once (zero polling, 0% CPU).
+pub fn is_windows_light_theme() -> bool {
+    let mut hkey = HKEY::default();
+    let sub = windows::core::w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize");
+    let open = unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, sub, 0, KEY_READ, &mut hkey) };
+    if open.is_err() {
+        return false;
+    }
+    let mut val: u32 = 0;
+    let mut size: u32 = std::mem::size_of::<u32>() as u32;
+    let mut kind = REG_VALUE_TYPE(0);
+    let q = unsafe {
+        RegQueryValueExW(
+            hkey,
+            windows::core::w!("AppsUseLightTheme"),
+            None,
+            Some(&mut kind),
+            Some(&mut val as *mut u32 as *mut u8),
+            Some(&mut size),
+        )
+    };
+    unsafe {
+        let _ = RegCloseKey(hkey);
+    }
+    q.is_ok() && val != 0
+}

@@ -168,14 +168,27 @@ pub struct DecodedArt {
     pub is_placeholder_icon: bool,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct LiquidGlassExtras {
+    pub prismatic: f32,
+    pub cursor_sheen: Option<(f32, f32)>,
+    pub tint_color: Option<Rgba>,
+    pub tint_strength: f32,
+    pub light_glass: bool,
+    pub border_width: f32,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct CapsuleStopKey {
     preset_id: u8,
     alpha_q: u8,
     spec_q: u8,
+    prismatic_q: u8,
+    light_glass: bool,
     is_studio: bool,
     has_live_blur: bool,
     tint_rgb: u32,
+    tint_str_q: u8,
 }
 
 /// Cached Direct2D gradient BRUSHES reused across 240Hz frames (ZERO per-frame COM allocs!).
@@ -189,6 +202,8 @@ struct CapsuleBrushCache {
     cap_fresnel: Option<ID2D1RadialGradientBrush>,
     inner_bevel: Option<ID2D1LinearGradientBrush>,
     rim: Option<ID2D1LinearGradientBrush>,
+    prismatic_rim: Option<ID2D1LinearGradientBrush>,
+    cursor_sheen: Option<ID2D1RadialGradientBrush>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -521,12 +536,12 @@ impl NativeRenderer {
         h: f32,
         r: f32,
         preset: &str,
+        blur_px: f32,
         opacity: f32,
     ) {
         let scale = (self.dpi / 96.0).max(1.0);
         if let Some(ref mut b) = self.backdrop {
-            let frosted = preset == "frosted" || preset == "smoked";
-            b.set_frosted_mode(frosted);
+            b.set_blur_amount(blur_px, preset);
             b.update_capsule(x, y, w, h, r, scale, opacity);
         }
     }
@@ -803,13 +818,17 @@ impl NativeRenderer {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn ensure_capsule_brushes(
         &mut self,
         preset: &str,
         glass_alpha: f32,
         specular: f32,
+        prismatic: f32,
+        light_glass: bool,
         is_studio: bool,
         art_tint: Option<Rgba>,
+        tint_strength: f32,
     ) {
         let has_live_blur = self.backdrop.is_some();
         let preset_id = match preset {
@@ -820,17 +839,22 @@ impl NativeRenderer {
         };
         let alpha = glass_alpha.clamp(0.20, 0.92);
         let spec = specular.clamp(0.0, 1.0);
+        let prism = prismatic.clamp(0.0, 1.0);
+        let t_str = tint_strength.clamp(0.0, 1.0);
         let tint_rgb = match art_tint {
-            Some(c) => 0x8000_0000 | c.rgb_key(),
-            None => 0,
+            Some(c) if t_str > 0.01 => 0x8000_0000 | c.rgb_key(),
+            _ => 0,
         };
         let key = CapsuleStopKey {
             preset_id,
             alpha_q: (alpha * 100.0).round() as u8,
             spec_q: (spec * 100.0).round() as u8,
+            prismatic_q: (prism * 100.0).round() as u8,
+            light_glass,
             is_studio,
             has_live_blur,
             tint_rgb,
+            tint_str_q: (t_str * 100.0).round() as u8,
         };
         if self.capsule_brushes.as_ref().map(|c| c.key) == Some(key) {
             return;
@@ -847,12 +871,35 @@ impl NativeRenderer {
 
         // Harmonized dominant album-art color palette (when playing with Ambient Glow ON),
         // or signature cool-blue Liquid Glass default when idle/Studio.
-        let wt_rgb = art_tint.map(|c| (c.r, c.g, c.b));
+        let wt_rgb = if t_str > 0.01 {
+            art_tint.map(|c| (c.r, c.g, c.b))
+        } else {
+            None
+        };
+        let tint_mix = (0.25 + 0.75 * t_str).clamp(0.0, 1.0);
         let studio_floor = if is_studio { 0.05 } else { 0.0 };
         let is_liquid = preset_id == 0;
         let boost = if is_liquid { 1.35 } else { 1.0 };
 
-        let (c_top, c_mid, c_bot) = match preset_id {
+        let (c_top, c_mid, c_bot) = if light_glass {
+            // Luminous Apple-style Light Frosted Liquid Glass (high readability on bright wallpapers)
+            let a_mid = (alpha * 0.65 + 0.16 + studio_floor).clamp(0.24, 0.86);
+            let a_edge = (a_mid * 0.78).clamp(0.18, 0.78);
+            if let Some(w) = wt_rgb {
+                (
+                    mix_rgb((0.92, 0.95, 0.99), w, 0.24 * tint_mix, a_edge),
+                    mix_rgb((0.82, 0.86, 0.92), w, 0.28 * tint_mix, a_mid),
+                    mix_rgb((0.88, 0.92, 0.97), w, 0.22 * tint_mix, a_edge),
+                )
+            } else {
+                (
+                    Rgba::u8(236, 242, 250, a_edge),
+                    Rgba::u8(212, 222, 236, a_mid),
+                    Rgba::u8(226, 235, 246, a_edge),
+                )
+            }
+        } else {
+            match preset_id {
             1 => {
                 // Frosted
                 let a_top = (alpha * 0.62 + 0.14 + studio_floor).min(0.88);
@@ -932,6 +979,7 @@ impl NativeRenderer {
                     )
                 }
             }
+        }
         };
 
         let base = self.make_linear_brush(&[
@@ -1028,6 +1076,24 @@ impl NativeRenderer {
             (None, None, None, None, None)
         };
 
+        let prismatic_rim = if prism > 0.02 {
+            self.make_linear_brush(&[
+                D2D1_GRADIENT_STOP { position: 0.00, color: Rgba::u8(125, 211, 252, 0.72 * prism).to_d2d() },
+                D2D1_GRADIENT_STOP { position: 0.25, color: Rgba::u8(52, 211, 153, 0.58 * prism).to_d2d() },
+                D2D1_GRADIENT_STOP { position: 0.52, color: Rgba::u8(192, 132, 252, 0.62 * prism).to_d2d() },
+                D2D1_GRADIENT_STOP { position: 0.78, color: Rgba::u8(244, 114, 182, 0.54 * prism).to_d2d() },
+                D2D1_GRADIENT_STOP { position: 1.00, color: Rgba::u8(186, 230, 253, 0.72 * prism).to_d2d() },
+            ])
+        } else {
+            None
+        };
+
+        let cursor_sheen = self.make_radial_brush(&[
+            D2D1_GRADIENT_STOP { position: 0.0, color: Rgba::new(1.0, 1.0, 1.0, (0.24 * spec.max(0.35)).min(0.30)).to_d2d() },
+            D2D1_GRADIENT_STOP { position: 0.45, color: Rgba::u8(186, 230, 253, (0.09 * spec.max(0.35)).min(0.12)).to_d2d() },
+            D2D1_GRADIENT_STOP { position: 1.0, color: Rgba::new(1.0, 1.0, 1.0, 0.0).to_d2d() },
+        ]);
+
         self.capsule_brushes = Some(CapsuleBrushCache {
             key,
             base,
@@ -1037,6 +1103,8 @@ impl NativeRenderer {
             cap_fresnel,
             inner_bevel,
             rim,
+            prismatic_rim,
+            cursor_sheen,
         });
     }
 
@@ -1059,6 +1127,7 @@ impl NativeRenderer {
         is_studio: bool,
         ambient_art: Option<&DecodedArt>,
         ambient_opacity: f32,
+        extras: LiquidGlassExtras,
     ) {
         let rad = r.min(w * 0.5).min(h * 0.5).max(0.0);
 
@@ -1085,12 +1154,23 @@ impl NativeRenderer {
             }
         }
 
-        let art_tint = if ambient_opacity > 0.01 {
-            ambient_art.map(|a| a.tint)
-        } else {
-            None
-        };
-        self.ensure_capsule_brushes(preset, glass_alpha, specular, is_studio, art_tint);
+        let art_tint = extras.tint_color.or_else(|| {
+            if ambient_opacity > 0.01 {
+                ambient_art.map(|a| a.tint)
+            } else {
+                None
+            }
+        });
+        self.ensure_capsule_brushes(
+            preset,
+            glass_alpha,
+            specular,
+            extras.prismatic,
+            extras.light_glass,
+            is_studio,
+            art_tint,
+            extras.tint_strength,
+        );
         let Some(ref cache) = self.capsule_brushes else {
             return;
         };
@@ -1228,14 +1308,34 @@ impl NativeRenderer {
                 }
 
                 if let Some(ref brush) = cache.rim {
+                    let bw = extras.border_width.clamp(0.5, 2.2);
                     brush.SetStartPoint(D2D_POINT_2F { x, y });
                     brush.SetEndPoint(D2D_POINT_2F { x: x + w, y: y + h });
-                    self.dc.DrawRoundedRectangle(
-                        &rr,
-                        brush,
-                        if is_liquid { 1.35 } else { 1.15 },
-                        None,
-                    );
+                    self.dc.DrawRoundedRectangle(&rr, brush, bw, None);
+                }
+            }
+
+            // 5. Interactive Cursor Liquid Sheen (0% idle CPU — only drawn while hovering inside capsule!)
+            if let Some((mx, my)) = extras.cursor_sheen {
+                if mx >= x && mx <= x + w && my >= y && my <= y + h {
+                    if let Some(ref cs) = cache.cursor_sheen {
+                        let rad_x = (w * 0.32).clamp(44.0, 128.0);
+                        let rad_y = (h * 0.65).clamp(32.0, 110.0);
+                        cs.SetCenter(D2D_POINT_2F { x: mx, y: my });
+                        cs.SetRadiusX(rad_x);
+                        cs.SetRadiusY(rad_y);
+                        self.dc.FillRoundedRectangle(&rr, cs);
+                    }
+                }
+            }
+
+            // 6. Prismatic Chromatic Refraction Rim (Apple iOS 26 / visionOS Liquid Glass signature!)
+            if extras.prismatic > 0.02 {
+                if let Some(ref pr) = cache.prismatic_rim {
+                    let bw = extras.border_width.clamp(0.5, 2.2);
+                    pr.SetStartPoint(D2D_POINT_2F { x, y });
+                    pr.SetEndPoint(D2D_POINT_2F { x: x + w, y: y + h });
+                    self.dc.DrawRoundedRectangle(&rr, pr, bw, None);
                 }
             }
         }

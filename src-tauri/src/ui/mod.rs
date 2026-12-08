@@ -8,7 +8,7 @@ use crate::cleaner::models::{
 use crate::core::config::{AppConfig, QuickApp};
 use crate::core::i18n::{self, Lang};
 use crate::core::perf::HardwareProfile;
-use crate::graphics::renderer::{DecodedArt, NativeRenderer, Rgba, TextAlign};
+use crate::graphics::renderer::{DecodedArt, LiquidGlassExtras, NativeRenderer, Rgba, TextAlign};
 use crate::services::airclip::QrMatrix;
 use crate::services::audio::{AppAudioSession, AudioDevice, VolumeState};
 use crate::services::lyrics::{LyricStatus, TrackLyrics};
@@ -63,7 +63,12 @@ pub enum FieldId {
     FontScale,
     FontWeight,
     GlassOpacity,
+    GlassBlur,
     Specular,
+    GlassPrismatic,
+    GlassTintStrength,
+    GlassBorderWidth,
+    GlassCornerSoftness,
     Shadow,
     HoverDelay,
     AutoCollapse,
@@ -86,7 +91,12 @@ pub enum SliderId {
     FontScale,
     FontWeight,
     GlassOpacity,
+    GlassBlur,
     Specular,
+    GlassPrismatic,
+    GlassTintStrength,
+    GlassBorderWidth,
+    GlassCornerSoftness,
     Shadow,
     HoverDelay,
     AutoCollapse,
@@ -151,6 +161,9 @@ pub enum WidgetAction {
     DownloadFont(&'static str),
     DeleteFont(&'static str),
     SetGlassPreset(&'static str),
+    SetGlassTheme(&'static str),
+    SetGlassTintMode(&'static str),
+    ToggleCursorSheen,
     ToggleAmbientGlow,
     SetAccent(&'static str),
     SetDockPosition(&'static str),
@@ -401,6 +414,7 @@ pub struct UiState {
     pub airclip_url: String,
     pub airclip_pin: String,
     pub airclip_qr: Option<QrMatrix>,
+    pub windows_light_theme: bool,
     pub quick_editor_open: bool,
     pub quick_editor_tab: u8, // 0 = My Apps, 1 = Pick Installed App, 2 = Add Web Link
     pub qa_draft_name: String,
@@ -534,6 +548,7 @@ impl UiState {
             airclip_url: String::new(),
             airclip_pin: String::new(),
             airclip_qr: None,
+            windows_light_theme: crate::services::system::is_windows_light_theme(),
             quick_editor_open: false,
             quick_editor_tab: 1,
             qa_draft_name: String::new(),
@@ -897,7 +912,7 @@ impl UiState {
             (
                 (444.0 * scale).min(CANVAS_W - 16.0),
                 (base_h + picker_extra).min(CANVAS_H - 16.0),
-                26.0 * scale,
+                (26.0 * scale * self.config.glass_corner_softness.clamp(0.5, 1.35)).clamp(10.0, 38.0),
             )
         } else if self.show_vol_hud() {
             (
@@ -2009,6 +2024,21 @@ impl UiState {
                     self.config.glass_preset = p.to_string();
                     effects.push(UiEffect::SaveConfig);
                 }
+                WidgetAction::SetGlassTheme(t) => {
+                    self.config.glass_theme = t.to_string();
+                    if t == "auto" {
+                        self.windows_light_theme = crate::services::system::is_windows_light_theme();
+                    }
+                    effects.push(UiEffect::SaveConfig);
+                }
+                WidgetAction::SetGlassTintMode(m) => {
+                    self.config.glass_tint_mode = m.to_string();
+                    effects.push(UiEffect::SaveConfig);
+                }
+                WidgetAction::ToggleCursorSheen => {
+                    self.config.glass_cursor_sheen = !self.config.glass_cursor_sheen;
+                    effects.push(UiEffect::SaveConfig);
+                }
                 WidgetAction::ToggleAmbientGlow => {
                     self.config.ambient_glow = !self.config.ambient_glow;
                     effects.push(UiEffect::SaveConfig);
@@ -2166,7 +2196,12 @@ impl UiState {
                     | SliderId::FontScale
                     | SliderId::FontWeight
                     | SliderId::GlassOpacity
+                    | SliderId::GlassBlur
                     | SliderId::Specular
+                    | SliderId::GlassPrismatic
+                    | SliderId::GlassTintStrength
+                    | SliderId::GlassBorderWidth
+                    | SliderId::GlassCornerSoftness
                     | SliderId::Shadow
                     | SliderId::HoverDelay
                     | SliderId::AutoCollapse
@@ -2230,7 +2265,7 @@ impl UiState {
             return effects;
         }
         let allowed = match field {
-            FieldId::AnimSpeed | FieldId::LyricsTransSpeed => {
+            FieldId::AnimSpeed | FieldId::LyricsTransSpeed | FieldId::GlassBorderWidth => {
                 (ch.is_ascii_digit() || ch == '.') && self.edit_buffer.len() < 6
             }
             FieldId::LyricsOffset => {
@@ -2274,7 +2309,7 @@ impl UiState {
                 continue;
             }
             let allowed = match field {
-                FieldId::AnimSpeed | FieldId::LyricsTransSpeed => {
+                FieldId::AnimSpeed | FieldId::LyricsTransSpeed | FieldId::GlassBorderWidth => {
                     (ch.is_ascii_digit() || ch == '.') && self.edit_buffer.len() < 6
                 }
                 FieldId::LyricsOffset => {
@@ -2368,8 +2403,23 @@ impl UiState {
             SliderId::GlassOpacity => {
                 self.config.glass_opacity = (val.round() / 100.0).clamp(0.20, 0.88);
             }
+            SliderId::GlassBlur => {
+                self.config.glass_blur = val.round().clamp(0.0, 36.0);
+            }
             SliderId::Specular => {
                 self.config.specular_intensity = (val.round() / 100.0).clamp(0.0, 1.0);
+            }
+            SliderId::GlassPrismatic => {
+                self.config.glass_prismatic = (val.round() / 100.0).clamp(0.0, 1.0);
+            }
+            SliderId::GlassTintStrength => {
+                self.config.glass_tint_strength = (val.round() / 100.0).clamp(0.0, 1.0);
+            }
+            SliderId::GlassBorderWidth => {
+                self.config.glass_border_width = ((val * 10.0).round() / 10.0).clamp(0.5, 2.2);
+            }
+            SliderId::GlassCornerSoftness => {
+                self.config.glass_corner_softness = (val.round() / 100.0).clamp(0.50, 1.35);
             }
             SliderId::Shadow => {
                 self.config.shadow_intensity = (val.round() / 100.0).clamp(0.0, 1.0);
@@ -2402,8 +2452,19 @@ impl UiState {
             FieldId::GlassOpacity => {
                 format!("{}", (self.config.glass_opacity * 100.0).round() as u32)
             }
+            FieldId::GlassBlur => format!("{}", self.config.glass_blur.round() as u32),
             FieldId::Specular => {
                 format!("{}", (self.config.specular_intensity * 100.0).round() as u32)
+            }
+            FieldId::GlassPrismatic => {
+                format!("{}", (self.config.glass_prismatic * 100.0).round() as u32)
+            }
+            FieldId::GlassTintStrength => {
+                format!("{}", (self.config.glass_tint_strength * 100.0).round() as u32)
+            }
+            FieldId::GlassBorderWidth => format!("{:.1}", self.config.glass_border_width),
+            FieldId::GlassCornerSoftness => {
+                format!("{}", (self.config.glass_corner_softness * 100.0).round() as u32)
             }
             FieldId::Shadow => {
                 format!("{}", (self.config.shadow_intensity * 100.0).round() as u32)
@@ -2475,9 +2536,44 @@ impl UiState {
                     changed = false;
                 }
             }
+            FieldId::GlassBlur => {
+                if let Ok(v) = raw.parse::<f32>() {
+                    self.config.glass_blur = v.clamp(0.0, 36.0);
+                } else {
+                    changed = false;
+                }
+            }
             FieldId::Specular => {
                 if let Ok(v) = raw.parse::<f32>() {
                     self.config.specular_intensity = (v / 100.0).clamp(0.0, 1.0);
+                } else {
+                    changed = false;
+                }
+            }
+            FieldId::GlassPrismatic => {
+                if let Ok(v) = raw.parse::<f32>() {
+                    self.config.glass_prismatic = (v / 100.0).clamp(0.0, 1.0);
+                } else {
+                    changed = false;
+                }
+            }
+            FieldId::GlassTintStrength => {
+                if let Ok(v) = raw.parse::<f32>() {
+                    self.config.glass_tint_strength = (v / 100.0).clamp(0.0, 1.0);
+                } else {
+                    changed = false;
+                }
+            }
+            FieldId::GlassBorderWidth => {
+                if let Ok(v) = raw.parse::<f32>() {
+                    self.config.glass_border_width = v.clamp(0.5, 2.2);
+                } else {
+                    changed = false;
+                }
+            }
+            FieldId::GlassCornerSoftness => {
+                if let Ok(v) = raw.parse::<f32>() {
+                    self.config.glass_corner_softness = (v / 100.0).clamp(0.50, 1.35);
                 } else {
                     changed = false;
                 }
@@ -2676,7 +2772,45 @@ impl UiState {
             };
 
         // Sync real-time DWM GPU Gaussian-blurred backdrop strictly to our morphing capsule!
-        r.sync_backdrop(cx, cy, cw, ch, cr, &self.config.glass_preset, 1.0);
+        r.sync_backdrop(
+            cx,
+            cy,
+            cw,
+            ch,
+            cr,
+            &self.config.glass_preset,
+            self.config.glass_blur,
+            1.0,
+        );
+
+        let tint_color = match self.config.glass_tint_mode.as_str() {
+            "clear" => None,
+            "ice" => Some(Rgba::u8(56, 189, 248, 1.0)),
+            "violet" => Some(Rgba::u8(167, 139, 250, 1.0)),
+            "warm" => Some(Rgba::u8(251, 191, 36, 1.0)),
+            _ => ambient_art.map(|a| a.tint),
+        };
+        let light_glass = match self.config.glass_theme.as_str() {
+            "light" => true,
+            "auto" => self.windows_light_theme,
+            _ => false,
+        };
+        let glass_extras = LiquidGlassExtras {
+            prismatic: self.config.glass_prismatic,
+            cursor_sheen: if self.config.glass_cursor_sheen && self.hovered {
+                Some((self.mouse_x, self.mouse_y))
+            } else {
+                None
+            },
+            tint_color,
+            tint_strength: if self.config.glass_tint_mode == "clear" {
+                0.0
+            } else {
+                self.config.glass_tint_strength
+            },
+            light_glass,
+            border_width: self.config.glass_border_width,
+        };
 
         r.draw_liquid_capsule(
             cx,
@@ -2691,6 +2825,7 @@ impl UiState {
             self.show_studio(),
             ambient_art,
             ambient_opacity,
+            glass_extras,
         );
 
         // Clip interior cleanly inside capsule bounds
@@ -7432,6 +7567,300 @@ impl UiState {
                     tr.ambient_sub,
                     amb,
                     WidgetAction::ToggleAmbientGlow,
+                    accent,
+                    family,
+                    fscale,
+                    base_w,
+                    crisp,
+                );
+
+                // 1. Glass Mode (Dark | Light | Auto Windows Theme)
+                r.draw_text(
+                    tr.glass_theme_title,
+                    inner_x,
+                    y,
+                    row_w,
+                    18.0,
+                    family,
+                    11.5 * fscale,
+                    600,
+                    Rgba::new(1.0, 1.0, 1.0, 0.88),
+                    TextAlign::Left,
+                    crisp,
+                );
+                y += 22.0;
+                let themes = [
+                    ("dark", tr.glass_theme_dark),
+                    ("light", tr.glass_theme_light),
+                    ("auto", tr.glass_theme_auto),
+                ];
+                let th_w = (row_w - 16.0) / 3.0;
+                for (i, (tid, tlbl)) in themes.iter().enumerate() {
+                    let tr_r = RectF {
+                        x: inner_x + i as f32 * (th_w + 8.0),
+                        y,
+                        w: th_w,
+                        h: 28.0,
+                    };
+                    let active = self.config.glass_theme == *tid;
+                    let hov = tr_r.contains(self.mouse_x, self.mouse_y);
+                    r.fill_rounded_rect(
+                        tr_r.x,
+                        tr_r.y,
+                        tr_r.w,
+                        tr_r.h,
+                        10.0,
+                        if active {
+                            accent.with_alpha(0.28)
+                        } else {
+                            Rgba::new(1.0, 1.0, 1.0, if hov { 0.14 } else { 0.06 })
+                        },
+                    );
+                    r.draw_rounded_rect(
+                        tr_r.x,
+                        tr_r.y,
+                        tr_r.w,
+                        tr_r.h,
+                        10.0,
+                        1.0,
+                        if active {
+                            accent.with_alpha(0.85)
+                        } else {
+                            Rgba::new(1.0, 1.0, 1.0, 0.14)
+                        },
+                    );
+                    r.draw_text(
+                        tlbl,
+                        tr_r.x,
+                        tr_r.y,
+                        tr_r.w,
+                        tr_r.h,
+                        family,
+                        11.2 * fscale,
+                        600,
+                        Rgba::new(1.0, 1.0, 1.0, 0.96),
+                        TextAlign::Center,
+                        crisp,
+                    );
+                    if tr_r.y + tr_r.h > view_y && tr_r.y < view_y + view_h {
+                        self.widgets.push(HitItem {
+                            rect: tr_r,
+                            action: WidgetAction::SetGlassTheme(tid),
+                        });
+                    }
+                }
+                y += 38.0;
+
+                // 2. Backdrop Blur Radius (0..36 px)
+                let blur_v = self.config.glass_blur.round();
+                y = self.draw_slider_num_row(
+                    r,
+                    inner_x,
+                    y,
+                    row_w,
+                    view_y,
+                    view_h,
+                    tr.glass_blur_title,
+                    tr.glass_blur_sub,
+                    SliderId::GlassBlur,
+                    blur_v,
+                    0.0,
+                    36.0,
+                    FieldId::GlassBlur,
+                    "px",
+                    accent,
+                    family,
+                    fscale,
+                    base_w,
+                    crisp,
+                );
+
+                // 3. Prismatic Chromatic Rim (0..100%)
+                let pr_pct = (self.config.glass_prismatic * 100.0).round();
+                y = self.draw_slider_num_row(
+                    r,
+                    inner_x,
+                    y,
+                    row_w,
+                    view_y,
+                    view_h,
+                    tr.glass_prismatic_title,
+                    tr.glass_prismatic_sub,
+                    SliderId::GlassPrismatic,
+                    pr_pct,
+                    0.0,
+                    100.0,
+                    FieldId::GlassPrismatic,
+                    "%",
+                    accent,
+                    family,
+                    fscale,
+                    base_w,
+                    crisp,
+                );
+
+                // 4. Interactive Cursor Liquid Sheen toggle
+                let cs_on = self.config.glass_cursor_sheen;
+                y = self.draw_toggle_row(
+                    r,
+                    inner_x,
+                    y,
+                    row_w,
+                    view_y,
+                    view_h,
+                    tr.glass_cursor_sheen_title,
+                    tr.glass_cursor_sheen_sub,
+                    cs_on,
+                    WidgetAction::ToggleCursorSheen,
+                    accent,
+                    family,
+                    fscale,
+                    base_w,
+                    crisp,
+                );
+
+                // 5. Glass Tint Mode (Clear | Album | Ice | Violet | Warm) + Strength
+                r.draw_text(
+                    tr.glass_tint_title,
+                    inner_x,
+                    y,
+                    row_w,
+                    18.0,
+                    family,
+                    11.5 * fscale,
+                    600,
+                    Rgba::new(1.0, 1.0, 1.0, 0.88),
+                    TextAlign::Left,
+                    crisp,
+                );
+                y += 22.0;
+                let tints = [
+                    ("clear", tr.glass_tint_clear),
+                    ("album", tr.glass_tint_album),
+                    ("ice", tr.glass_tint_ice),
+                    ("violet", tr.glass_tint_violet),
+                    ("warm", tr.glass_tint_warm),
+                ];
+                let tm_w = (row_w - 24.0) / 5.0;
+                for (i, (mid, mlbl)) in tints.iter().enumerate() {
+                    let mr = RectF {
+                        x: inner_x + i as f32 * (tm_w + 6.0),
+                        y,
+                        w: tm_w,
+                        h: 26.0,
+                    };
+                    let active = self.config.glass_tint_mode == *mid;
+                    let hov = mr.contains(self.mouse_x, self.mouse_y);
+                    r.fill_rounded_rect(
+                        mr.x,
+                        mr.y,
+                        mr.w,
+                        mr.h,
+                        9.0,
+                        if active {
+                            accent.with_alpha(0.28)
+                        } else {
+                            Rgba::new(1.0, 1.0, 1.0, if hov { 0.14 } else { 0.06 })
+                        },
+                    );
+                    r.draw_rounded_rect(
+                        mr.x,
+                        mr.y,
+                        mr.w,
+                        mr.h,
+                        9.0,
+                        1.0,
+                        if active {
+                            accent.with_alpha(0.85)
+                        } else {
+                            Rgba::new(1.0, 1.0, 1.0, 0.14)
+                        },
+                    );
+                    r.draw_text(
+                        mlbl,
+                        mr.x,
+                        mr.y,
+                        mr.w,
+                        mr.h,
+                        family,
+                        10.2 * fscale,
+                        600,
+                        Rgba::new(1.0, 1.0, 1.0, 0.96),
+                        TextAlign::Center,
+                        crisp,
+                    );
+                    if mr.y + mr.h > view_y && mr.y < view_y + view_h {
+                        self.widgets.push(HitItem {
+                            rect: mr,
+                            action: WidgetAction::SetGlassTintMode(mid),
+                        });
+                    }
+                }
+                y += 36.0;
+
+                let ts_pct = (self.config.glass_tint_strength * 100.0).round();
+                y = self.draw_slider_num_row(
+                    r,
+                    inner_x,
+                    y,
+                    row_w,
+                    view_y,
+                    view_h,
+                    tr.glass_tint_str_title,
+                    tr.glass_tint_str_sub,
+                    SliderId::GlassTintStrength,
+                    ts_pct,
+                    0.0,
+                    100.0,
+                    FieldId::GlassTintStrength,
+                    "%",
+                    accent,
+                    family,
+                    fscale,
+                    base_w,
+                    crisp,
+                );
+
+                // 6. Border Weight (0.5..2.2 px) & Corner Softness (50..135%)
+                let bw_v = self.config.glass_border_width;
+                y = self.draw_slider_num_row(
+                    r,
+                    inner_x,
+                    y,
+                    row_w,
+                    view_y,
+                    view_h,
+                    tr.glass_border_title,
+                    tr.glass_border_sub,
+                    SliderId::GlassBorderWidth,
+                    bw_v,
+                    0.5,
+                    2.2,
+                    FieldId::GlassBorderWidth,
+                    "px",
+                    accent,
+                    family,
+                    fscale,
+                    base_w,
+                    crisp,
+                );
+
+                let cs_pct = (self.config.glass_corner_softness * 100.0).round();
+                y = self.draw_slider_num_row(
+                    r,
+                    inner_x,
+                    y,
+                    row_w,
+                    view_y,
+                    view_h,
+                    tr.glass_corner_title,
+                    tr.glass_corner_sub,
+                    SliderId::GlassCornerSoftness,
+                    cs_pct,
+                    50.0,
+                    135.0,
+                    FieldId::GlassCornerSoftness,
+                    "%",
                     accent,
                     family,
                     fscale,

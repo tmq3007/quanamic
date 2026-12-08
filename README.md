@@ -4,11 +4,15 @@
 
 **Native Liquid Glass Dynamic Island & Productivity Hub for Windows 10 / 11**
 
-**English** · [Tiếng Việt](README.vi.md)
+<p>
+  <a href="README.md"><img src="https://img.shields.io/badge/English-Active-34d399?style=for-the-badge" alt="English" /></a>
+  &nbsp;
+  <a href="README.vi.md"><img src="https://img.shields.io/badge/Ti%E1%BA%BFng%20Vi%E1%BB%87t-Switch-1e293b?style=for-the-badge" alt="Tiếng Việt" /></a>
+</p>
 
 [![Rust](https://img.shields.io/badge/Rust-Native%20Win32-orange?style=flat-square&logo=rust)](https://www.rust-lang.org/)
 [![Platform](https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-0078D6?style=flat-square&logo=windows)](https://github.com/tmq3007/quanamic)
-[![Binary Size](https://img.shields.io/badge/Binary-~982%20KB-34d399?style=flat-square)](#performance-budget)
+[![Binary Size](https://img.shields.io/badge/Binary-~996%20KB-34d399?style=flat-square)](#performance-budget)
 [![Idle CPU](https://img.shields.io/badge/Idle%20CPU-0.0%25-38bdf8?style=flat-square)](#performance-budget)
 [![RAM](https://img.shields.io/badge/RAM-~11--13%20MB-a78bfa?style=flat-square)](#performance-budget)
 [![License](https://img.shields.io/badge/License-GPL--3.0-blue?style=flat-square)](LICENSE)
@@ -46,6 +50,7 @@
 - **Quick Sticky Notes (`Notes`):** Jot down and pin up to 6 short reminders with instant live **IMM32 Vietnamese/CJK IME** composition (no legacy white Windows popup).
 
 ### 3. Quanamic Studio (`536 × 412 DIP`)
+- **Full Liquid Glass Customization:** Tune **Backdrop Blur (`0–36 px`)**, **Prismatic Rainbow Rim (`0–100%`)**, **Interactive Cursor Liquid Sheen**, **Adaptive Album / Manual Glass Tint (`Clear | Album | Ice | Violet | Warm`)**, **Glass Mode (`Dark | Light | Auto Windows Theme`)**, **Border Weight (`0.5–2.2 px`)**, and **Corner Softness (`50–135%`)**.
 - **On-Demand Font Search & Downloader:** Search, filter (*All / Vietnamese / Local / Cloud*), download official SIL OFL fonts directly to `%APPDATA%\Quanamic\fonts\` via DirectWrite `IDWriteFactory5`, and delete cached fonts anytime.
 - **PC Boost, Process Manager & System Cleaner:**
   - **One-Click PC Boost:** Safely trims working-set RAM across accessible user processes.
@@ -59,7 +64,7 @@
 
 | Metric | Target / Measured |
 |---|---|
-| **Standalone Binary (`quanamic.exe`)** | `~982 KB` (`opt-level = "z"`, fat LTO, stripped) |
+| **Standalone Binary (`quanamic.exe`)** | `~996 KB` (`opt-level = "z"`, fat LTO, stripped) |
 | **Idle CPU Usage** | `0.0%` (demand-driven `MsgWaitForMultipleObjectsEx(INFINITE)`) |
 | **Working Set RAM** | `~11–13 MB` (zero per-frame Direct2D allocations, idle DXGI/working-set trim) |
 | **Third-Party Dependencies** | Strictly `serde`, `serde_json`, `windows-core`, `windows` |
