@@ -468,3 +468,14 @@ pub fn draw_net_pulse_icon(r: &NativeRenderer, cx: f32, cy: f32, color: Rgba) {
     r.draw_line(cx + 0.3, cy - 1.8, cx + 2.3, cy - 4.0, 1.35, up_c);
     r.draw_line(cx + 4.3, cy - 1.8, cx + 2.3, cy - 4.0, 1.35, up_c);
 }
+
+/// Minimalist dual-screen crossing icon for Borderless KVM (Mouse & Keyboard Without Borders).
+pub fn draw_borderless_icon(r: &NativeRenderer, cx: f32, cy: f32, color: Rgba) {
+    // Left screen & Right screen
+    r.draw_rounded_rect(cx - 6.0, cy - 4.2, 5.2, 8.4, 1.4, 1.3, color);
+    r.draw_rounded_rect(cx + 0.8, cy - 4.2, 5.2, 8.4, 1.4, 1.3, color.with_alpha(color.a * 0.82));
+    // Seamless crossing arrow bridging across the border
+    r.draw_line(cx - 2.4, cy, cx + 2.6, cy, 1.4, color);
+    r.draw_line(cx + 1.0, cy - 1.7, cx + 2.7, cy, 1.4, color);
+    r.draw_line(cx + 1.0, cy + 1.7, cx + 2.7, cy, 1.4, color);
+}

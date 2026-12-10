@@ -18,6 +18,7 @@ use core::tray::{self, TrayIcon, CMD_OPEN_CLEANER, CMD_OPEN_STUDIO, CMD_QUIT, CM
 use graphics::renderer::NativeRenderer;
 use services::airclip::{AirClipController, AirClipEvent};
 use services::audio::{self, AudioDevice, VolumeState};
+use services::borderless::{BorderlessController, BorderlessEvent};
 use services::fonts::{self, FontController};
 use services::lyrics::{self, LyricsController};
 use services::media::{self, MediaCommand, MediaController};
@@ -92,6 +93,7 @@ const WM_APP_AIRCLIP: u32 = WM_APP + 12;
 const WM_APP_OCR: u32 = WM_APP + 13;
 const WM_APP_QR_SCAN: u32 = WM_APP + 14;
 const WM_APP_NET_PING: u32 = WM_APP + 15;
+const WM_APP_BORDERLESS: u32 = WM_APP + 16;
 const WM_DROPFILES_MSG: u32 = 0x0233;
 const WM_CLIPBOARDUPDATE_MSG: u32 = 0x031D;
 const WM_MOUSEACTIVATE_MSG: u32 = 0x0021;
@@ -135,6 +137,7 @@ struct AppContext {
     weather_ctrl: WeatherController,
     font_ctrl: FontController,
     airclip_ctrl: AirClipController,
+    borderless_ctrl: BorderlessController,
     brightness_ctrl: services::power_suite::BrightnessController,
     ocr_result: Arc<Mutex<Option<Result<String, String>>>>,
     qr_scan_result: Arc<Mutex<Option<Result<String, String>>>>,
@@ -1156,6 +1159,12 @@ fn apply_effects(ctx: &mut AppContext, effects: Vec<UiEffect>) {
             }
             UiEffect::ToggleAirClip(enable) => {
                 if enable {
+                    ctx.airclip_ctrl.configure_identity(
+                        &ctx.ui.config.airclip_device_id,
+                        &ctx.ui.config.airclip_device_name,
+                        ctx.ui.config.airclip_discoverable,
+                        &ctx.ui.config.airclip_trusted_peers,
+                    );
                     if let Some(cur) = tools::read_clipboard_text() {
                         ctx.airclip_ctrl.update_pc_clipboard(&cur);
                     }
@@ -1168,6 +1177,7 @@ fn apply_effects(ctx: &mut AppContext, effects: Vec<UiEffect>) {
                         ctx.ui.airclip_pin = pin;
                         ctx.ui.airclip_qr =
                             services::airclip::encode_qr_v3_l(&ctx.airclip_ctrl.qr_url());
+                        ctx.ui.airclip_peers = ctx.airclip_ctrl.nearby_peers();
                         sounds::play_system_sound(SystemSound::Connect);
                     }
                 } else {
@@ -1176,6 +1186,8 @@ fn apply_effects(ctx: &mut AppContext, effects: Vec<UiEffect>) {
                     ctx.ui.airclip_url.clear();
                     ctx.ui.airclip_pin.clear();
                     ctx.ui.airclip_qr = None;
+                    ctx.ui.airclip_offer = None;
+                    ctx.ui.airclip_transfer = None;
                 }
                 ctx.ui.dirty = true;
             }
@@ -1185,6 +1197,181 @@ fn apply_effects(ctx: &mut AppContext, effects: Vec<UiEffect>) {
                         ctx.ui.shelf.items.iter().map(|i| i.path.clone()).collect();
                     ctx.airclip_ctrl.sync_shelf_files(&shelf_paths);
                 }
+            }
+            UiEffect::AirClipScanPeers => {
+                ctx.airclip_ctrl.configure_identity(
+                    &ctx.ui.config.airclip_device_id,
+                    &ctx.ui.config.airclip_device_name,
+                    ctx.ui.config.airclip_discoverable,
+                    &ctx.ui.config.airclip_trusted_peers,
+                );
+                ctx.airclip_ctrl.start_discovery(ctx.hwnd, WM_APP_AIRCLIP);
+                ctx.airclip_ctrl.probe_nearby_peers();
+                ctx.ui.airclip_peers = ctx.airclip_ctrl.nearby_peers();
+                ctx.ui.dirty = true;
+            }
+            UiEffect::AirClipPairManual(raw) => {
+                ctx.airclip_ctrl.configure_identity(
+                    &ctx.ui.config.airclip_device_id,
+                    &ctx.ui.config.airclip_device_name,
+                    ctx.ui.config.airclip_discoverable,
+                    &ctx.ui.config.airclip_trusted_peers,
+                );
+                // Ensure local server has a port to advertise back during pairing
+                if !ctx.ui.airclip_running {
+                    if let Ok((url, pin)) = ctx.airclip_ctrl.start(ctx.hwnd, WM_APP_AIRCLIP) {
+                        ctx.ui.airclip_running = true;
+                        ctx.ui.airclip_url = url;
+                        ctx.ui.airclip_pin = pin;
+                        ctx.ui.airclip_qr =
+                            services::airclip::encode_qr_v3_l(&ctx.airclip_ctrl.qr_url());
+                    }
+                }
+                // Allow either full URL (`http://IP:Port/?pin=XXXX`) or `IP:Port PIN` separated by space
+                let (host_part, pin_part) = match raw.trim().split_once(' ') {
+                    Some((h, p)) if !h.contains("pin=") => (h.trim(), p.trim()),
+                    _ => (raw.trim(), ""),
+                };
+                ctx.airclip_ctrl
+                    .pair_manual_peer(host_part, pin_part, ctx.hwnd, WM_APP_AIRCLIP);
+            }
+            UiEffect::AirClipSendClipboard(peer_id) => {
+                let target_peer = ctx
+                    .ui
+                    .airclip_peers
+                    .iter()
+                    .find(|p| p.device_id == peer_id)
+                    .cloned()
+                    .or_else(|| ctx.airclip_ctrl.nearby_peers().into_iter().find(|p| p.device_id == peer_id));
+                if let Some(peer) = target_peer {
+                    let clip = tools::read_clipboard_text()
+                        .or_else(|| ctx.ui.clipboard.items.first().cloned())
+                        .unwrap_or_default();
+                    if !clip.trim().is_empty() {
+                        ctx.airclip_ctrl.send_clipboard_to_peer(
+                            peer,
+                            clip,
+                            false,
+                            ctx.hwnd,
+                            WM_APP_AIRCLIP,
+                        );
+                    }
+                }
+            }
+            UiEffect::AirClipSendShelf(peer_id) => {
+                let target_peer = ctx
+                    .ui
+                    .airclip_peers
+                    .iter()
+                    .find(|p| p.device_id == peer_id)
+                    .cloned()
+                    .or_else(|| ctx.airclip_ctrl.nearby_peers().into_iter().find(|p| p.device_id == peer_id));
+                if let Some(peer) = target_peer {
+                    let shelf_paths: Vec<String> =
+                        ctx.ui.shelf.items.iter().map(|i| i.path.clone()).collect();
+                    if !shelf_paths.is_empty() {
+                        ctx.airclip_ctrl.send_files_to_peer(
+                            peer,
+                            shelf_paths,
+                            ctx.hwnd,
+                            WM_APP_AIRCLIP,
+                        );
+                    }
+                }
+            }
+            UiEffect::AirClipRespondOffer {
+                offer_id,
+                accept,
+                trust,
+            } => {
+                ctx.airclip_ctrl.respond_offer(&offer_id, accept, trust);
+                if ctx
+                    .ui
+                    .airclip_offer
+                    .as_ref()
+                    .map(|o| o.offer_id == offer_id)
+                    .unwrap_or(false)
+                {
+                    ctx.ui.airclip_offer = None;
+                }
+                ctx.ui.dirty = true;
+            }
+            UiEffect::AirClipSyncIdentity => {
+                ctx.airclip_ctrl.configure_identity(
+                    &ctx.ui.config.airclip_device_id,
+                    &ctx.ui.config.airclip_device_name,
+                    ctx.ui.config.airclip_discoverable,
+                    &ctx.ui.config.airclip_trusted_peers,
+                );
+                if ctx.ui.config.airclip_discoverable || ctx.ui.airclip_running {
+                    ctx.airclip_ctrl.start_discovery(ctx.hwnd, WM_APP_AIRCLIP);
+                } else {
+                    ctx.airclip_ctrl.stop_discovery();
+                }
+            }
+            UiEffect::BorderlessToggle(enable) => {
+                ctx.borderless_ctrl.configure(
+                    &ctx.ui.config.airclip_device_id,
+                    &ctx.ui.config.airclip_device_name,
+                    &ctx.ui.config.borderless_security_key,
+                    ctx.ui.config.borderless_remote_edge,
+                    ctx.ui.config.borderless_wrap_mouse,
+                );
+                if enable {
+                    match ctx.borderless_ctrl.start(ctx.hwnd, WM_APP_BORDERLESS, true) {
+                        Ok(_) => {
+                            ctx.ui.borderless_peers = ctx.borderless_ctrl.peers_snapshot();
+                            sounds::play_system_sound(SystemSound::Connect);
+                        }
+                        Err(e) => {
+                            ctx.ui.config.borderless_enabled = false;
+                            ctx.ui.push_device_banner("Borderless", "Start failed", &e, "#f87171");
+                        }
+                    }
+                } else {
+                    ctx.borderless_ctrl.stop();
+                    ctx.ui.borderless_active_remote = None;
+                    ctx.ui.borderless_peers = ctx.borderless_ctrl.peers_snapshot();
+                }
+                ctx.ui.dirty = true;
+            }
+            UiEffect::BorderlessSyncConfig => {
+                ctx.borderless_ctrl.configure(
+                    &ctx.ui.config.airclip_device_id,
+                    &ctx.ui.config.airclip_device_name,
+                    &ctx.ui.config.borderless_security_key,
+                    ctx.ui.config.borderless_remote_edge,
+                    ctx.ui.config.borderless_wrap_mouse,
+                );
+            }
+            UiEffect::BorderlessScanPeers => {
+                if ctx.ui.config.borderless_enabled {
+                    ctx.borderless_ctrl.probe_peers();
+                    ctx.ui.borderless_peers = ctx.borderless_ctrl.peers_snapshot();
+                    ctx.ui.dirty = true;
+                }
+            }
+            UiEffect::BorderlessConnect(host) => {
+                ctx.borderless_ctrl.configure(
+                    &ctx.ui.config.airclip_device_id,
+                    &ctx.ui.config.airclip_device_name,
+                    &ctx.ui.config.borderless_security_key,
+                    ctx.ui.config.borderless_remote_edge,
+                    ctx.ui.config.borderless_wrap_mouse,
+                );
+                if !ctx.ui.config.borderless_enabled {
+                    ctx.ui.config.borderless_enabled = true;
+                    let _ = ctx.borderless_ctrl.start(ctx.hwnd, WM_APP_BORDERLESS, true);
+                    let _ = config::save_config(&ctx.ui.config);
+                }
+                ctx.borderless_ctrl
+                    .connect_to_peer(&host, ctx.hwnd, WM_APP_BORDERLESS);
+            }
+            UiEffect::BorderlessSwitchRemote => {
+                ctx.borderless_ctrl.switch_to_remote_now();
+            }
+            UiEffect::BorderlessReturnLocal => {
+                ctx.borderless_ctrl.return_to_local_now();
             }
         }
     }
@@ -1592,9 +1779,97 @@ unsafe extern "system" fn wnd_proc(
             } else if let Some(text) = tools::read_clipboard_text() {
                 with_ctx(|ctx| {
                     ctx.airclip_ctrl.update_pc_clipboard(&text);
+                    if ctx.ui.config.airclip_auto_clip_sync
+                        && ctx.airclip_ctrl.should_auto_sync_clipboard(&text)
+                    {
+                        for peer in ctx.airclip_ctrl.nearby_peers() {
+                            if peer.trusted {
+                                ctx.airclip_ctrl.send_clipboard_to_peer(
+                                    peer,
+                                    text.clone(),
+                                    true,
+                                    ctx.hwnd,
+                                    WM_APP_AIRCLIP,
+                                );
+                            }
+                        }
+                    }
+                    if ctx.ui.config.borderless_enabled
+                        && ctx.ui.config.borderless_share_clipboard
+                        && ctx.airclip_ctrl.should_auto_sync_clipboard(&text)
+                    {
+                        ctx.borderless_ctrl.send_clipboard(&text);
+                    }
                     ctx.ui.on_clipboard_text(text);
                 });
             }
+            LRESULT(0)
+        }
+        WM_APP_BORDERLESS => {
+            with_ctx(|ctx| {
+                let events = ctx.borderless_ctrl.take_events();
+                for ev in events {
+                    match ev {
+                        BorderlessEvent::PeersUpdated(peers) => {
+                            ctx.ui.borderless_peers = peers;
+                            ctx.ui.dirty = true;
+                        }
+                        BorderlessEvent::PeerConnected {
+                            peer_name,
+                            peer_ip,
+                        } => {
+                            ctx.ui.push_device_banner(
+                                "Borderless",
+                                &format!("Connected: {peer_name}"),
+                                &peer_ip,
+                                "#38bdf8",
+                            );
+                            sounds::play_system_sound(SystemSound::Connect);
+                        }
+                        BorderlessEvent::PeerDisconnected { peer_name, reason } => {
+                            ctx.ui.borderless_active_remote = None;
+                            ctx.ui.push_device_banner(
+                                "Borderless",
+                                &peer_name,
+                                &reason,
+                                "#94a3b8",
+                            );
+                        }
+                        BorderlessEvent::ControlChanged { remote_peer_name } => {
+                            ctx.ui.borderless_active_remote = remote_peer_name.clone();
+                            if let Some(ref name) = remote_peer_name {
+                                ctx.ui.push_device_banner(
+                                    "Borderless",
+                                    &format!("-> {name}"),
+                                    "Ctrl+Alt+Home to return",
+                                    "#34d399",
+                                );
+                            }
+                            ctx.ui.dirty = true;
+                        }
+                        BorderlessEvent::ClipboardReceived { text, peer_name } => {
+                            let _ = tools::write_clipboard_text(ctx.hwnd, &text);
+                            ctx.airclip_ctrl.update_pc_clipboard(&text);
+                            let preview: String = text.replace('\n', " ").chars().take(44).collect();
+                            ctx.ui.on_clipboard_text(text);
+                            ctx.ui.push_device_banner(
+                                "Borderless",
+                                &format!("{peer_name} -> Clipboard"),
+                                &preview,
+                                "#38bdf8",
+                            );
+                        }
+                        BorderlessEvent::Error { message } => {
+                            ctx.ui.push_device_banner(
+                                "Borderless",
+                                "KVM",
+                                &message,
+                                "#f87171",
+                            );
+                        }
+                    }
+                }
+            });
             LRESULT(0)
         }
         WM_APP_AIRCLIP => {
@@ -1608,7 +1883,13 @@ unsafe extern "system" fn wnd_proc(
                             let _ = tools::write_clipboard_text(ctx.hwnd, &text);
                             ctx.airclip_ctrl.update_pc_clipboard(&text);
                             let preview: String = text.replace('\n', " ").chars().take(44).collect();
-                            ctx.ui.on_clipboard_text(text);
+                            if ctx.ui.config.borderless_enabled
+                        && ctx.ui.config.borderless_share_clipboard
+                        && ctx.airclip_ctrl.should_auto_sync_clipboard(&text)
+                    {
+                        ctx.borderless_ctrl.send_clipboard(&text);
+                    }
+                    ctx.ui.on_clipboard_text(text);
                             ctx.ui.push_device_banner(
                                 "AirClip",
                                 &format!("{sender} -> PC"),
@@ -1635,6 +1916,7 @@ unsafe extern "system" fn wnd_proc(
                             size_bytes,
                             sender,
                         } => {
+                            ctx.ui.airclip_transfer = None;
                             ctx.ui.shelf.add_path(path.clone());
                             if ctx.ui.airclip_running {
                                 let shelf_paths: Vec<String> =
@@ -1654,6 +1936,73 @@ unsafe extern "system" fn wnd_proc(
                                 "#a78bfa",
                             );
                             sounds::play_system_sound(SystemSound::Drop);
+                        }
+                        AirClipEvent::PeersUpdated(peers) => {
+                            ctx.ui.airclip_peers = peers;
+                            ctx.ui.dirty = true;
+                        }
+                        AirClipEvent::IncomingOffer(info) => {
+                            ctx.ui.airclip_offer = Some(info);
+                            ctx.ui.dirty = true;
+                            sounds::play_system_sound(SystemSound::Connect);
+                        }
+                        AirClipEvent::OfferExpired { offer_id } => {
+                            if ctx
+                                .ui
+                                .airclip_offer
+                                .as_ref()
+                                .map(|o| o.offer_id == offer_id)
+                                .unwrap_or(false)
+                            {
+                                ctx.ui.airclip_offer = None;
+                                ctx.ui.dirty = true;
+                            }
+                        }
+                        AirClipEvent::TransferProgress(prog) => {
+                            ctx.ui.airclip_transfer = Some(prog);
+                            ctx.ui.dirty = true;
+                        }
+                        AirClipEvent::TransferDone {
+                            peer_name,
+                            summary,
+                            outgoing,
+                        } => {
+                            ctx.ui.airclip_transfer = None;
+                            let dir = if outgoing {
+                                format!("PC -> {peer_name}")
+                            } else {
+                                format!("{peer_name} -> PC")
+                            };
+                            ctx.ui
+                                .push_device_banner("AirClip", &dir, &summary, "#34d399");
+                            sounds::play_system_sound(SystemSound::Drop);
+                        }
+                        AirClipEvent::TransferError { peer_name, message } => {
+                            ctx.ui.airclip_transfer = None;
+                            ctx.ui.push_device_banner(
+                                "AirClip",
+                                &peer_name,
+                                &message,
+                                "#f87171",
+                            );
+                        }
+                        AirClipEvent::PeerTrusted(tp) => {
+                            if let Some(ex) = ctx
+                                .ui
+                                .config
+                                .airclip_trusted_peers
+                                .iter_mut()
+                                .find(|x| x.device_id == tp.device_id)
+                            {
+                                ex.name = tp.name;
+                                ex.token = tp.token;
+                            } else {
+                                ctx.ui.config.airclip_trusted_peers.push(tp);
+                                if ctx.ui.config.airclip_trusted_peers.len() > 24 {
+                                    ctx.ui.config.airclip_trusted_peers.remove(0);
+                                }
+                            }
+                            let _ = config::save_config(&ctx.ui.config);
                         }
                     }
                 }
@@ -1683,7 +2032,13 @@ unsafe extern "system" fn wnd_proc(
                             let _ = tools::write_clipboard_text(ctx.hwnd, &text);
                             ctx.airclip_ctrl.update_pc_clipboard(&text);
                             let preview: String = text.replace('\n', " ").chars().take(48).collect();
-                            ctx.ui.on_clipboard_text(text);
+                            if ctx.ui.config.borderless_enabled
+                        && ctx.ui.config.borderless_share_clipboard
+                        && ctx.airclip_ctrl.should_auto_sync_clipboard(&text)
+                    {
+                        ctx.borderless_ctrl.send_clipboard(&text);
+                    }
+                    ctx.ui.on_clipboard_text(text);
                             ctx.ui.push_device_banner("Screen OCR", "Copied Text", &preview, "#38bdf8");
                             sounds::play_system_sound(SystemSound::Pick);
                         }
@@ -1710,7 +2065,13 @@ unsafe extern "system" fn wnd_proc(
                             let _ = tools::write_clipboard_text(ctx.hwnd, &text);
                             ctx.airclip_ctrl.update_pc_clipboard(&text);
                             let preview: String = text.replace('\n', " ").chars().take(48).collect();
-                            ctx.ui.on_clipboard_text(text);
+                            if ctx.ui.config.borderless_enabled
+                        && ctx.ui.config.borderless_share_clipboard
+                        && ctx.airclip_ctrl.should_auto_sync_clipboard(&text)
+                    {
+                        ctx.borderless_ctrl.send_clipboard(&text);
+                    }
+                    ctx.ui.on_clipboard_text(text);
                             ctx.ui.push_device_banner("QR Scanner", tr.qr_scan_done, &preview, "#34d399");
                             sounds::play_system_sound(SystemSound::Pick);
                         }
@@ -2270,6 +2631,29 @@ fn main() {
         }
     }
 
+    let airclip_ctrl = AirClipController::new();
+    airclip_ctrl.configure_identity(
+        &initial_cfg.airclip_device_id,
+        &initial_cfg.airclip_device_name,
+        initial_cfg.airclip_discoverable,
+        &initial_cfg.airclip_trusted_peers,
+    );
+    if initial_cfg.airclip_discoverable {
+        airclip_ctrl.start_discovery(hwnd, WM_APP_AIRCLIP);
+    }
+
+    let borderless_ctrl = BorderlessController::new();
+    borderless_ctrl.configure(
+        &initial_cfg.airclip_device_id,
+        &initial_cfg.airclip_device_name,
+        &initial_cfg.borderless_security_key,
+        initial_cfg.borderless_remote_edge,
+        initial_cfg.borderless_wrap_mouse,
+    );
+    if initial_cfg.borderless_enabled {
+        let _ = borderless_ctrl.start(hwnd, WM_APP_BORDERLESS, true);
+    }
+
     APP_CTX.with(|cell| {
         let mut ctx = AppContext {
             hwnd,
@@ -2284,7 +2668,8 @@ fn main() {
             cleaner_ctrl,
             weather_ctrl,
             font_ctrl,
-            airclip_ctrl: AirClipController::new(),
+            airclip_ctrl,
+            borderless_ctrl,
             brightness_ctrl: services::power_suite::BrightnessController::new(),
             ocr_result: Arc::new(Mutex::new(None)),
             qr_scan_result: Arc::new(Mutex::new(None)),

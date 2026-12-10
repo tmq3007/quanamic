@@ -413,6 +413,7 @@ pub enum QuickCommandIntent {
     OpenStudio,
     RunBoost,
     ToggleCaffeine,
+    SendAirClip { target_query: String },
     LaunchApp { name: String, target: String },
 }
 
@@ -736,6 +737,19 @@ pub fn parse_quick_command(
     }
     if matches!(lo.as_str(), "caffeine" | "awake" | "coffee") {
         return QuickCommandIntent::ToggleCaffeine;
+    }
+    // 7b. Quick PC-to-PC AirClip send: `send` or `send <pc>` or `air <pc>`
+    if lo == "send" || lo == "air" || lo.starts_with("send ") || lo.starts_with("air ") {
+        let rest = if lo.starts_with("send ") {
+            q[5..].trim()
+        } else if lo.starts_with("air ") {
+            q[4..].trim()
+        } else {
+            ""
+        };
+        return QuickCommandIntent::SendAirClip {
+            target_query: rest.to_string(),
+        };
     }
     // 8. Fuzzy match user's Quick Launch Apps & Links
     for (name, target) in quick_apps {

@@ -9,8 +9,11 @@ use crate::core::config::{AppConfig, QuickApp};
 use crate::core::i18n::{self, Lang};
 use crate::core::perf::HardwareProfile;
 use crate::graphics::renderer::{DecodedArt, LiquidGlassExtras, NativeRenderer, Rgba, TextAlign};
-use crate::services::airclip::QrMatrix;
+use crate::services::airclip::{IncomingOfferInfo, NearbyPeer, QrMatrix, TransferProgressInfo};
 use crate::services::audio::{AppAudioSession, AudioDevice, VolumeState};
+use crate::services::borderless::{
+    BorderlessPeer, EDGE_BOTTOM, EDGE_LEFT, EDGE_RIGHT, EDGE_TOP,
+};
 use crate::services::dev_ocr::ListeningPort;
 use crate::services::lyrics::{LyricStatus, TrackLyrics};
 use crate::services::media::{MediaCommand, MediaInfo};
@@ -46,6 +49,7 @@ pub enum StudioTab {
     Glass,
     Island,
     Cleaner,
+    Borderless,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -90,6 +94,9 @@ pub enum FieldId {
     QuickCommandInput,
     DDayInput,
     CustomQrInput,
+    AirClipManualHost,
+    BorderlessKey,
+    BorderlessHost,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -165,6 +172,28 @@ pub enum WidgetAction {
     ToggleDDayBadge,
     ToggleQuickCmdHotkey,
     ToggleAirClip,
+    AirClipScanPeers,
+    AirClipToggleManual,
+    AirClipPairManual,
+    AirClipSendClipboard(String),
+    AirClipSendShelf(String),
+    AirClipRespondOffer {
+        offer_id: String,
+        accept: bool,
+        trust: bool,
+    },
+    ToggleAirClipDiscoverable,
+    ToggleAirClipAutoSync,
+    BorderlessToggle,
+    BorderlessNewKey,
+    BorderlessSetEdge(u8),
+    BorderlessToggleWrap,
+    BorderlessToggleClip,
+    BorderlessScanPeers,
+    BorderlessConnectHost(String),
+    BorderlessConnectManual,
+    BorderlessSwitchRemote,
+    BorderlessReturnLocal,
     ToggleTopBtn(u8),
     NoteAdd,
     NoteRemove(usize),
@@ -306,6 +335,22 @@ pub enum UiEffect {
     SetQuickCmdHotkey(bool),
     ToggleAirClip(bool),
     SyncAirClipShelf,
+    AirClipScanPeers,
+    AirClipPairManual(String),
+    AirClipSendClipboard(String),
+    AirClipSendShelf(String),
+    AirClipRespondOffer {
+        offer_id: String,
+        accept: bool,
+        trust: bool,
+    },
+    AirClipSyncIdentity,
+    BorderlessToggle(bool),
+    BorderlessSyncConfig,
+    BorderlessScanPeers,
+    BorderlessConnect(String),
+    BorderlessSwitchRemote,
+    BorderlessReturnLocal,
 }
 
 pub struct CleanerUiState {
@@ -457,6 +502,14 @@ pub struct UiState {
     pub airclip_url: String,
     pub airclip_pin: String,
     pub airclip_qr: Option<QrMatrix>,
+    pub airclip_peers: Vec<NearbyPeer>,
+    pub airclip_manual_open: bool,
+    pub airclip_manual_draft: String,
+    pub airclip_offer: Option<IncomingOfferInfo>,
+    pub airclip_transfer: Option<TransferProgressInfo>,
+    pub borderless_peers: Vec<BorderlessPeer>,
+    pub borderless_active_remote: Option<String>,
+    pub borderless_host_draft: String,
     pub dev_ports: Vec<ListeningPort>,
     pub ocr_stage: u8, // 0=idle, 1=selecting/scanning
     pub ocr_cur_size: (i32, i32),
@@ -609,6 +662,14 @@ impl UiState {
             airclip_url: String::new(),
             airclip_pin: String::new(),
             airclip_qr: None,
+            airclip_peers: Vec::new(),
+            airclip_manual_open: false,
+            airclip_manual_draft: String::new(),
+            airclip_offer: None,
+            airclip_transfer: None,
+            borderless_peers: Vec::new(),
+            borderless_active_remote: None,
+            borderless_host_draft: String::new(),
             dev_ports: Vec::new(),
             ocr_stage: 0,
             ocr_cur_size: (0, 0),
@@ -751,9 +812,14 @@ impl UiState {
                 .unwrap_or(false)
     }
 
+    pub fn show_airclip_offer_banner(&self) -> bool {
+        !self.expanded && !self.show_vol_hud() && self.airclip_offer.is_some()
+    }
+
     pub fn show_notif_banner(&self) -> bool {
         !self.expanded
             && !self.show_vol_hud()
+            && !self.show_airclip_offer_banner()
             && self.active_notif.is_some()
             && self
                 .notif_until
@@ -1038,6 +1104,7 @@ impl UiState {
                         let custom_qr_h = if self.custom_qr_matrix.is_some() { 88.0 } else { 0.0 };
                         let f_rows = self.shelf.items.len().min(3) as f32;
                         let c_rows = self.clipboard.items.len().min(4) as f32;
+                        let p2p_h = self.airclip_p2p_panel_height();
                         if style == UiStyle::AuroraVelvet && self.airclip_running {
                             let right_rows_h = if f_rows == 0.0 && c_rows == 0.0 {
                                 44.0
@@ -1045,7 +1112,7 @@ impl UiState {
                                 f_rows * 44.0 + c_rows.min(2.0) * 30.0 + if c_rows > 0.0 { 22.0 } else { 0.0 }
                             };
                             let right_h = picker_h + ocr_h + custom_qr_h + right_rows_h;
-                            34.0 + gen_bar_h + right_h.max(156.0) + 12.0
+                            34.0 + gen_bar_h + p2p_h + right_h.max(156.0) + 12.0
                         } else {
                             let air_h = if self.airclip_running { 90.0 } else { 0.0 };
                             let body_h = if f_rows == 0.0 && c_rows == 0.0 {
@@ -1054,7 +1121,7 @@ impl UiState {
                                 let sep = if f_rows > 0.0 && c_rows > 0.0 { 8.0 } else { 0.0 };
                                 f_rows * 32.0 + sep + c_rows * 28.0
                             };
-                            34.0 + gen_bar_h + custom_qr_h + air_h + picker_h + ocr_h + body_h + 10.0
+                            34.0 + gen_bar_h + p2p_h + custom_qr_h + air_h + picker_h + ocr_h + body_h + 10.0
                         }
                     }
                     2 => 136.0,
@@ -1098,6 +1165,12 @@ impl UiState {
                 (288.0 * scale).min(CANVAS_W - 16.0),
                 (46.0 * scale).min(CANVAS_H - 16.0),
                 23.0 * scale,
+            )
+        } else if self.show_airclip_offer_banner() {
+            (
+                (416.0 * scale).min(CANVAS_W - 16.0),
+                (82.0 * scale).min(CANVAS_H - 16.0),
+                24.0 * scale,
             )
         } else if self.show_notif_banner() {
             (
@@ -1756,6 +1829,11 @@ impl UiState {
                 WidgetAction::SetDrawerTab(tab) => {
                     self.drawer_tab = tab.min(4);
                     self.quick_cmd_open = false;
+                    if self.drawer_tab == 1
+                        && (self.airclip_running || self.config.airclip_discoverable)
+                    {
+                        effects.push(UiEffect::AirClipScanPeers);
+                    }
                     if self.drawer_tab == 4 && (self.cal_view_year == 0 || self.cal_view_month == 0) {
                         let (ty, tm, _) = local_today_ymd();
                         self.cal_view_year = ty;
@@ -1763,7 +1841,12 @@ impl UiState {
                     }
                     if matches!(
                         self.focused_field,
-                        Some(FieldId::StickyNoteInput | FieldId::DDayInput | FieldId::CustomQrInput)
+                        Some(
+                            FieldId::StickyNoteInput
+                                | FieldId::DDayInput
+                                | FieldId::CustomQrInput
+                                | FieldId::AirClipManualHost
+                        )
                     ) {
                         self.focused_field = None;
                         effects.push(UiEffect::SetFocusable(false));
@@ -2040,6 +2123,122 @@ impl UiState {
                         self.drawer_tab = 1;
                     }
                     effects.push(UiEffect::ToggleAirClip(next));
+                }
+                WidgetAction::AirClipScanPeers => {
+                    effects.push(UiEffect::AirClipScanPeers);
+                }
+                WidgetAction::AirClipToggleManual => {
+                    self.airclip_manual_open = !self.airclip_manual_open;
+                    if self.airclip_manual_open {
+                        self.focused_field = Some(FieldId::AirClipManualHost);
+                        self.edit_buffer = self.airclip_manual_draft.clone();
+                        self.ime_comp.clear();
+                        effects.push(UiEffect::SetFocusable(true));
+                    } else if self.focused_field == Some(FieldId::AirClipManualHost) {
+                        self.focused_field = None;
+                        effects.push(UiEffect::SetFocusable(false));
+                    }
+                }
+                WidgetAction::AirClipPairManual => {
+                    if self.focused_field == Some(FieldId::AirClipManualHost) {
+                        self.airclip_manual_draft =
+                            format!("{}{}", self.edit_buffer, self.ime_comp)
+                                .trim()
+                                .to_string();
+                        self.focused_field = None;
+                        self.edit_buffer.clear();
+                        self.ime_comp.clear();
+                        effects.push(UiEffect::SetFocusable(false));
+                    }
+                    let raw = self.airclip_manual_draft.trim().to_string();
+                    if !raw.is_empty() {
+                        effects.push(UiEffect::AirClipPairManual(raw));
+                        self.airclip_manual_draft.clear();
+                        self.airclip_manual_open = false;
+                    }
+                }
+                WidgetAction::AirClipSendClipboard(peer_id) => {
+                    effects.push(UiEffect::AirClipSendClipboard(peer_id));
+                }
+                WidgetAction::AirClipSendShelf(peer_id) => {
+                    effects.push(UiEffect::AirClipSendShelf(peer_id));
+                }
+                WidgetAction::AirClipRespondOffer {
+                    offer_id,
+                    accept,
+                    trust,
+                } => {
+                    effects.push(UiEffect::AirClipRespondOffer {
+                        offer_id,
+                        accept,
+                        trust,
+                    });
+                }
+                WidgetAction::ToggleAirClipDiscoverable => {
+                    self.config.airclip_discoverable = !self.config.airclip_discoverable;
+                    effects.push(UiEffect::AirClipSyncIdentity);
+                    effects.push(UiEffect::SaveConfig);
+                }
+                WidgetAction::ToggleAirClipAutoSync => {
+                    self.config.airclip_auto_clip_sync = !self.config.airclip_auto_clip_sync;
+                    effects.push(UiEffect::SaveConfig);
+                }
+                WidgetAction::BorderlessToggle => {
+                    self.config.borderless_enabled = !self.config.borderless_enabled;
+                    effects.push(UiEffect::BorderlessToggle(self.config.borderless_enabled));
+                    effects.push(UiEffect::SaveConfig);
+                }
+                WidgetAction::BorderlessNewKey => {
+                    self.config.borderless_security_key =
+                        crate::services::borderless::generate_security_key();
+                    if self.focused_field == Some(FieldId::BorderlessKey) {
+                        self.edit_buffer = self.config.borderless_security_key.clone();
+                    }
+                    effects.push(UiEffect::BorderlessSyncConfig);
+                    effects.push(UiEffect::SaveConfig);
+                }
+                WidgetAction::BorderlessSetEdge(edge) => {
+                    self.config.borderless_remote_edge = edge.min(3);
+                    effects.push(UiEffect::BorderlessSyncConfig);
+                    effects.push(UiEffect::SaveConfig);
+                }
+                WidgetAction::BorderlessToggleWrap => {
+                    self.config.borderless_wrap_mouse = !self.config.borderless_wrap_mouse;
+                    effects.push(UiEffect::BorderlessSyncConfig);
+                    effects.push(UiEffect::SaveConfig);
+                }
+                WidgetAction::BorderlessToggleClip => {
+                    self.config.borderless_share_clipboard = !self.config.borderless_share_clipboard;
+                    effects.push(UiEffect::SaveConfig);
+                }
+                WidgetAction::BorderlessScanPeers => {
+                    effects.push(UiEffect::BorderlessScanPeers);
+                }
+                WidgetAction::BorderlessConnectHost(host) => {
+                    effects.push(UiEffect::BorderlessConnect(host));
+                }
+                WidgetAction::BorderlessConnectManual => {
+                    if self.focused_field == Some(FieldId::BorderlessHost) {
+                        self.borderless_host_draft =
+                            format!("{}{}", self.edit_buffer, self.ime_comp)
+                                .trim()
+                                .to_string();
+                        self.focused_field = None;
+                        self.edit_buffer.clear();
+                        self.ime_comp.clear();
+                        effects.push(UiEffect::SetFocusable(false));
+                    }
+                    let host = self.borderless_host_draft.trim().to_string();
+                    if !host.is_empty() {
+                        effects.push(UiEffect::BorderlessConnect(host));
+                        self.borderless_host_draft.clear();
+                    }
+                }
+                WidgetAction::BorderlessSwitchRemote => {
+                    effects.push(UiEffect::BorderlessSwitchRemote);
+                }
+                WidgetAction::BorderlessReturnLocal => {
+                    effects.push(UiEffect::BorderlessReturnLocal);
                 }
                 WidgetAction::ToggleTopBtn(id) => {
                     match id {
@@ -2674,6 +2873,9 @@ impl UiState {
             FieldId::QuickCommandInput => self.edit_buffer.chars().count() < 120,
             FieldId::DDayInput => self.edit_buffer.chars().count() < 48,
             FieldId::CustomQrInput => self.edit_buffer.chars().count() < 180,
+            FieldId::AirClipManualHost => self.edit_buffer.chars().count() < 120,
+            FieldId::BorderlessKey => self.edit_buffer.chars().count() < 32,
+            FieldId::BorderlessHost => self.edit_buffer.chars().count() < 48,
             _ => ch.is_ascii_digit() && self.edit_buffer.len() < 5,
         };
         if allowed {
@@ -2691,6 +2893,9 @@ impl UiState {
             FieldId::QuickCommandInput => self.quick_cmd_draft = combined,
             FieldId::DDayInput => self.dday_draft = combined,
             FieldId::CustomQrInput => self.custom_qr_draft = combined,
+            FieldId::AirClipManualHost => self.airclip_manual_draft = combined,
+            FieldId::BorderlessKey => self.config.borderless_security_key = combined,
+            FieldId::BorderlessHost => self.borderless_host_draft = combined,
             _ => {}
         }
     }
@@ -2730,6 +2935,9 @@ impl UiState {
                 FieldId::QuickCommandInput => self.edit_buffer.chars().count() < 120,
                 FieldId::DDayInput => self.edit_buffer.chars().count() < 48,
                 FieldId::CustomQrInput => self.edit_buffer.chars().count() < 180,
+                FieldId::AirClipManualHost => self.edit_buffer.chars().count() < 120,
+                FieldId::BorderlessKey => self.edit_buffer.chars().count() < 32,
+                FieldId::BorderlessHost => self.edit_buffer.chars().count() < 48,
                 _ => ch.is_ascii_digit() && self.edit_buffer.len() < 5,
             };
             if allowed {
@@ -2895,6 +3103,9 @@ impl UiState {
             FieldId::QuickCommandInput => self.quick_cmd_draft.clone(),
             FieldId::DDayInput => self.dday_draft.clone(),
             FieldId::CustomQrInput => self.custom_qr_draft.clone(),
+            FieldId::AirClipManualHost => self.airclip_manual_draft.clone(),
+            FieldId::BorderlessKey => self.config.borderless_security_key.clone(),
+            FieldId::BorderlessHost => self.borderless_host_draft.clone(),
         }
     }
 
@@ -3081,6 +3292,30 @@ impl UiState {
                 }
                 changed = false;
             }
+            FieldId::AirClipManualHost => {
+                if !raw.is_empty() {
+                    effects.push(UiEffect::AirClipPairManual(raw));
+                    self.airclip_manual_draft.clear();
+                    self.airclip_manual_open = false;
+                }
+                changed = false;
+            }
+            FieldId::BorderlessKey => {
+                if !raw.is_empty() {
+                    self.config.borderless_security_key = raw;
+                    effects.push(UiEffect::BorderlessSyncConfig);
+                    changed = true;
+                } else {
+                    changed = false;
+                }
+            }
+            FieldId::BorderlessHost => {
+                if !raw.is_empty() {
+                    effects.push(UiEffect::BorderlessConnect(raw));
+                    self.borderless_host_draft.clear();
+                }
+                changed = false;
+            }
         }
         if changed {
             effects.push(UiEffect::SaveConfig);
@@ -3195,6 +3430,27 @@ impl UiState {
                 self.caffeine_active = !self.caffeine_active;
                 self.caffeine_until = None;
                 effects.push(UiEffect::SetCaffeine(self.caffeine_active));
+                self.quick_cmd_draft.clear();
+                self.edit_buffer.clear();
+                self.quick_cmd_open = false;
+            }
+            QuickCommandIntent::SendAirClip { target_query } => {
+                let qlo = target_query.to_ascii_lowercase();
+                let peer_id = if qlo.is_empty() {
+                    self.airclip_peers.first().map(|p| p.device_id.clone())
+                } else {
+                    self.airclip_peers
+                        .iter()
+                        .find(|p| p.name.to_ascii_lowercase().contains(&qlo) || p.ip.contains(&qlo))
+                        .map(|p| p.device_id.clone())
+                };
+                if let Some(pid) = peer_id {
+                    effects.push(UiEffect::AirClipSendClipboard(pid));
+                } else {
+                    self.quick_launcher_open = true;
+                    self.drawer_tab = 1;
+                    effects.push(UiEffect::AirClipScanPeers);
+                }
                 self.quick_cmd_draft.clear();
                 self.edit_buffer.clear();
                 self.quick_cmd_open = false;
@@ -3480,6 +3736,8 @@ impl UiState {
             self.render_now_playing(r, cx, cy, cw, ch, accent, &family, fscale, base_w, crisp);
         } else if self.show_vol_hud() && cw > 210.0 {
             self.render_volume_hud(r, cx, cy, cw, ch, accent, &family, fscale, crisp);
+        } else if self.show_airclip_offer_banner() && ch > 54.0 {
+            self.render_airclip_offer_banner(r, cx, cy, cw, ch, &family, fscale, crisp);
         } else if self.show_notif_banner() && ch > 54.0 {
             self.render_notif_banner(r, cx, cy, cw, ch, &family, fscale, base_w, crisp);
         } else {
@@ -5022,6 +5280,188 @@ impl UiState {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn render_airclip_offer_banner(
+        &mut self,
+        r: &mut NativeRenderer,
+        cx: f32,
+        cy: f32,
+        cw: f32,
+        ch: f32,
+        family: &str,
+        fscale: f32,
+        crisp: bool,
+    ) {
+        let Some(offer) = self.airclip_offer.clone() else {
+            return;
+        };
+        let lang = Lang::from_code(&self.config.language);
+        let tr = i18n::tr(lang);
+
+        let icon_sz = 42.0;
+        let ix = cx + 14.0;
+        let iy = cy + (ch - icon_sz) * 0.5;
+        let emerald = Rgba::u8(52, 211, 153, 0.94);
+        r.fill_rounded_rect(ix, iy, icon_sz, icon_sz, 13.0, emerald);
+        r.draw_rounded_rect(
+            ix,
+            iy,
+            icon_sz,
+            icon_sz,
+            13.0,
+            1.0,
+            Rgba::new(1.0, 1.0, 1.0, 0.30),
+        );
+        draw_airclip_icon(
+            r,
+            ix + icon_sz * 0.5,
+            iy + icon_sz * 0.5,
+            Rgba::u8(5, 32, 22, 0.98),
+        );
+
+        let tx = ix + icon_sz + 10.0;
+        let btn_decl_w = 24.0;
+        let btn_trust_w = (r.measure_text_width(tr.airclip_trust_accept, family, 8.8 * fscale, 700) + 12.0).max(46.0);
+        let btn_acc_w = (r.measure_text_width(tr.airclip_accept, family, 8.8 * fscale, 700) + 14.0).max(48.0);
+        let right_btns_w = btn_acc_w + btn_trust_w + btn_decl_w + 16.0;
+        let tw = (cw - (tx - cx) - right_btns_w - 8.0).max(80.0);
+
+        let title = format!("AirClip · {}", offer.sender_name);
+        r.draw_text(
+            &title,
+            tx,
+            cy + 14.0,
+            tw,
+            18.0,
+            family,
+            11.4 * fscale,
+            700,
+            Rgba::new(1.0, 1.0, 1.0, 0.98),
+            TextAlign::Left,
+            crisp,
+        );
+        r.draw_text(
+            &offer.summary,
+            tx,
+            cy + 34.0,
+            tw,
+            18.0,
+            family,
+            9.8 * fscale,
+            500,
+            Rgba::new(1.0, 1.0, 1.0, 0.72),
+            TextAlign::Left,
+            crisp,
+        );
+        r.draw_text(
+            &offer.sender_ip,
+            tx,
+            cy + 52.0,
+            tw,
+            14.0,
+            family,
+            8.6 * fscale,
+            500,
+            Rgba::u8(167, 243, 208, 0.80),
+            TextAlign::Left,
+            crisp,
+        );
+
+        let by = cy + (ch - 26.0) * 0.5;
+        let mut bx = cx + cw - right_btns_w - 6.0;
+
+        let acc_r = RectF { x: bx, y: by, w: btn_acc_w, h: 26.0 };
+        let ahov = acc_r.contains(self.mouse_x, self.mouse_y);
+        r.fill_rounded_rect(
+            acc_r.x,
+            acc_r.y,
+            acc_r.w,
+            acc_r.h,
+            9.0,
+            Rgba::u8(52, 211, 153, if ahov { 1.0 } else { 0.88 }),
+        );
+        r.draw_text(
+            tr.airclip_accept,
+            acc_r.x,
+            acc_r.y,
+            acc_r.w,
+            acc_r.h,
+            family,
+            9.0 * fscale,
+            700,
+            Rgba::u8(5, 32, 22, 0.98),
+            TextAlign::Center,
+            crisp,
+        );
+        self.widgets.push(HitItem {
+            rect: acc_r,
+            action: WidgetAction::AirClipRespondOffer {
+                offer_id: offer.offer_id.clone(),
+                accept: true,
+                trust: false,
+            },
+        });
+        bx += btn_acc_w + 5.0;
+
+        let tr_r = RectF { x: bx, y: by, w: btn_trust_w, h: 26.0 };
+        let thov = tr_r.contains(self.mouse_x, self.mouse_y);
+        r.fill_rounded_rect(
+            tr_r.x,
+            tr_r.y,
+            tr_r.w,
+            tr_r.h,
+            9.0,
+            Rgba::u8(56, 189, 248, if thov { 0.36 } else { 0.24 }),
+        );
+        r.draw_text(
+            tr.airclip_trust_accept,
+            tr_r.x,
+            tr_r.y,
+            tr_r.w,
+            tr_r.h,
+            family,
+            8.8 * fscale,
+            700,
+            Rgba::u8(186, 230, 253, 0.98),
+            TextAlign::Center,
+            crisp,
+        );
+        self.widgets.push(HitItem {
+            rect: tr_r,
+            action: WidgetAction::AirClipRespondOffer {
+                offer_id: offer.offer_id.clone(),
+                accept: true,
+                trust: true,
+            },
+        });
+        bx += btn_trust_w + 5.0;
+
+        let dec_r = RectF { x: bx, y: by, w: btn_decl_w, h: 26.0 };
+        let dhov = dec_r.contains(self.mouse_x, self.mouse_y);
+        r.fill_rounded_rect(
+            dec_r.x,
+            dec_r.y,
+            dec_r.w,
+            dec_r.h,
+            9.0,
+            Rgba::new(1.0, 1.0, 1.0, if dhov { 0.22 } else { 0.10 }),
+        );
+        draw_close_icon(
+            r,
+            dec_r.x + dec_r.w * 0.5,
+            dec_r.y + dec_r.h * 0.5,
+            Rgba::new(1.0, 1.0, 1.0, 0.86),
+        );
+        self.widgets.push(HitItem {
+            rect: dec_r,
+            action: WidgetAction::AirClipRespondOffer {
+                offer_id: offer.offer_id,
+                accept: false,
+                trust: false,
+            },
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn render_notif_banner(
         &mut self,
         r: &mut NativeRenderer,
@@ -5095,7 +5535,9 @@ impl UiState {
             let icy = iy + icon_sz * 0.5;
             let app_lo = notif.app_name.to_ascii_lowercase();
             let title_lo = notif.title.to_ascii_lowercase();
-            if app_lo.contains("airclip") || app_lo.contains("handoff") || app_lo.contains("接力") {
+            if app_lo.contains("borderless") || app_lo.contains("kvm") {
+                draw_borderless_icon(r, icx, icy, badge_txt_col);
+            } else if app_lo.contains("airclip") || app_lo.contains("handoff") || app_lo.contains("接力") {
                 draw_airclip_icon(r, icx, icy, badge_txt_col);
             } else if app_lo.contains("qr") {
                 draw_qr_icon(r, icx, icy, badge_txt_col);
@@ -7003,6 +7445,18 @@ impl UiState {
                         crisp,
                         tr,
                     );
+                    let body_y = self.render_airclip_p2p_panel(
+                        r,
+                        cx + pad_x,
+                        body_y,
+                        row_w,
+                        style,
+                        accent,
+                        family,
+                        fscale,
+                        crisp,
+                        tr,
+                    );
                     if style == UiStyle::AuroraVelvet && self.airclip_running {
                         // STYLE C: 2-Column Parallel QR + Shelf/Clipboard Bento (Stitch Style C!)
                         let qr_card = RectF {
@@ -8315,6 +8769,18 @@ impl UiState {
             QuickCommandIntent::ToggleCaffeine => {
                 (tr.caffeine_label.to_string(), tr.qcmd_enter_run, true)
             }
+            QuickCommandIntent::SendAirClip { target_query } => {
+                let lbl = if target_query.is_empty() {
+                    if let Some(p) = self.airclip_peers.first() {
+                        format!("AirClip -> {} ({})", p.name, p.ip)
+                    } else {
+                        format!("AirClip · {}", tr.airclip_nearby_title)
+                    }
+                } else {
+                    format!("AirClip -> {target_query}")
+                };
+                (lbl, tr.qcmd_enter_run, true)
+            }
             QuickCommandIntent::LaunchApp { name, target } => {
                 (format!("{name}  ·  {target}"), tr.qcmd_enter_run, true)
             }
@@ -8452,6 +8918,419 @@ impl UiState {
             });
         }
         y + 30.0
+    }
+
+    fn airclip_p2p_panel_height(&self) -> f32 {
+        let mut h = 0.0;
+        if self.airclip_offer.is_some() {
+            h += 44.0;
+        }
+        if self.airclip_transfer.is_some() {
+            h += 32.0;
+        }
+        if self.airclip_running
+            || self.config.airclip_discoverable
+            || !self.airclip_peers.is_empty()
+            || self.airclip_manual_open
+        {
+            let peer_rows = self.airclip_peers.len().min(2) as f32;
+            let list_h = if peer_rows > 0.0 {
+                peer_rows * 27.0
+            } else {
+                18.0
+            };
+            let manual_h = if self.airclip_manual_open { 28.0 } else { 0.0 };
+            h += 24.0 + list_h + manual_h + 8.0;
+        }
+        h
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_airclip_p2p_panel(
+        &mut self,
+        r: &mut NativeRenderer,
+        x: f32,
+        mut y: f32,
+        w: f32,
+        style: UiStyle,
+        accent: Rgba,
+        family: &str,
+        fscale: f32,
+        crisp: bool,
+        tr: &i18n::Strings,
+    ) -> f32 {
+        let rad: f32 = if style == UiStyle::IndustrialTe { 3.5 } else { 9.0 };
+        let prev_adapt = r.set_light_adapt(0);
+        let (card_bg, card_bd, fg_hi, fg_sub) = match style {
+            UiStyle::VisionPearl => (
+                Rgba::new(1.0, 1.0, 1.0, 0.90),
+                Rgba::u8(203, 213, 225, 0.80),
+                Rgba::u8(15, 23, 42, 0.96),
+                Rgba::u8(100, 116, 139, 0.92),
+            ),
+            UiStyle::IndustrialTe => (
+                Rgba::u8(252, 250, 245, 0.96),
+                Rgba::u8(21, 22, 25, 0.28),
+                Rgba::u8(21, 22, 25, 0.96),
+                Rgba::u8(100, 100, 105, 0.92),
+            ),
+            UiStyle::AuroraVelvet => (
+                Rgba::u8(33, 26, 49, 0.78),
+                Rgba::u8(244, 114, 182, 0.24),
+                Rgba::new(1.0, 1.0, 1.0, 0.95),
+                Rgba::u8(233, 213, 255, 0.72),
+            ),
+            UiStyle::ClassicLiquid => (
+                Rgba::u8(52, 211, 153, 0.09),
+                Rgba::u8(52, 211, 153, 0.26),
+                Rgba::new(1.0, 1.0, 1.0, 0.95),
+                Rgba::new(1.0, 1.0, 1.0, 0.68),
+            ),
+        };
+
+        // 1. Inline Incoming Offer Strip (when Island is already expanded)
+        if let Some(offer) = self.airclip_offer.clone() {
+            let of_r = RectF { x, y, w, h: 38.0 };
+            r.fill_rounded_rect(of_r.x, of_r.y, of_r.w, of_r.h, rad, Rgba::u8(16, 185, 129, 0.22));
+            r.draw_rounded_rect(of_r.x, of_r.y, of_r.w, of_r.h, rad, 1.0, Rgba::u8(52, 211, 153, 0.55));
+
+            let b_dec = 22.0;
+            let b_tr = (r.measure_text_width(tr.airclip_trust_accept, family, 8.4 * fscale, 700) + 10.0).max(42.0);
+            let b_ac = (r.measure_text_width(tr.airclip_accept, family, 8.4 * fscale, 700) + 12.0).max(42.0);
+            let bw_all = b_ac + b_tr + b_dec + 12.0;
+            let tw = (w - bw_all - 16.0).max(80.0);
+
+            let head = format!("{} · {}", offer.sender_name, offer.summary);
+            r.draw_text(&head, of_r.x + 8.0, of_r.y + 4.0, tw, 15.0, family, 9.4 * fscale, 700, fg_hi, TextAlign::Left, crisp);
+            r.draw_text(&offer.sender_ip, of_r.x + 8.0, of_r.y + 19.0, tw, 14.0, family, 8.4 * fscale, 500, fg_sub, TextAlign::Left, crisp);
+
+            let mut bx = of_r.x + of_r.w - bw_all - 4.0;
+            let by = of_r.y + 8.0;
+            let ar = RectF { x: bx, y: by, w: b_ac, h: 22.0 };
+            r.fill_rounded_rect(ar.x, ar.y, ar.w, ar.h, 6.0, Rgba::u8(52, 211, 153, 0.94));
+            r.draw_text(tr.airclip_accept, ar.x, ar.y, ar.w, ar.h, family, 8.4 * fscale, 700, Rgba::u8(5, 32, 22, 0.98), TextAlign::Center, crisp);
+            self.widgets.push(HitItem {
+                rect: ar,
+                action: WidgetAction::AirClipRespondOffer {
+                    offer_id: offer.offer_id.clone(),
+                    accept: true,
+                    trust: false,
+                },
+            });
+            bx += b_ac + 4.0;
+
+            let tr_r = RectF { x: bx, y: by, w: b_tr, h: 22.0 };
+            r.fill_rounded_rect(tr_r.x, tr_r.y, tr_r.w, tr_r.h, 6.0, accent.with_alpha(0.28));
+            r.draw_text(tr.airclip_trust_accept, tr_r.x, tr_r.y, tr_r.w, tr_r.h, family, 8.4 * fscale, 700, fg_hi, TextAlign::Center, crisp);
+            self.widgets.push(HitItem {
+                rect: tr_r,
+                action: WidgetAction::AirClipRespondOffer {
+                    offer_id: offer.offer_id.clone(),
+                    accept: true,
+                    trust: true,
+                },
+            });
+            bx += b_tr + 4.0;
+
+            let dr = RectF { x: bx, y: by, w: b_dec, h: 22.0 };
+            r.fill_rounded_rect(dr.x, dr.y, dr.w, dr.h, 6.0, Rgba::new(1.0, 1.0, 1.0, 0.14));
+            draw_close_icon(r, dr.x + dr.w * 0.5, dr.y + dr.h * 0.5, fg_hi);
+            self.widgets.push(HitItem {
+                rect: dr,
+                action: WidgetAction::AirClipRespondOffer {
+                    offer_id: offer.offer_id,
+                    accept: false,
+                    trust: false,
+                },
+            });
+            y += 44.0;
+        }
+
+        // 2. Active File Streaming Progress Strip
+        if let Some(ref prog) = self.airclip_transfer {
+            let pr = RectF { x, y, w, h: 26.0 };
+            r.fill_rounded_rect(pr.x, pr.y, pr.w, pr.h, rad, card_bg);
+            r.draw_rounded_rect(pr.x, pr.y, pr.w, pr.h, rad, 1.0, card_bd);
+            let frac = if prog.total_bytes > 0 {
+                (prog.sent_bytes as f32 / prog.total_bytes as f32).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let pct = (frac * 100.0).round() as u32;
+            let lbl = format!("{} -> {} ({pct}%)", prog.label, prog.peer_name);
+            r.draw_text(&lbl, pr.x + 8.0, pr.y + 2.0, pr.w - 16.0, 14.0, family, 8.6 * fscale, 600, fg_hi, TextAlign::Left, crisp);
+            let bar_x = pr.x + 8.0;
+            let bar_w = (pr.w - 16.0).max(20.0);
+            r.fill_rounded_rect(bar_x, pr.y + 18.0, bar_w, 4.0, 2.0, Rgba::new(0.5, 0.5, 0.5, 0.25));
+            r.fill_rounded_rect(bar_x, pr.y + 18.0, (bar_w * frac).max(4.0), 4.0, 2.0, Rgba::u8(52, 211, 153, 0.96));
+            y += 32.0;
+        }
+
+        // 3. Nearby PCs Card
+        if self.airclip_running
+            || self.config.airclip_discoverable
+            || !self.airclip_peers.is_empty()
+            || self.airclip_manual_open
+        {
+            let peer_count = self.airclip_peers.len().min(2);
+            let list_h = if peer_count > 0 { peer_count as f32 * 27.0 } else { 18.0 };
+            let manual_h = if self.airclip_manual_open { 28.0 } else { 0.0 };
+            let box_h = 24.0 + list_h + manual_h + 2.0;
+            let box_r = RectF { x, y, w, h: box_h };
+            r.fill_rounded_rect(box_r.x, box_r.y, box_r.w, box_r.h, rad, card_bg);
+            r.draw_rounded_rect(box_r.x, box_r.y, box_r.w, box_r.h, rad, 1.0, card_bd);
+
+            // Header row: Nearby PCs title + [Sync] + [Scan] + [+ IP]
+            let ip_w = (r.measure_text_width(tr.airclip_add_ip, family, 8.4 * fscale, 700) + 12.0).max(38.0);
+            let sc_w = (r.measure_text_width(tr.airclip_scan_peers, family, 8.4 * fscale, 700) + 12.0).max(40.0);
+            let sy_w = (r.measure_text_width(tr.airclip_sync_clip, family, 8.4 * fscale, 700) + 12.0).max(44.0);
+            r.fill_circle(box_r.x + 11.0, box_r.y + 12.0, 3.0, Rgba::u8(52, 211, 153, 0.95));
+            r.draw_text(
+                tr.airclip_nearby_title,
+                box_r.x + 19.0,
+                box_r.y + 4.0,
+                (box_r.w - ip_w - sc_w - sy_w - 38.0).max(60.0),
+                16.0,
+                family,
+                9.2 * fscale,
+                700,
+                fg_hi,
+                TextAlign::Left,
+                crisp,
+            );
+
+            let sy_r = RectF {
+                x: box_r.x + box_r.w - ip_w - sc_w - sy_w - 14.0,
+                y: box_r.y + 4.0,
+                w: sy_w,
+                h: 16.0,
+            };
+            let sy_on = self.config.airclip_auto_clip_sync;
+            let syhov = sy_r.contains(self.mouse_x, self.mouse_y);
+            r.fill_rounded_rect(
+                sy_r.x,
+                sy_r.y,
+                sy_r.w,
+                sy_r.h,
+                5.0,
+                if sy_on {
+                    Rgba::u8(52, 211, 153, if syhov { 0.96 } else { 0.84 })
+                } else {
+                    Rgba::new(0.5, 0.5, 0.5, if syhov { 0.28 } else { 0.14 })
+                },
+            );
+            r.draw_text(
+                tr.airclip_sync_clip,
+                sy_r.x,
+                sy_r.y,
+                sy_r.w,
+                sy_r.h,
+                family,
+                8.3 * fscale,
+                700,
+                if sy_on { Rgba::u8(5, 32, 22, 0.98) } else { fg_sub },
+                TextAlign::Center,
+                crisp,
+            );
+            self.widgets.push(HitItem { rect: sy_r, action: WidgetAction::ToggleAirClipAutoSync });
+
+            let sc_r = RectF {
+                x: box_r.x + box_r.w - ip_w - sc_w - 10.0,
+                y: box_r.y + 4.0,
+                w: sc_w,
+                h: 16.0,
+            };
+            let schov = sc_r.contains(self.mouse_x, self.mouse_y);
+            r.fill_rounded_rect(sc_r.x, sc_r.y, sc_r.w, sc_r.h, 5.0, accent.with_alpha(if schov { 0.30 } else { 0.18 }));
+            r.draw_text(tr.airclip_scan_peers, sc_r.x, sc_r.y, sc_r.w, sc_r.h, family, 8.4 * fscale, 700, fg_hi, TextAlign::Center, crisp);
+            self.widgets.push(HitItem { rect: sc_r, action: WidgetAction::AirClipScanPeers });
+
+            let ip_r = RectF {
+                x: box_r.x + box_r.w - ip_w - 6.0,
+                y: box_r.y + 4.0,
+                w: ip_w,
+                h: 16.0,
+            };
+            let iphov = ip_r.contains(self.mouse_x, self.mouse_y);
+            r.fill_rounded_rect(
+                ip_r.x,
+                ip_r.y,
+                ip_r.w,
+                ip_r.h,
+                5.0,
+                if self.airclip_manual_open {
+                    Rgba::u8(52, 211, 153, 0.36)
+                } else {
+                    Rgba::new(0.5, 0.5, 0.5, if iphov { 0.28 } else { 0.16 })
+                },
+            );
+            r.draw_text(tr.airclip_add_ip, ip_r.x, ip_r.y, ip_r.w, ip_r.h, family, 8.4 * fscale, 700, fg_hi, TextAlign::Center, crisp);
+            self.widgets.push(HitItem { rect: ip_r, action: WidgetAction::AirClipToggleManual });
+
+            let mut cur_y = box_r.y + 23.0;
+            if self.airclip_manual_open {
+                let pair_w = (r.measure_text_width(tr.airclip_pair_btn, family, 8.5 * fscale, 700) + 12.0).max(48.0);
+                let inp_r = RectF {
+                    x: box_r.x + 6.0,
+                    y: cur_y,
+                    w: (box_r.w - pair_w - 17.0).max(80.0),
+                    h: 22.0,
+                };
+                let foc = self.focused_field == Some(FieldId::AirClipManualHost);
+                r.fill_rounded_rect(inp_r.x, inp_r.y, inp_r.w, inp_r.h, 6.0, Rgba::new(0.0, 0.0, 0.0, if foc { 0.34 } else { 0.18 }));
+                r.draw_rounded_rect(inp_r.x, inp_r.y, inp_r.w, inp_r.h, 6.0, 1.0, if foc { accent.with_alpha(0.82) } else { card_bd });
+                let txt = if foc {
+                    format!("{}{}|", self.edit_buffer, self.ime_comp)
+                } else if self.airclip_manual_draft.is_empty() {
+                    tr.airclip_manual_ph.to_string()
+                } else {
+                    self.airclip_manual_draft.clone()
+                };
+                r.draw_text(
+                    &txt,
+                    inp_r.x + 7.0,
+                    inp_r.y,
+                    inp_r.w - 12.0,
+                    inp_r.h,
+                    family,
+                    8.6 * fscale,
+                    500,
+                    if !foc && self.airclip_manual_draft.is_empty() { fg_sub } else { fg_hi },
+                    TextAlign::Left,
+                    crisp,
+                );
+                self.widgets.push(HitItem {
+                    rect: inp_r,
+                    action: WidgetAction::FocusField(FieldId::AirClipManualHost),
+                });
+
+                let pr = RectF {
+                    x: inp_r.x + inp_r.w + 5.0,
+                    y: cur_y,
+                    w: pair_w,
+                    h: 22.0,
+                };
+                r.fill_rounded_rect(pr.x, pr.y, pr.w, pr.h, 6.0, Rgba::u8(52, 211, 153, 0.90));
+                r.draw_text(tr.airclip_pair_btn, pr.x, pr.y, pr.w, pr.h, family, 8.5 * fscale, 700, Rgba::u8(5, 32, 22, 0.98), TextAlign::Center, crisp);
+                self.widgets.push(HitItem { rect: pr, action: WidgetAction::AirClipPairManual });
+                cur_y += 27.0;
+            }
+
+            if peer_count == 0 {
+                r.draw_text(
+                    tr.airclip_nearby_empty,
+                    box_r.x + 8.0,
+                    cur_y,
+                    box_r.w - 16.0,
+                    16.0,
+                    family,
+                    8.6 * fscale,
+                    500,
+                    fg_sub,
+                    TextAlign::Left,
+                    crisp,
+                );
+            } else {
+                let shelf_cnt = self.shelf.items.len();
+                let peers_snap: Vec<NearbyPeer> = self.airclip_peers.iter().take(2).cloned().collect();
+                for peer in peers_snap {
+                    let row_r = RectF {
+                        x: box_r.x + 6.0,
+                        y: cur_y,
+                        w: box_r.w - 12.0,
+                        h: 23.0,
+                    };
+                    r.fill_rounded_rect(row_r.x, row_r.y, row_r.w, row_r.h, 6.5, Rgba::new(0.5, 0.5, 0.5, 0.12));
+
+                    let file_lbl = if shelf_cnt > 0 {
+                        format!("{} ({shelf_cnt})", tr.airclip_send_shelf)
+                    } else {
+                        tr.airclip_send_shelf.to_string()
+                    };
+                    let clip_w = (r.measure_text_width(tr.airclip_send_clip, family, 8.4 * fscale, 700) + 12.0).max(40.0);
+                    let file_w = (r.measure_text_width(&file_lbl, family, 8.4 * fscale, 700) + 12.0).max(46.0);
+
+                    let dot_col = if peer.trusted {
+                        Rgba::u8(250, 204, 21, 0.98)
+                    } else {
+                        Rgba::u8(52, 211, 153, 0.96)
+                    };
+                    r.fill_circle(row_r.x + 9.0, row_r.y + 11.5, 3.0, dot_col);
+                    let p_txt = format!("{}  ·  {}", peer.name, peer.ip);
+                    r.draw_text(
+                        &p_txt,
+                        row_r.x + 17.0,
+                        row_r.y,
+                        (row_r.w - clip_w - file_w - 28.0).max(60.0),
+                        row_r.h,
+                        family,
+                        8.8 * fscale,
+                        600,
+                        fg_hi,
+                        TextAlign::Left,
+                        crisp,
+                    );
+
+                    let cl_r = RectF {
+                        x: row_r.x + row_r.w - clip_w - file_w - 8.0,
+                        y: row_r.y + 3.0,
+                        w: clip_w,
+                        h: 17.0,
+                    };
+                    let chov = cl_r.contains(self.mouse_x, self.mouse_y);
+                    r.fill_rounded_rect(cl_r.x, cl_r.y, cl_r.w, cl_r.h, 5.0, Rgba::u8(52, 211, 153, if chov { 0.95 } else { 0.80 }));
+                    r.draw_text(tr.airclip_send_clip, cl_r.x, cl_r.y, cl_r.w, cl_r.h, family, 8.3 * fscale, 700, Rgba::u8(5, 32, 22, 0.98), TextAlign::Center, crisp);
+                    self.widgets.push(HitItem {
+                        rect: cl_r,
+                        action: WidgetAction::AirClipSendClipboard(peer.device_id.clone()),
+                    });
+
+                    let fl_r = RectF {
+                        x: row_r.x + row_r.w - file_w - 4.0,
+                        y: row_r.y + 3.0,
+                        w: file_w,
+                        h: 17.0,
+                    };
+                    let fhov = fl_r.contains(self.mouse_x, self.mouse_y);
+                    r.fill_rounded_rect(
+                        fl_r.x,
+                        fl_r.y,
+                        fl_r.w,
+                        fl_r.h,
+                        5.0,
+                        if shelf_cnt > 0 {
+                            accent.with_alpha(if fhov { 0.42 } else { 0.28 })
+                        } else {
+                            Rgba::new(0.5, 0.5, 0.5, 0.14)
+                        },
+                    );
+                    r.draw_text(
+                        &file_lbl,
+                        fl_r.x,
+                        fl_r.y,
+                        fl_r.w,
+                        fl_r.h,
+                        family,
+                        8.3 * fscale,
+                        700,
+                        if shelf_cnt > 0 { fg_hi } else { fg_sub },
+                        TextAlign::Center,
+                        crisp,
+                    );
+                    if shelf_cnt > 0 {
+                        self.widgets.push(HitItem {
+                            rect: fl_r,
+                            action: WidgetAction::AirClipSendShelf(peer.device_id),
+                        });
+                    }
+                    cur_y += 27.0;
+                }
+            }
+            y += box_h + 6.0;
+        }
+
+        r.set_light_adapt(prev_adapt);
+        y
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -8795,6 +9674,7 @@ impl UiState {
             (StudioTab::Glass, tr.tab_glass),
             (StudioTab::Island, tr.tab_island),
             (StudioTab::Cleaner, tr.tab_cleaner),
+            (StudioTab::Borderless, tr.tab_borderless),
         ];
         let lang_items = [("EN", "en", Lang::En), ("VI", "vi", Lang::Vi), ("中文", "zh", Lang::Zh)];
 
@@ -8898,6 +9778,7 @@ impl UiState {
                     StudioTab::Glass => draw_prism_glass_icon(r, ic_x, ic_y, ic_col),
                     StudioTab::Island => draw_island_pill_icon(r, ic_x, ic_y, ic_col),
                     StudioTab::Cleaner => draw_trash_icon(r, ic_x, ic_y, ic_col),
+                    StudioTab::Borderless => draw_borderless_icon(r, ic_x, ic_y, ic_col),
                 }
                 r.draw_text(
                     label,
@@ -9243,7 +10124,7 @@ impl UiState {
                     Rgba::new(1.0, 1.0, 1.0, 0.11)
                 },
             );
-            let tab_w = (iw - 8.0) / 4.0;
+            let tab_w = (iw - 8.0) / (tabs.len() as f32);
             for (i, (tab, label)) in tabs.iter().enumerate() {
                 let tab_r = RectF {
                     x: ix + 4.0 + i as f32 * tab_w,
@@ -11074,6 +11955,44 @@ impl UiState {
                     crisp,
                 );
 
+                let air_disc_on = self.config.airclip_discoverable;
+                y = self.draw_toggle_row(
+                    r,
+                    inner_x,
+                    y,
+                    row_w,
+                    view_y,
+                    view_h,
+                    tr.airclip_discover_title,
+                    tr.airclip_discover_sub,
+                    air_disc_on,
+                    WidgetAction::ToggleAirClipDiscoverable,
+                    accent,
+                    family,
+                    fscale,
+                    base_w,
+                    crisp,
+                );
+
+                let air_sync_on = self.config.airclip_auto_clip_sync;
+                y = self.draw_toggle_row(
+                    r,
+                    inner_x,
+                    y,
+                    row_w,
+                    view_y,
+                    view_h,
+                    tr.airclip_sync_title,
+                    tr.airclip_sync_sub,
+                    air_sync_on,
+                    WidgetAction::ToggleAirClipAutoSync,
+                    accent,
+                    family,
+                    fscale,
+                    base_w,
+                    crisp,
+                );
+
                 let bat_on = self.config.show_battery;
                 y = self.draw_toggle_row(
                     r,
@@ -11296,6 +12215,22 @@ impl UiState {
                     tr,
                 );
             }
+            StudioTab::Borderless => {
+                self.render_borderless_tab(
+                    r,
+                    inner_x,
+                    &mut y,
+                    row_w,
+                    view_y,
+                    view_h,
+                    family,
+                    fscale,
+                    base_w,
+                    crisp,
+                    accent,
+                    tr,
+                );
+            }
         }
         }
 
@@ -11306,6 +12241,548 @@ impl UiState {
         }
 
         r.pop_rect_clip();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_borderless_tab(
+        &mut self,
+        r: &mut NativeRenderer,
+        x: f32,
+        y: &mut f32,
+        w: f32,
+        view_y: f32,
+        view_h: f32,
+        family: &str,
+        fscale: f32,
+        base_w: u16,
+        crisp: bool,
+        accent: Rgba,
+        tr: &i18n::Strings,
+    ) {
+        let style = self.ui_style();
+        let rad: f32 = if style == UiStyle::IndustrialTe { 4.0 } else { 11.0 };
+        let hit_vis = |rr: RectF| rr.y + rr.h > view_y && rr.y < view_y + view_h;
+
+        // 1. Master Toggle: Enable / Disable Mouse & Keyboard Without Borders
+        let bl_on = self.config.borderless_enabled;
+        *y = self.draw_toggle_row(
+            r,
+            x,
+            *y,
+            w,
+            view_y,
+            view_h,
+            tr.bl_enable_title,
+            tr.bl_enable_sub,
+            bl_on,
+            WidgetAction::BorderlessToggle,
+            accent,
+            family,
+            fscale,
+            base_w,
+            crisp,
+        );
+
+        // Emergency Escape Banner (Always visible for safety!)
+        let esc_r = RectF { x, y: *y, w, h: 26.0 };
+        r.fill_rounded_rect(esc_r.x, esc_r.y, esc_r.w, esc_r.h, rad, Rgba::u8(56, 189, 248, 0.14));
+        r.draw_rounded_rect(esc_r.x, esc_r.y, esc_r.w, esc_r.h, rad, 1.0, Rgba::u8(56, 189, 248, 0.34));
+        r.draw_text(
+            tr.bl_escape_hint,
+            esc_r.x + 10.0,
+            esc_r.y,
+            esc_r.w - 20.0,
+            esc_r.h,
+            family,
+            9.2 * fscale,
+            600,
+            Rgba::new(0.88, 0.96, 1.0, 0.95),
+            TextAlign::Left,
+            crisp,
+        );
+        *y += 32.0;
+
+        // 2. Security Key Card (HMAC-SHA256 Authenticated Encryption)
+        let key_card = RectF { x, y: *y, w, h: 64.0 };
+        r.fill_rounded_rect(key_card.x, key_card.y, key_card.w, key_card.h, rad, Rgba::new(1.0, 1.0, 1.0, 0.06));
+        r.draw_rounded_rect(key_card.x, key_card.y, key_card.w, key_card.h, rad, 1.0, Rgba::new(1.0, 1.0, 1.0, 0.12));
+        r.draw_text(
+            tr.bl_key_title,
+            key_card.x + 10.0,
+            key_card.y + 6.0,
+            key_card.w - 20.0,
+            16.0,
+            family,
+            9.8 * fscale,
+            700,
+            Rgba::new(1.0, 1.0, 1.0, 0.94),
+            TextAlign::Left,
+            crisp,
+        );
+
+        let new_w = (r.measure_text_width(tr.bl_key_new, family, 9.0 * fscale, 700) + 14.0).max(58.0);
+        let copy_w = (r.measure_text_width(tr.bl_key_copy, family, 9.0 * fscale, 700) + 14.0).max(48.0);
+        let key_inp = RectF {
+            x: key_card.x + 10.0,
+            y: key_card.y + 28.0,
+            w: (key_card.w - new_w - copy_w - 30.0).max(110.0),
+            h: 26.0,
+        };
+        let key_foc = self.focused_field == Some(FieldId::BorderlessKey);
+        r.fill_rounded_rect(
+            key_inp.x,
+            key_inp.y,
+            key_inp.w,
+            key_inp.h,
+            7.0,
+            Rgba::new(0.0, 0.0, 0.0, if key_foc { 0.42 } else { 0.24 }),
+        );
+        r.draw_rounded_rect(
+            key_inp.x,
+            key_inp.y,
+            key_inp.w,
+            key_inp.h,
+            7.0,
+            1.0,
+            if key_foc { accent } else { Rgba::new(1.0, 1.0, 1.0, 0.16) },
+        );
+        let key_disp = if key_foc {
+            format!("{}{}|", self.edit_buffer, self.ime_comp)
+        } else {
+            self.config.borderless_security_key.clone()
+        };
+        r.draw_text(
+            &key_disp,
+            key_inp.x + 8.0,
+            key_inp.y,
+            key_inp.w - 16.0,
+            key_inp.h,
+            "Consolas",
+            10.2 * fscale,
+            700,
+            Rgba::u8(167, 243, 208, 0.98),
+            TextAlign::Left,
+            crisp,
+        );
+        if hit_vis(key_inp) {
+            self.widgets.push(HitItem {
+                rect: key_inp,
+                action: WidgetAction::FocusField(FieldId::BorderlessKey),
+            });
+        }
+
+        let copy_r = RectF {
+            x: key_inp.x + key_inp.w + 5.0,
+            y: key_inp.y,
+            w: copy_w,
+            h: 26.0,
+        };
+        let key_copied = self
+            .clip_copied_flash
+            .as_ref()
+            .map(|(s, _)| s == &self.config.borderless_security_key)
+            .unwrap_or(false);
+        r.fill_rounded_rect(
+            copy_r.x,
+            copy_r.y,
+            copy_r.w,
+            copy_r.h,
+            7.0,
+            Rgba::u8(52, 211, 153, if key_copied { 0.42 } else { 0.22 }),
+        );
+        r.draw_text(
+            if key_copied { tr.clip_copied } else { tr.bl_key_copy },
+            copy_r.x,
+            copy_r.y,
+            copy_r.w,
+            copy_r.h,
+            family,
+            9.0 * fscale,
+            700,
+            Rgba::u8(167, 243, 208, 1.0),
+            TextAlign::Center,
+            crisp,
+        );
+        if hit_vis(copy_r) {
+            self.widgets.push(HitItem {
+                rect: copy_r,
+                action: WidgetAction::ClipboardCopy(self.config.borderless_security_key.clone()),
+            });
+        }
+
+        let new_r = RectF {
+            x: copy_r.x + copy_r.w + 5.0,
+            y: key_inp.y,
+            w: new_w,
+            h: 26.0,
+        };
+        r.fill_rounded_rect(new_r.x, new_r.y, new_r.w, new_r.h, 7.0, accent.with_alpha(0.26));
+        r.draw_text(
+            tr.bl_key_new,
+            new_r.x,
+            new_r.y,
+            new_r.w,
+            new_r.h,
+            family,
+            9.0 * fscale,
+            700,
+            Rgba::new(1.0, 1.0, 1.0, 0.96),
+            TextAlign::Center,
+            crisp,
+        );
+        if hit_vis(new_r) {
+            self.widgets.push(HitItem {
+                rect: new_r,
+                action: WidgetAction::BorderlessNewKey,
+            });
+        }
+        *y += 72.0;
+
+        // 3. Visual Dual-Screen Placement Matrix (PowerToys MWB Signature Layout)
+        let lay_card = RectF { x, y: *y, w, h: 102.0 };
+        r.fill_rounded_rect(lay_card.x, lay_card.y, lay_card.w, lay_card.h, rad, Rgba::new(1.0, 1.0, 1.0, 0.06));
+        r.draw_rounded_rect(lay_card.x, lay_card.y, lay_card.w, lay_card.h, rad, 1.0, Rgba::new(1.0, 1.0, 1.0, 0.12));
+        r.draw_text(
+            tr.bl_layout_title,
+            lay_card.x + 10.0,
+            lay_card.y + 6.0,
+            lay_card.w - 20.0,
+            16.0,
+            family,
+            9.8 * fscale,
+            700,
+            Rgba::new(1.0, 1.0, 1.0, 0.94),
+            TextAlign::Left,
+            crisp,
+        );
+
+        // Edge direction pills: [Left | Right | Top | Bottom]
+        let edges = [
+            (EDGE_LEFT, tr.bl_edge_left),
+            (EDGE_RIGHT, tr.bl_edge_right),
+            (EDGE_TOP, tr.bl_edge_top),
+            (EDGE_BOTTOM, tr.bl_edge_bottom),
+        ];
+        let ew = (lay_card.w - 20.0 - 15.0) / 4.0;
+        for (idx, (eid, elbl)) in edges.iter().enumerate() {
+            let er = RectF {
+                x: lay_card.x + 10.0 + idx as f32 * (ew + 5.0),
+                y: lay_card.y + 26.0,
+                w: ew,
+                h: 22.0,
+            };
+            let active = self.config.borderless_remote_edge == *eid;
+            r.fill_rounded_rect(
+                er.x,
+                er.y,
+                er.w,
+                er.h,
+                6.0,
+                if active { accent.with_alpha(0.90) } else { Rgba::new(1.0, 1.0, 1.0, 0.09) },
+            );
+            r.draw_text(
+                elbl,
+                er.x,
+                er.y,
+                er.w,
+                er.h,
+                family,
+                9.0 * fscale,
+                700,
+                Rgba::new(1.0, 1.0, 1.0, if active { 0.99 } else { 0.78 }),
+                TextAlign::Center,
+                crisp,
+            );
+            if hit_vis(er) {
+                self.widgets.push(HitItem {
+                    rect: er,
+                    action: WidgetAction::BorderlessSetEdge(*eid),
+                });
+            }
+        }
+
+        // Visual Monitor Preview Box
+        let mon_y = lay_card.y + 54.0;
+        let mon_h = 38.0;
+        let mon_w = 112.0;
+        let gap = 26.0;
+        let cx_mid = lay_card.x + lay_card.w * 0.5;
+        let (left_lbl, right_lbl, left_is_local) = if self.config.borderless_remote_edge == EDGE_LEFT {
+            (tr.bl_remote_pc, tr.bl_this_pc, false)
+        } else {
+            (tr.bl_this_pc, tr.bl_remote_pc, true)
+        };
+        let ml = RectF { x: cx_mid - gap * 0.5 - mon_w, y: mon_y, w: mon_w, h: mon_h };
+        let mr = RectF { x: cx_mid + gap * 0.5, y: mon_y, w: mon_w, h: mon_h };
+        r.fill_rounded_rect(
+            ml.x,
+            ml.y,
+            ml.w,
+            ml.h,
+            8.0,
+            if left_is_local { accent.with_alpha(0.24) } else { Rgba::u8(52, 211, 153, 0.18) },
+        );
+        r.draw_rounded_rect(
+            ml.x,
+            ml.y,
+            ml.w,
+            ml.h,
+            8.0,
+            1.2,
+            if left_is_local { accent.with_alpha(0.75) } else { Rgba::u8(52, 211, 153, 0.55) },
+        );
+        r.draw_text(left_lbl, ml.x, ml.y, ml.w, ml.h, family, 9.2 * fscale, 700, Rgba::new(1.0, 1.0, 1.0, 0.95), TextAlign::Center, crisp);
+
+        r.fill_rounded_rect(
+            mr.x,
+            mr.y,
+            mr.w,
+            mr.h,
+            8.0,
+            if !left_is_local { accent.with_alpha(0.24) } else { Rgba::u8(52, 211, 153, 0.18) },
+        );
+        r.draw_rounded_rect(
+            mr.x,
+            mr.y,
+            mr.w,
+            mr.h,
+            8.0,
+            1.2,
+            if !left_is_local { accent.with_alpha(0.75) } else { Rgba::u8(52, 211, 153, 0.55) },
+        );
+        r.draw_text(right_lbl, mr.x, mr.y, mr.w, mr.h, family, 9.2 * fscale, 700, Rgba::new(1.0, 1.0, 1.0, 0.95), TextAlign::Center, crisp);
+
+        // Crossing arrow between screens
+        let ay = mon_y + mon_h * 0.5;
+        r.draw_line(ml.x + ml.w + 4.0, ay, mr.x - 4.0, ay, 1.6, Rgba::u8(52, 211, 153, 0.95));
+        r.fill_circle(cx_mid, ay, 2.8, Rgba::u8(52, 211, 153, 1.0));
+        *y += 110.0;
+
+        // 4. LAN Borderless PCs + Manual IP Connect
+        let peer_cnt = self.borderless_peers.len().min(4);
+        let list_h = if peer_cnt == 0 { 22.0 } else { peer_cnt as f32 * 30.0 };
+        let peers_card_h = 30.0 + 30.0 + list_h + 8.0;
+        let pc_card = RectF { x, y: *y, w, h: peers_card_h };
+        r.fill_rounded_rect(pc_card.x, pc_card.y, pc_card.w, pc_card.h, rad, Rgba::new(1.0, 1.0, 1.0, 0.06));
+        r.draw_rounded_rect(pc_card.x, pc_card.y, pc_card.w, pc_card.h, rad, 1.0, Rgba::new(1.0, 1.0, 1.0, 0.12));
+
+        let scan_w = (r.measure_text_width(tr.airclip_scan_peers, family, 8.8 * fscale, 700) + 14.0).max(46.0);
+        r.draw_text(
+            tr.bl_peers_title,
+            pc_card.x + 10.0,
+            pc_card.y + 6.0,
+            pc_card.w - scan_w - 28.0,
+            18.0,
+            family,
+            9.8 * fscale,
+            700,
+            Rgba::new(1.0, 1.0, 1.0, 0.94),
+            TextAlign::Left,
+            crisp,
+        );
+        let sc_r = RectF {
+            x: pc_card.x + pc_card.w - scan_w - 10.0,
+            y: pc_card.y + 5.0,
+            w: scan_w,
+            h: 20.0,
+        };
+        r.fill_rounded_rect(sc_r.x, sc_r.y, sc_r.w, sc_r.h, 6.0, accent.with_alpha(0.24));
+        r.draw_text(tr.airclip_scan_peers, sc_r.x, sc_r.y, sc_r.w, sc_r.h, family, 8.8 * fscale, 700, Rgba::new(1.0, 1.0, 1.0, 0.96), TextAlign::Center, crisp);
+        if hit_vis(sc_r) {
+            self.widgets.push(HitItem {
+                rect: sc_r,
+                action: WidgetAction::BorderlessScanPeers,
+            });
+        }
+
+        // Manual IP input + Connect button
+        let conn_w = (r.measure_text_width(tr.bl_connect, family, 9.0 * fscale, 700) + 14.0).max(58.0);
+        let h_inp = RectF {
+            x: pc_card.x + 10.0,
+            y: pc_card.y + 30.0,
+            w: (pc_card.w - conn_w - 26.0).max(110.0),
+            h: 24.0,
+        };
+        let hfoc = self.focused_field == Some(FieldId::BorderlessHost);
+        r.fill_rounded_rect(h_inp.x, h_inp.y, h_inp.w, h_inp.h, 7.0, Rgba::new(0.0, 0.0, 0.0, if hfoc { 0.40 } else { 0.22 }));
+        r.draw_rounded_rect(h_inp.x, h_inp.y, h_inp.w, h_inp.h, 7.0, 1.0, if hfoc { accent } else { Rgba::new(1.0, 1.0, 1.0, 0.14) });
+        let h_txt = if hfoc {
+            format!("{}{}|", self.edit_buffer, self.ime_comp)
+        } else if self.borderless_host_draft.is_empty() {
+            tr.bl_host_ph.to_string()
+        } else {
+            self.borderless_host_draft.clone()
+        };
+        r.draw_text(
+            &h_txt,
+            h_inp.x + 8.0,
+            h_inp.y,
+            h_inp.w - 14.0,
+            h_inp.h,
+            family,
+            9.0 * fscale,
+            500,
+            if !hfoc && self.borderless_host_draft.is_empty() {
+                Rgba::new(1.0, 1.0, 1.0, 0.42)
+            } else {
+                Rgba::new(1.0, 1.0, 1.0, 0.95)
+            },
+            TextAlign::Left,
+            crisp,
+        );
+        if hit_vis(h_inp) {
+            self.widgets.push(HitItem {
+                rect: h_inp,
+                action: WidgetAction::FocusField(FieldId::BorderlessHost),
+            });
+        }
+        let cb_r = RectF {
+            x: h_inp.x + h_inp.w + 6.0,
+            y: h_inp.y,
+            w: conn_w,
+            h: 24.0,
+        };
+        r.fill_rounded_rect(cb_r.x, cb_r.y, cb_r.w, cb_r.h, 7.0, Rgba::u8(52, 211, 153, 0.90));
+        r.draw_text(tr.bl_connect, cb_r.x, cb_r.y, cb_r.w, cb_r.h, family, 9.0 * fscale, 700, Rgba::u8(5, 32, 22, 0.98), TextAlign::Center, crisp);
+        if hit_vis(cb_r) {
+            self.widgets.push(HitItem {
+                rect: cb_r,
+                action: WidgetAction::BorderlessConnectManual,
+            });
+        }
+
+        let mut py = pc_card.y + 60.0;
+        if peer_cnt == 0 {
+            r.draw_text(
+                tr.bl_peers_empty,
+                pc_card.x + 10.0,
+                py,
+                pc_card.w - 20.0,
+                18.0,
+                family,
+                8.8 * fscale,
+                500,
+                Rgba::new(1.0, 1.0, 1.0, 0.56),
+                TextAlign::Left,
+                crisp,
+            );
+        } else {
+            let peers_snap: Vec<BorderlessPeer> = self.borderless_peers.iter().take(4).cloned().collect();
+            for p in peers_snap {
+                let pr = RectF { x: pc_card.x + 10.0, y: py, w: pc_card.w - 20.0, h: 25.0 };
+                r.fill_rounded_rect(pr.x, pr.y, pr.w, pr.h, 7.0, Rgba::new(1.0, 1.0, 1.0, 0.06));
+                let dot_c = if p.connected {
+                    Rgba::u8(52, 211, 153, 1.0)
+                } else {
+                    Rgba::u8(251, 191, 36, 0.95)
+                };
+                r.fill_circle(pr.x + 10.0, pr.y + 12.5, 3.2, dot_c);
+                let act_lbl = if p.connected {
+                    if self.borderless_active_remote.is_some() {
+                        tr.bl_return_local
+                    } else {
+                        tr.bl_control_now
+                    }
+                } else {
+                    tr.bl_connect
+                };
+                let act_w = (r.measure_text_width(act_lbl, family, 8.6 * fscale, 700) + 14.0).max(58.0);
+                let pline = format!("{}  ·  {}:{}", p.name, p.ip, p.port);
+                r.draw_text(
+                    &pline,
+                    pr.x + 20.0,
+                    pr.y,
+                    (pr.w - act_w - 28.0).max(60.0),
+                    pr.h,
+                    family,
+                    9.0 * fscale,
+                    600,
+                    Rgba::new(1.0, 1.0, 1.0, 0.94),
+                    TextAlign::Left,
+                    crisp,
+                );
+                let ab = RectF {
+                    x: pr.x + pr.w - act_w - 4.0,
+                    y: pr.y + 3.0,
+                    w: act_w,
+                    h: 19.0,
+                };
+                r.fill_rounded_rect(
+                    ab.x,
+                    ab.y,
+                    ab.w,
+                    ab.h,
+                    6.0,
+                    if p.connected { Rgba::u8(52, 211, 153, 0.88) } else { accent.with_alpha(0.30) },
+                );
+                r.draw_text(
+                    act_lbl,
+                    ab.x,
+                    ab.y,
+                    ab.w,
+                    ab.h,
+                    family,
+                    8.6 * fscale,
+                    700,
+                    if p.connected { Rgba::u8(5, 32, 22, 0.98) } else { Rgba::new(1.0, 1.0, 1.0, 0.96) },
+                    TextAlign::Center,
+                    crisp,
+                );
+                if hit_vis(ab) {
+                    let action = if p.connected {
+                        if self.borderless_active_remote.is_some() {
+                            WidgetAction::BorderlessReturnLocal
+                        } else {
+                            WidgetAction::BorderlessSwitchRemote
+                        }
+                    } else {
+                        WidgetAction::BorderlessConnectHost(format!("{}:{}", p.ip, p.port))
+                    };
+                    self.widgets.push(HitItem { rect: ab, action });
+                }
+                py += 30.0;
+            }
+        }
+        *y += peers_card_h + 8.0;
+
+        // 5. Options: Wrap Mouse & Clipboard Sync
+        let wrap_on = self.config.borderless_wrap_mouse;
+        *y = self.draw_toggle_row(
+            r,
+            x,
+            *y,
+            w,
+            view_y,
+            view_h,
+            tr.bl_wrap_title,
+            tr.bl_wrap_sub,
+            wrap_on,
+            WidgetAction::BorderlessToggleWrap,
+            accent,
+            family,
+            fscale,
+            base_w,
+            crisp,
+        );
+
+        let clip_on = self.config.borderless_share_clipboard;
+        *y = self.draw_toggle_row(
+            r,
+            x,
+            *y,
+            w,
+            view_y,
+            view_h,
+            tr.bl_clip_title,
+            tr.bl_clip_sub,
+            clip_on,
+            WidgetAction::BorderlessToggleClip,
+            accent,
+            family,
+            fscale,
+            base_w,
+            crisp,
+        );
     }
 
     #[allow(clippy::too_many_arguments)]

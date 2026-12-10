@@ -1,6 +1,7 @@
 // Quanamic — Event-Driven Windows Background Services
 pub mod airclip;
 pub mod audio;
+pub mod borderless;
 pub mod dev_ocr;
 pub mod fonts;
 pub mod lyrics;

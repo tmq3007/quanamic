@@ -108,6 +108,16 @@ pub struct AppConfig {
     pub quick_apps: Vec<QuickApp>,
     pub sticky_notes: Vec<String>,
     pub dday_events: Vec<crate::services::power_suite::DDayEvent>,
+    pub airclip_device_id: String,
+    pub airclip_device_name: String,
+    pub airclip_discoverable: bool,
+    pub airclip_auto_clip_sync: bool,
+    pub airclip_trusted_peers: Vec<crate::services::airclip::TrustedPeer>,
+    pub borderless_enabled: bool,
+    pub borderless_security_key: String,
+    pub borderless_remote_edge: u8, // 0=Left, 1=Right, 2=Top, 3=Bottom
+    pub borderless_wrap_mouse: bool,
+    pub borderless_share_clipboard: bool,
 }
 
 impl Default for AppConfig {
@@ -233,6 +243,16 @@ impl Default for AppConfig {
             ],
             sticky_notes: Vec::new(),
             dday_events: Vec::new(),
+            airclip_device_id: crate::services::airclip::generate_device_id(),
+            airclip_device_name: crate::services::airclip::default_device_name(),
+            airclip_discoverable: true,
+            airclip_auto_clip_sync: false,
+            airclip_trusted_peers: Vec::new(),
+            borderless_enabled: false,
+            borderless_security_key: crate::services::borderless::generate_security_key(),
+            borderless_remote_edge: crate::services::borderless::EDGE_RIGHT,
+            borderless_wrap_mouse: false,
+            borderless_share_clipboard: true,
         }
     }
 }
@@ -250,7 +270,25 @@ pub fn load_config() -> AppConfig {
     if let Ok(meta) = fs::metadata(&path) {
         if meta.len() <= 262_144 {
             if let Ok(content) = fs::read_to_string(&path) {
-                if let Ok(parsed) = serde_json::from_str::<AppConfig>(&content) {
+                if let Ok(mut parsed) = serde_json::from_str::<AppConfig>(&content) {
+                    let mut patched = false;
+                    if parsed.airclip_device_id.trim().is_empty() {
+                        parsed.airclip_device_id = crate::services::airclip::generate_device_id();
+                        patched = true;
+                    }
+                    if parsed.airclip_device_name.trim().is_empty() {
+                        parsed.airclip_device_name =
+                            crate::services::airclip::default_device_name();
+                        patched = true;
+                    }
+                    if parsed.borderless_security_key.trim().is_empty() {
+                        parsed.borderless_security_key =
+                            crate::services::borderless::generate_security_key();
+                        patched = true;
+                    }
+                    if patched {
+                        let _ = save_config(&parsed);
+                    }
                     return parsed;
                 }
             }
