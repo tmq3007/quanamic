@@ -354,3 +354,117 @@ pub fn draw_airclip_icon(r: &NativeRenderer, cx: f32, cy: f32, color: Rgba) {
     );
     r.fill_circle(cx, cy, 1.15, color);
 }
+
+/// Minimalist Screen OCR viewfinder + text scan lines icon (pure Direct2D vector).
+pub fn draw_ocr_icon(r: &NativeRenderer, cx: f32, cy: f32, color: Rgba) {
+    let s = 4.6;
+    let k = 2.1;
+    // 4 viewfinder corner brackets
+    r.draw_line(cx - s, cy - s, cx - s + k, cy - s, 1.3, color);
+    r.draw_line(cx - s, cy - s, cx - s, cy - s + k, 1.3, color);
+    r.draw_line(cx + s, cy - s, cx + s - k, cy - s, 1.3, color);
+    r.draw_line(cx + s, cy - s, cx + s, cy - s + k, 1.3, color);
+    r.draw_line(cx - s, cy + s, cx - s + k, cy + s, 1.3, color);
+    r.draw_line(cx - s, cy + s, cx - s, cy + s - k, 1.3, color);
+    r.draw_line(cx + s, cy + s, cx + s - k, cy + s, 1.3, color);
+    r.draw_line(cx + s, cy + s, cx + s, cy + s - k, 1.3, color);
+    // 2 crisp inner text bars
+    r.draw_line(cx - 2.4, cy - 1.1, cx + 2.4, cy - 1.1, 1.25, color);
+    r.draw_line(cx - 2.4, cy + 1.4, cx + 1.2, cy + 1.4, 1.25, color);
+}
+
+/// Minimalist geometric notification bell icon (for generic/fallback notifications).
+pub fn draw_bell_icon(r: &NativeRenderer, cx: f32, cy: f32, color: Rgba) {
+    // Bell dome + body
+    r.draw_rounded_rect(cx - 4.2, cy - 5.2, 8.4, 8.2, 4.0, 1.5, color);
+    // Flared base brim
+    r.draw_line(cx - 5.8, cy + 3.0, cx + 5.8, cy + 3.0, 1.6, color);
+    // Top stem + bottom clapper
+    r.fill_circle(cx, cy - 6.0, 1.1, color);
+    r.fill_circle(cx, cy + 5.2, 1.4, color);
+}
+
+/// Minimalist geometric diamond/prism icon for Glass / Style settings tab.
+pub fn draw_prism_glass_icon(r: &NativeRenderer, cx: f32, cy: f32, color: Rgba) {
+    r.draw_line(cx, cy - 5.4, cx + 5.2, cy, 1.5, color);
+    r.draw_line(cx + 5.2, cy, cx, cy + 5.4, 1.5, color);
+    r.draw_line(cx, cy + 5.4, cx - 5.2, cy, 1.5, color);
+    r.draw_line(cx - 5.2, cy, cx, cy - 5.4, 1.5, color);
+    r.fill_circle(cx, cy, 1.5, color);
+}
+
+/// Minimalist geometric Dynamic Island capsule-in-screen icon for Island settings tab.
+pub fn draw_island_pill_icon(r: &NativeRenderer, cx: f32, cy: f32, color: Rgba) {
+    r.draw_rounded_rect(cx - 5.6, cy - 4.6, 11.2, 9.2, 2.6, 1.45, color);
+    r.fill_rounded_rect(cx - 2.8, cy - 2.6, 5.6, 2.0, 1.0, color);
+}
+
+/// Minimalist geometric calendar icon (rounded page + top binding pins + header bar + date dots).
+pub fn draw_calendar_icon(r: &NativeRenderer, cx: f32, cy: f32, color: Rgba) {
+    r.draw_rounded_rect(cx - 5.0, cy - 4.4, 10.0, 9.4, 2.2, 1.35, color);
+    r.draw_line(cx - 4.6, cy - 1.4, cx + 4.6, cy - 1.4, 1.25, color);
+    r.draw_line(cx - 2.6, cy - 5.8, cx - 2.6, cy - 3.4, 1.4, color);
+    r.draw_line(cx + 2.6, cy - 5.8, cx + 2.6, cy - 3.4, 1.4, color);
+    r.fill_circle(cx - 2.2, cy + 0.9, 0.9, color);
+    r.fill_circle(cx + 0.2, cy + 0.9, 0.9, color);
+    r.fill_circle(cx + 2.5, cy + 0.9, 0.9, color);
+    r.fill_circle(cx - 2.2, cy + 2.9, 0.9, color);
+    r.fill_circle(cx + 0.2, cy + 2.9, 0.9, color);
+}
+
+/// Minimalist geometric sun brightness icon (core disc + 8 crisp cardinal/diagonal rays).
+pub fn draw_sun_brightness_icon(r: &NativeRenderer, cx: f32, cy: f32, color: Rgba) {
+    r.draw_circle(cx, cy, 2.6, 1.4, color);
+    let r_in = 4.2f32;
+    let r_out = 5.8f32;
+    for &(dx, dy) in &[
+        (1.0f32, 0.0f32),
+        (-1.0, 0.0),
+        (0.0, 1.0),
+        (0.0, -1.0),
+        (0.707, 0.707),
+        (-0.707, 0.707),
+        (0.707, -0.707),
+        (-0.707, -0.707),
+    ] {
+        r.draw_line(
+            cx + dx * r_in,
+            cy + dy * r_in,
+            cx + dx * r_out,
+            cy + dy * r_out,
+            1.3,
+            color,
+        );
+    }
+}
+
+/// Minimalist Quick Command (`>_` prompt chevron + underline bar) geometric vector icon.
+pub fn draw_command_icon(r: &NativeRenderer, cx: f32, cy: f32, color: Rgba) {
+    r.draw_rounded_rect(cx - 5.4, cy - 4.6, 10.8, 9.2, 2.4, 1.35, color);
+    r.draw_line(cx - 3.0, cy - 1.9, cx - 0.8, cy + 0.1, 1.35, color);
+    r.draw_line(cx - 0.8, cy + 0.1, cx - 3.0, cy + 2.1, 1.35, color);
+    r.draw_line(cx + 0.6, cy + 2.1, cx + 3.1, cy + 2.1, 1.35, color);
+}
+
+/// Minimalist QR code geometric icon (3 finder squares + 2 data dots).
+pub fn draw_qr_icon(r: &NativeRenderer, cx: f32, cy: f32, color: Rgba) {
+    r.draw_rounded_rect(cx - 4.8, cy - 4.8, 3.8, 3.8, 0.8, 1.3, color);
+    r.draw_rounded_rect(cx + 1.0, cy - 4.8, 3.8, 3.8, 0.8, 1.3, color);
+    r.draw_rounded_rect(cx - 4.8, cy + 1.0, 3.8, 3.8, 0.8, 1.3, color);
+    r.fill_circle(cx + 1.8, cy + 1.8, 1.0, color);
+    r.fill_circle(cx + 3.8, cy + 3.8, 1.0, color);
+    r.fill_circle(cx + 3.8, cy + 1.8, 0.85, color);
+}
+
+/// Minimalist network DNS / ping pulse icon (up-down arrows).
+pub fn draw_net_pulse_icon(r: &NativeRenderer, cx: f32, cy: f32, color: Rgba) {
+    // Down arrow on left
+    r.draw_line(cx - 2.3, cy - 4.2, cx - 2.3, cy + 3.8, 1.35, color);
+    r.draw_line(cx - 4.3, cy + 1.8, cx - 2.3, cy + 4.0, 1.35, color);
+    r.draw_line(cx - 0.3, cy + 1.8, cx - 2.3, cy + 4.0, 1.35, color);
+    // Up arrow on right
+    let up_c = color.with_alpha(color.a * 0.78);
+    r.draw_line(cx + 2.3, cy + 4.2, cx + 2.3, cy - 3.8, 1.35, up_c);
+    r.draw_line(cx + 0.3, cy - 1.8, cx + 2.3, cy - 4.0, 1.35, up_c);
+    r.draw_line(cx + 4.3, cy - 1.8, cx + 2.3, cy - 4.0, 1.35, up_c);
+}

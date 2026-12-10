@@ -18,7 +18,7 @@
     <DisplayName>Quanamic</DisplayName>
     <PublisherDisplayName>tmq3007</PublisherDisplayName>
     <Logo>Assets\StoreLogo.png</Logo>
-    <Description>Liquid-glass Dynamic Island for Windows, written in pure native Rust (Direct2D + DirectComposition).</Description>
+    <Description>Native multi-style Dynamic Island &amp; productivity hub for Windows (Direct2D 1.1 + DirectComposition, 0% idle CPU).</Description>
   </Properties>
 
   <Dependencies>

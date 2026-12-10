@@ -47,6 +47,8 @@ pub struct SystemStats {
     pub ram_total_gb: f32,
     pub camera_active: bool,
     pub mic_active: bool,
+    pub net_down_kbps: u32,
+    pub net_up_kbps: u32,
 }
 
 impl Default for SystemStats {
@@ -61,6 +63,8 @@ impl Default for SystemStats {
             ram_total_gb: 0.0,
             camera_active: false,
             mic_active: false,
+            net_down_kbps: 0,
+            net_up_kbps: 0,
         }
     }
 }
@@ -103,6 +107,7 @@ pub struct SystemController {
     pub active_flag: Arc<AtomicBool>,
     pub battery_flag: Arc<AtomicBool>,
     pub privacy_flag: Arc<AtomicBool>,
+    pub net_flag: Arc<AtomicBool>,
 }
 
 impl SystemController {
@@ -664,18 +669,21 @@ pub fn start_system_monitor(
     initially_sys_stats: bool,
     initially_battery: bool,
     initially_privacy: bool,
+    initially_net: bool,
 ) -> SystemController {
     let latest = Arc::new(Mutex::new(SystemStats::default()));
     let wake_event = Arc::new(WakeEvent::new().expect("CreateEventW failed"));
     let active_flag = Arc::new(AtomicBool::new(initially_sys_stats));
     let battery_flag = Arc::new(AtomicBool::new(initially_battery));
     let privacy_flag = Arc::new(AtomicBool::new(initially_privacy));
+    let net_flag = Arc::new(AtomicBool::new(initially_net));
 
     let latest_ref = latest.clone();
     let wake_ref = wake_event.clone();
     let active_ref = active_flag.clone();
     let battery_ref = battery_flag.clone();
     let privacy_ref = privacy_flag.clone();
+    let net_ref = net_flag.clone();
 
     let _ = std::thread::Builder::new()
         .name("sys-monitor".to_string())
@@ -686,6 +694,7 @@ pub fn start_system_monitor(
             }
             let mut sampler = CpuSampler::default();
             let _ = &mut sampler;
+            let mut net_sampler = crate::services::power_suite::NetThroughputSampler::default();
             let mut audio_enum: Option<IMMDeviceEnumerator> = None;
             let mut audio_enum_tried = false;
             let mut reg_watcher: Option<ConsentRegWatcher> = None;
@@ -695,6 +704,7 @@ pub fn start_system_monitor(
                 let want_sys = active_ref.load(Ordering::Relaxed);
                 let want_bat = battery_ref.load(Ordering::Relaxed);
                 let want_priv = privacy_ref.load(Ordering::Relaxed);
+                let want_net = net_ref.load(Ordering::Relaxed);
 
                 if want_priv {
                     if !audio_enum_tried {
@@ -710,7 +720,8 @@ pub fn start_system_monitor(
                     reg_watcher = None;
                 }
 
-                if want_sys || want_bat || want_priv {
+                let mut active_download = false;
+                if want_sys || want_bat || want_priv || want_net {
                     let (has_battery, battery_percent, is_charging) = if want_bat || want_sys {
                         read_power()
                     } else {
@@ -727,6 +738,12 @@ pub fn start_system_monitor(
                     } else {
                         (false, false)
                     };
+                    let (net_down_kbps, net_up_kbps) = if want_net {
+                        net_sampler.sample_kbps()
+                    } else {
+                        (0, 0)
+                    };
+                    active_download = net_down_kbps >= 20;
 
                     let stats = SystemStats {
                         has_battery,
@@ -738,6 +755,8 @@ pub fn start_system_monitor(
                         ram_total_gb,
                         camera_active,
                         mic_active,
+                        net_down_kbps,
+                        net_up_kbps,
                     };
                     if last.as_ref() != Some(&stats) {
                         last = Some(stats.clone());
@@ -756,11 +775,13 @@ pub fn start_system_monitor(
                 }
 
                 // Event-driven kernel wait!
-                // - CPU/RAM telemetry ON: 1.4s cadence
-                // - Privacy dots ON (with kernel RegNotifyChangeKeyValue armed!): instant <1ms wake on Cam/Mic change, 15s sparse safety check
-                // - Battery only (handled instantly via WM_POWERBROADCAST): 60s safety check
-                // - All OFF: INFINITE kernel sleep (0.00% CPU, 0 wakeups!)
-                let wait_ms: u32 = if want_sys {
+                // - Active download (>= 20 KB/s): 1.5s live speed update
+                // - Quiet network / RAM telemetry ON: 3.5s..5s sparse check (0 UI wakeups while quiet!)
+                let wait_ms: u32 = if active_download {
+                    1_500
+                } else if want_net {
+                    3_500
+                } else if want_sys {
                     5_000
                 } else if want_priv {
                     if reg_watcher.is_some() { 15_000 } else { 3_000 }
@@ -792,6 +813,7 @@ pub fn start_system_monitor(
         active_flag,
         battery_flag,
         privacy_flag,
+        net_flag,
     }
 }
 

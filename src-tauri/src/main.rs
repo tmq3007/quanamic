@@ -89,6 +89,9 @@ const WM_APP_CLEANER: u32 = WM_APP + 9;
 const WM_APP_WEATHER: u32 = WM_APP + 10;
 const WM_APP_FONT: u32 = WM_APP + 11;
 const WM_APP_AIRCLIP: u32 = WM_APP + 12;
+const WM_APP_OCR: u32 = WM_APP + 13;
+const WM_APP_QR_SCAN: u32 = WM_APP + 14;
+const WM_APP_NET_PING: u32 = WM_APP + 15;
 const WM_DROPFILES_MSG: u32 = 0x0233;
 const WM_CLIPBOARDUPDATE_MSG: u32 = 0x031D;
 const WM_MOUSEACTIVATE_MSG: u32 = 0x0021;
@@ -132,6 +135,10 @@ struct AppContext {
     weather_ctrl: WeatherController,
     font_ctrl: FontController,
     airclip_ctrl: AirClipController,
+    brightness_ctrl: services::power_suite::BrightnessController,
+    ocr_result: Arc<Mutex<Option<Result<String, String>>>>,
+    qr_scan_result: Arc<Mutex<Option<Result<String, String>>>>,
+    dns_ping_result: Arc<Mutex<Option<(bool, Option<u32>)>>>,
     volume_latest: Arc<Mutex<VolumeState>>,
     audio_devices_latest: Arc<Mutex<Vec<AudioDevice>>>,
     drag: DragState,
@@ -154,6 +161,7 @@ struct AppContext {
     low_battery_warned: bool,
     last_caps_lock: bool,
     picker_wait_release: bool,
+    picker_hold_start: Option<Instant>,
     _tray: TrayIcon,
     visible: bool,
     hidden_by_fullscreen: bool,
@@ -780,11 +788,28 @@ fn sync_lyrics_request(ctx: &mut AppContext) {
     }
 }
 
+fn sync_quick_app_icons(ui: &mut UiState) {
+    let targets: Vec<String> = ui
+        .config
+        .quick_apps
+        .iter()
+        .map(|a| a.target.clone())
+        .collect();
+    for tgt in targets {
+        if !ui.app_icon_gpu.contains_key(&tgt) && !ui.app_icon_raw.contains_key(&tgt) {
+            let extracted = services::power_suite::extract_app_icon_pbgra(&tgt);
+            ui.app_icon_raw.insert(tgt, extracted);
+            ui.dirty = true;
+        }
+    }
+}
+
 fn apply_effects(ctx: &mut AppContext, effects: Vec<UiEffect>) {
     for eff in effects {
         match eff {
             UiEffect::SaveConfig => {
                 let _ = config::save_config(&ctx.ui.config);
+                sync_quick_app_icons(&mut ctx.ui);
                 ctx.perf.update_from_config(&ctx.ui.config);
                 ctx.ui.hardware = ctx.perf.profile(&ctx.ui.config);
                 let want_sys = ctx.ui.config.show_sys_stats;
@@ -800,6 +825,10 @@ fn apply_effects(ctx: &mut AppContext, effects: Vec<UiEffect>) {
                     .sys_ctrl
                     .privacy_flag
                     .swap(ctx.ui.config.show_privacy_dots, Ordering::Relaxed);
+                let prev_net = ctx
+                    .sys_ctrl
+                    .net_flag
+                    .swap(ctx.ui.config.show_net_speed, Ordering::Relaxed);
                 let prev_notif = ctx
                     .notif_ctrl
                     .enabled_flag
@@ -817,6 +846,7 @@ fn apply_effects(ctx: &mut AppContext, effects: Vec<UiEffect>) {
                 if (want_sys && !prev_sys)
                     || (ctx.ui.config.show_battery && !prev_bat)
                     || (ctx.ui.config.show_privacy_dots && !prev_priv)
+                    || (ctx.ui.config.show_net_speed && !prev_net)
                 {
                     ctx.sys_ctrl.trigger_refresh();
                 }
@@ -996,6 +1026,8 @@ fn apply_effects(ctx: &mut AppContext, effects: Vec<UiEffect>) {
             }
             UiEffect::CleanerRefreshProcs => {
                 ctx.cleaner_ctrl.refresh_processes();
+                ctx.ui.dev_ports = services::dev_ocr::scan_listening_tcp_ports();
+                ctx.ui.dirty = true;
             }
             UiEffect::CleanerTrimProcess(pid) => {
                 ctx.cleaner_ctrl.trim_process(pid);
@@ -1003,6 +1035,7 @@ fn apply_effects(ctx: &mut AppContext, effects: Vec<UiEffect>) {
             }
             UiEffect::CleanerEndProcess(pid, name) => {
                 ctx.cleaner_ctrl.end_process(pid, name);
+                ctx.ui.dev_ports = services::dev_ocr::scan_listening_tcp_ports();
                 ctx.sys_ctrl.trigger_refresh();
             }
             UiEffect::CleanerRefreshStartups => {
@@ -1067,11 +1100,60 @@ fn apply_effects(ctx: &mut AppContext, effects: Vec<UiEffect>) {
             UiEffect::SetColorPickerActive(active) => unsafe {
                 if active {
                     ctx.picker_wait_release = true;
-                    let _ = SetTimer(ctx.hwnd, TIMER_COLOR_PICKER_ID, 50, None);
-                } else {
+                    ctx.picker_hold_start = None;
+                    ctx.ui.color_pick_hold_progress = 0.0;
+                    let _ = SetTimer(ctx.hwnd, TIMER_COLOR_PICKER_ID, 16, None);
+                } else if ctx.ui.ocr_stage == 0 {
+                    ctx.picker_hold_start = None;
+                    ctx.ui.color_pick_hold_progress = 0.0;
                     let _ = KillTimer(ctx.hwnd, TIMER_COLOR_PICKER_ID);
                 }
             },
+            UiEffect::SetOcrActive(active) => {
+                if active {
+                    services::dev_ocr::spawn_interactive_ocr_snip(
+                        ctx.ocr_result.clone(),
+                        ctx.hwnd,
+                        WM_APP_OCR,
+                    );
+                }
+            }
+            UiEffect::SetQrScanActive(active) => {
+                if active {
+                    services::dev_ocr::spawn_interactive_qr_snip(
+                        ctx.qr_scan_result.clone(),
+                        ctx.hwnd,
+                        WM_APP_QR_SCAN,
+                    );
+                }
+            }
+            UiEffect::SetBrightness(lvl) => {
+                ctx.brightness_ctrl.set_brightness_async(ctx.hwnd, lvl);
+            }
+            UiEffect::SetQuickCmdHotkey(enable) => {
+                let _ = services::power_suite::set_global_quick_hotkey(ctx.hwnd, enable);
+            }
+            UiEffect::FlushDnsAndPing => {
+                let slot = ctx.dns_ping_result.clone();
+                let hwnd_raw = ctx.hwnd.0 as isize;
+                let _ = std::thread::Builder::new()
+                    .name("quanamic-dns-ping".into())
+                    .stack_size(256 * 1024)
+                    .spawn(move || {
+                        let res = services::power_suite::flush_dns_and_measure_ping();
+                        if let Ok(mut g) = slot.lock() {
+                            *g = Some(res);
+                        }
+                        unsafe {
+                            let _ = PostMessageW(
+                                HWND(hwnd_raw as *mut _),
+                                WM_APP_NET_PING,
+                                WPARAM(0),
+                                LPARAM(0),
+                            );
+                        }
+                    });
+            }
             UiEffect::ToggleAirClip(enable) => {
                 if enable {
                     if let Some(cur) = tools::read_clipboard_text() {
@@ -1591,6 +1673,107 @@ unsafe extern "system" fn wnd_proc(
             }
             LRESULT(0)
         }
+        WM_APP_OCR => {
+            with_ctx(|ctx| {
+                ctx.ui.ocr_stage = 0;
+                let res = ctx.ocr_result.lock().ok().and_then(|mut g| g.take());
+                if let Some(outcome) = res {
+                    match outcome {
+                        Ok(text) if !text.is_empty() => {
+                            let _ = tools::write_clipboard_text(ctx.hwnd, &text);
+                            ctx.airclip_ctrl.update_pc_clipboard(&text);
+                            let preview: String = text.replace('\n', " ").chars().take(48).collect();
+                            ctx.ui.on_clipboard_text(text);
+                            ctx.ui.push_device_banner("Screen OCR", "Copied Text", &preview, "#38bdf8");
+                            sounds::play_system_sound(SystemSound::Pick);
+                        }
+                        Ok(_) => {
+                            ctx.ui.push_device_banner("Screen OCR", "No text detected", "Try a larger clear region", "#94a3b8");
+                        }
+                        Err(e) => {
+                            ctx.ui.push_device_banner("Screen OCR", "OCR Error", &e, "#f87171");
+                        }
+                    }
+                }
+                ctx.ui.dirty = true;
+            });
+            LRESULT(0)
+        }
+        WM_APP_QR_SCAN => {
+            with_ctx(|ctx| {
+                ctx.ui.qr_scan_active = false;
+                let tr = core::i18n::tr(core::i18n::Lang::from_code(&ctx.ui.config.language));
+                let res = ctx.qr_scan_result.lock().ok().and_then(|mut g| g.take());
+                if let Some(outcome) = res {
+                    match outcome {
+                        Ok(text) if !text.is_empty() => {
+                            let _ = tools::write_clipboard_text(ctx.hwnd, &text);
+                            ctx.airclip_ctrl.update_pc_clipboard(&text);
+                            let preview: String = text.replace('\n', " ").chars().take(48).collect();
+                            ctx.ui.on_clipboard_text(text);
+                            ctx.ui.push_device_banner("QR Scanner", tr.qr_scan_done, &preview, "#34d399");
+                            sounds::play_system_sound(SystemSound::Pick);
+                        }
+                        _ => {
+                            ctx.ui.push_device_banner("QR Scanner", tr.qr_scan_fail, "QR V1-V10", "#f87171");
+                        }
+                    }
+                }
+                ctx.ui.dirty = true;
+            });
+            LRESULT(0)
+        }
+        WM_APP_NET_PING => {
+            with_ctx(|ctx| {
+                let tr = core::i18n::tr(core::i18n::Lang::from_code(&ctx.ui.config.language));
+                if let Some((_flushed, ping_opt)) =
+                    ctx.dns_ping_result.lock().ok().and_then(|mut g| g.take())
+                {
+                    let sub = match ping_opt {
+                        Some(ms) => format!("1.1.1.1 · Ping {ms} ms"),
+                        None => "Offline / Firewall".to_string(),
+                    };
+                    ctx.ui.push_device_banner("Network", tr.flush_dns_done, &sub, "#34d399");
+                    sounds::play_system_sound(SystemSound::Connect);
+                    ctx.ui.dirty = true;
+                }
+            });
+            LRESULT(0)
+        }
+        services::power_suite::WM_HOTKEY_MSG => {
+            if wparam.0 as i32 == services::power_suite::HOTKEY_QUICK_CMD_ID {
+                with_ctx(|ctx| {
+                    let next_open = !ctx.ui.quick_cmd_open;
+                    let mut effects = Vec::new();
+                    ctx.ui.toggle_quick_command_bar(next_open, &mut effects);
+                    if next_open {
+                        if ctx.hidden_by_fullscreen {
+                            ctx.hidden_by_fullscreen = false;
+                        }
+                        if !ctx.visible {
+                            ctx.visible = true;
+                        }
+                        if ctx.click_through {
+                            ctx.click_through = false;
+                            set_click_through(ctx.hwnd, false);
+                        }
+                        unsafe {
+                            let _ = ShowWindow(ctx.hwnd, SW_SHOWNOACTIVATE);
+                        }
+                    }
+                    apply_effects(ctx, effects);
+                    if next_open {
+                        unsafe {
+                            let _ = SetForegroundWindow(ctx.hwnd);
+                            let _ = SetActiveWindow(ctx.hwnd);
+                            let _ = SetFocus(ctx.hwnd);
+                        }
+                    }
+                    sync_timers(ctx);
+                });
+            }
+            LRESULT(0)
+        }
         WM_POWERBROADCAST => {
             if wparam.0 == PBT_APMPOWERSTATUSCHANGE as usize {
                 with_ctx(|ctx| {
@@ -1700,6 +1883,8 @@ unsafe extern "system" fn wnd_proc(
                     check_fullscreen_state(ctx);
                 } else if wparam.0 == TIMER_COLOR_PICKER_ID {
                     if !ctx.ui.color_picker_active {
+                        ctx.picker_hold_start = None;
+                        ctx.ui.color_pick_hold_progress = 0.0;
                         let _ = KillTimer(ctx.hwnd, TIMER_COLOR_PICKER_ID);
                     } else {
                         let esc_down = (GetAsyncKeyState(VK_ESCAPE.0 as i32) as u16 & 0x8000) != 0;
@@ -1707,6 +1892,8 @@ unsafe extern "system" fn wnd_proc(
                         if esc_down {
                             ctx.ui.color_picker_active = false;
                             ctx.ui.color_sample = None;
+                            ctx.ui.color_pick_hold_progress = 0.0;
+                            ctx.picker_hold_start = None;
                             ctx.ui.dirty = true;
                             let _ = KillTimer(ctx.hwnd, TIMER_COLOR_PICKER_ID);
                         } else if ctx.picker_wait_release {
@@ -1717,19 +1904,36 @@ unsafe extern "system" fn wnd_proc(
                                 ctx.ui.color_sample = Some(sample);
                                 ctx.ui.dirty = true;
                             }
-                        } else if lbtn_down {
+                        } else if lbtn_down && !ctx.ui.hovered {
+                            let start = *ctx.picker_hold_start.get_or_insert_with(Instant::now);
+                            let held_s = start.elapsed().as_secs_f32();
+                            let prog = (held_s / 0.50).clamp(0.0, 1.0);
+                            ctx.ui.color_pick_hold_progress = prog;
                             if let Some(sample) = tools::sample_screen_color_at_cursor() {
-                                let _ = tools::write_clipboard_text(ctx.hwnd, &sample.hex);
-                                ctx.ui.on_clipboard_text(sample.hex.clone());
-                                sounds::play_system_sound(SystemSound::Pick);
+                                if held_s >= 0.50 {
+                                    let _ = tools::write_clipboard_text(ctx.hwnd, &sample.hex);
+                                    ctx.ui.on_clipboard_text(sample.hex.clone());
+                                    sounds::play_system_sound(SystemSound::Pick);
+                                    ctx.ui.color_picker_active = false;
+                                    ctx.ui.color_sample = None;
+                                    ctx.ui.color_pick_hold_progress = 0.0;
+                                    ctx.picker_hold_start = None;
+                                    let _ = KillTimer(ctx.hwnd, TIMER_COLOR_PICKER_ID);
+                                } else {
+                                    ctx.ui.color_sample = Some(sample);
+                                }
                             }
-                            ctx.ui.color_picker_active = false;
-                            ctx.ui.color_sample = None;
                             ctx.ui.dirty = true;
-                            let _ = KillTimer(ctx.hwnd, TIMER_COLOR_PICKER_ID);
-                        } else if let Some(sample) = tools::sample_screen_color_at_cursor() {
-                            ctx.ui.color_sample = Some(sample);
-                            ctx.ui.dirty = true;
+                        } else {
+                            if ctx.picker_hold_start.is_some() || ctx.ui.color_pick_hold_progress > 0.0 {
+                                ctx.picker_hold_start = None;
+                                ctx.ui.color_pick_hold_progress = 0.0;
+                                ctx.ui.dirty = true;
+                            }
+                            if let Some(sample) = tools::sample_screen_color_at_cursor() {
+                                ctx.ui.color_sample = Some(sample);
+                                ctx.ui.dirty = true;
+                            }
                         }
                     }
                 } else if wparam.0 == TIMER_FALLBACK_HIT_ID {
@@ -1885,6 +2089,7 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_DESTROY => {
+            let _ = services::power_suite::set_global_quick_hotkey(hwnd, false);
             PostQuitMessage(0);
             LRESULT(0)
         }
@@ -2025,6 +2230,7 @@ fn main() {
         initial_cfg.show_sys_stats,
         initial_cfg.show_battery,
         initial_cfg.show_privacy_dots,
+        initial_cfg.show_net_speed,
     );
     let volume_latest = Arc::new(Mutex::new(VolumeState::default()));
     let audio_devices_latest = Arc::new(Mutex::new(Vec::<AudioDevice>::new()));
@@ -2044,7 +2250,12 @@ fn main() {
     );
     let font_ctrl = FontController::new(hwnd_raw, WM_APP_FONT);
     let mut ui_state = UiState::new(initial_cfg.clone(), hw_profile, cleaner_ctrl.snapshot());
+    ui_state.brightness_level = services::power_suite::query_monitor_brightness(hwnd);
+    sync_quick_app_icons(&mut ui_state);
     ui_state.set_anchor(init_expand_up, init_align);
+    if initial_cfg.enable_quick_cmd_hotkey {
+        let _ = services::power_suite::set_global_quick_hotkey(hwnd, true);
+    }
     let tray_icon = TrayIcon::new(hwnd, WM_APP_TRAY);
     tools::enable_file_drop(hwnd);
     tools::register_clipboard_listener(hwnd);
@@ -2074,6 +2285,10 @@ fn main() {
             weather_ctrl,
             font_ctrl,
             airclip_ctrl: AirClipController::new(),
+            brightness_ctrl: services::power_suite::BrightnessController::new(),
+            ocr_result: Arc::new(Mutex::new(None)),
+            qr_scan_result: Arc::new(Mutex::new(None)),
+            dns_ping_result: Arc::new(Mutex::new(None)),
             volume_latest,
             audio_devices_latest,
             drag: DragState::default(),
@@ -2096,6 +2311,7 @@ fn main() {
             low_battery_warned: false,
             last_caps_lock: unsafe { (GetKeyState(VK_CAPITAL.0 as i32) & 1) != 0 },
             picker_wait_release: false,
+            picker_hold_start: None,
             _tray: tray_icon,
             visible: true,
             hidden_by_fullscreen: false,

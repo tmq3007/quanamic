@@ -2,7 +2,7 @@
 
 # Quanamic
 
-**Native Liquid Glass Dynamic Island & Productivity Hub for Windows 10 / 11**
+**Native Multi-Style Dynamic Island & Power Productivity Hub for Windows 10 / 11**
 
 <p>
   <a href="README.md"><img src="https://img.shields.io/badge/English-Active-34d399?style=for-the-badge" alt="English" /></a>
@@ -12,12 +12,13 @@
 
 [![Rust](https://img.shields.io/badge/Rust-Native%20Win32-orange?style=flat-square&logo=rust)](https://www.rust-lang.org/)
 [![Platform](https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-0078D6?style=flat-square&logo=windows)](https://github.com/tmq3007/quanamic)
-[![Binary Size](https://img.shields.io/badge/Binary-~996%20KB-34d399?style=flat-square)](#performance-budget)
+[![UI Styles](https://img.shields.io/badge/UI%20Styles-4%20Architectures-ec4899?style=flat-square)](#1-4-switchable-ui-styles--native-dock-app-pinning)
+[![Binary Size](https://img.shields.io/badge/Binary-~1.15%20MB-34d399?style=flat-square)](#performance-budget)
 [![Idle CPU](https://img.shields.io/badge/Idle%20CPU-0.0%25-38bdf8?style=flat-square)](#performance-budget)
-[![RAM](https://img.shields.io/badge/RAM-~11--13%20MB-a78bfa?style=flat-square)](#performance-budget)
+[![RAM](https://img.shields.io/badge/RAM-~11--14%20MB-a78bfa?style=flat-square)](#performance-budget)
 [![License](https://img.shields.io/badge/License-GPL--3.0-blue?style=flat-square)](LICENSE)
 
-*Zero Electron. Zero WebView2. Zero background bloat — built from the ground up with Direct3D 11, Direct2D 1.1, DirectWrite, and Windows.UI.Composition.*
+*Zero Electron. Zero WebView2. Zero background bloat — built 100% in native Rust with Direct3D 11, Direct2D 1.1, DirectWrite, and Windows.UI.Composition.*
 
 </div>
 
@@ -26,51 +27,65 @@
 ## Visual Showcase
 
 <div align="center">
-  <img src="assets/quanamic-hero.svg" alt="Quanamic — Liquid Glass Idle Pill, Expanded Productivity Drawer, Device Banner & Studio" width="100%" />
+  <img src="assets/quanamic-hero.svg" alt="Quanamic — Liquid Glass Idle Pill, Expanded Productivity Drawer, Device Banner &amp; Studio" width="100%" />
 </div>
 
 ---
 
 ## Core Features
 
-### 1. Liquid Glass Dynamic Island
+### 1. 4 Switchable UI Styles & Native Dock App Pinning
 
 <p align="center">
-  <img src="assets/feature-island-hud.svg" alt="Liquid Glass Dynamic Island, Per-App Volume Mixer, Smart Hardware HUD &amp; Caffeine" width="100%" />
+  <img src="assets/feature-styles-power.svg" alt="4 Native UI Styles (Pearl Bento, TE Industrial, Velvet Rail, Dynamic), Alt+Space Command Bar, Lunar Calendar &amp; Screen OCR/QR" width="100%" />
 </p>
 
-- **Taskbar-Friendly Idle Pill (`38 DIP`):** Live Clock, Pomodoro `MM:SS` countdown, Open-Meteo Weather (`°C`), Battery & Charging state, color-coded RAM telemetry, Caffeine amber dot, Privacy Dots (Camera/Mic), and single-row Live Synced Lyrics with zero-overlap transitions (`Fade`, `Slide`, `Wipe`, `None`).
-- **Smart Media Control (SMTC) & Per-App Volume Mixer:** Works with Spotify, YouTube, SoundCloud, VLC, and browsers (automatically ignoring Facebook/Messenger Stories & Reels tabs). Open the Audio Picker to switch output devices and adjust **per-app volume & mute** (`IAudioSessionManager2`) on demand.
-- **Smart Hardware HUD & Subtle System Sounds:** Event-driven Liquid Glass banners + optional `.wav` feedback (`sounds/`) for charging/unplugging, low battery (`≤20%`), Bluetooth/USB audio device connections, and Caps Lock status.
-- **One-Tap Caffeine Mode:** Keep your screen awake (`SetThreadExecutionState`) with `Off / 30m / 1h / ∞` presets right from the Island.
-- **Fullscreen Auto-Hide & Ghost Mode:** Automatically hides during fullscreen games/videos and optionally excludes itself from screen capture (`WDA_EXCLUDEFROMCAPTURE`).
+- **4 Distinct Native UI Architectures** *(switchable live in `Studio → Glass`)*:
+  - **Pearl Bento:** Spatial frosted ceramic glass, dual-column Bento deck, high-contrast micro-capsule time badges, and auto-scaling `3–4` column tool tiles.
+  - **TE Industrial:** Matte warm-aluminum chassis, recessed `OLED // 48KHZ` monitor, 24-segment LED progress bar, tactile mechanical keycaps, and physical fader slider.
+  - **Velvet Rail:** Deep rose-obsidian backdrop with an **auto-expanding 1- or 2-column Vertical Floating Dock Rail** on the left — zero hidden or clipped icons even without opening the Apps drawer.
+  - **Dynamic:** Prismatic Liquid Glass with **exclusive custom accent color presets**, album-adaptive tinting, rainbow rim refraction, and interactive cursor sheen.
+- **Pin Installed Apps Directly to the Quick Dock / Bar:** Pin any desktop `.lnk` / `.exe` app or web link straight onto the Quick Bar / Left Dock Rail (`+ Pin` / `On Bar`) with **real native Windows application icons (`SHGetFileInfoW` + WIC GPU cache)** for 1-click launch.
+- **Global `Alt + Space` Quick Command & Math Calculator:** Press `Alt + Space` from anywhere to evaluate instant math & percentages (`24500 * 18 + 15%`, `25k * 4`), trigger shortcuts (`t 25` Pomodoro, `b 75` brightness, `n <note>`, `qr <text>`, `dns` flush), or fuzzy-launch installed apps.
 
-### 2. Unified 4-Tab Productivity Drawer (`Apps | Share | Timer | Notes`)
+### 2. Dynamic Island, Hardware Brightness & Smart Notifications
 
 <p align="center">
-  <img src="assets/feature-share-handoff.svg" alt="Unified Share Tab — AirClip QR Handoff, 2-Way Photo/Video/Clipboard Transfer, Color Picker, Pomodoro &amp; Notes" width="100%" />
+  <img src="assets/feature-island-hud.svg" alt="Dynamic Island, Hardware Monitor Brightness, Brand-Aware Notification Icons, Per-App Volume Mixer &amp; Smart Hardware HUD" width="100%" />
 </p>
 
-- **Quick Launch (`Apps`):** Launch pinned desktop apps or web links in 1 click, with a built-in Start Menu `.lnk` Installed Apps Picker.
-- **Unified File Shelf, Clipboard & AirClip Handoff (`Share`):**
-  - **File Drop Shelf + True OLE Drag-Out:** Drag & drop files onto the Island (or `Ctrl+C` in Explorer) to pin them; drag directly **out** (`DoDragDrop` + `CF_HDROP`) into Zalo, Discord, browsers, or folders.
-  - **On-Demand AirClip & Handoff (QR Code — iPhone, iPad & Android):** Click **Share** to generate a scannable **29×29 QR Code** with auto-filled 4-digit PIN over local Wi-Fi (no Apple ID, no cloud, zero external crates). Transfer **Clipboard text, Web Handoff URLs, and Photos/Videos/Files (up to 250 MB streamed directly to disk)** both ways between Windows and your phone — with live image thumbnails and 1-tap Apple Shortcuts Back-Tap support.
-  - **RAM-Only Clipboard History & Instant 9×9 Pixel Color Picker:** Pure Win32 `WM_CLIPBOARDUPDATE` history with 1-click copy, plus a Direct2D magnified pixel loupe that copies `#HEX` / `rgb(...)` straight to your clipboard.
-- **Minimalist Pomodoro Timer (`Timer`):** `15m / 25m / 45m` presets with live `MM:SS` countdown on both Idle Pill and Expanded Island, plus quick Caffeine duration pills.
-- **Quick Sticky Notes (`Notes`):** Jot down and pin up to 6 short reminders with instant live **IMM32 Vietnamese/CJK IME** composition (no legacy white Windows popup).
+- **Taskbar-Friendly Idle Pill (`38 DIP`):** Live Clock *(click to open Lunar Calendar)*, optional `D-Day` countdown chip, **Smart Auto Net-Speed** *(appears automatically when download/upload `≥ 20 KB/s`, `0` wakeups when idle)*, Pomodoro `MM:SS`, Open-Meteo Weather (`°C`), Battery, RAM telemetry, Caffeine dot, Privacy Dots (Camera/Mic), and single-row Live Synced Lyrics (`Fade`, `Slide`, `Wipe`, `None`).
+- **Hardware Monitor Brightness Slider (`1-Click Sun Toggle`):** Switch the Island's volume bar into a live **Monitor Brightness** slider controlling both Laptop internal panels (`\\.\LCD` IOCTL) and external Desktop monitors (`dxva2.dll` DDC/CI async worker + GDI Gamma fallback).
+- **Brand-Aware App Notification Toast Banners:** Displays distinct vector/native brand icons per notification source (Zalo, Messenger, Telegram, Discord, Slack, Teams, WhatsApp, Gmail, GitHub, VS Code, Cursor, Claude, ChatGPT, Windows Terminal, and installed desktop apps).
+- **Smart Media Control (SMTC) & Per-App Volume Mixer:** Works with Spotify, YouTube, SoundCloud, VLC, and browsers (filtering out Facebook/Messenger Stories & Reels). Open the Audio Picker to switch output devices and adjust **per-app volume & mute** (`IAudioSessionManager2`).
+- **Smart Hardware HUD, System Sounds & Caffeine:** Event-driven banners + subtle `.wav` sounds (`sounds/`) for power, low battery (`≤20%`), audio connections, and Caps Lock, plus 1-tap Caffeine (`Off / 30m / 1h / ∞`), Fullscreen Auto-Hide, and Ghost Mode (`WDA_EXCLUDEFROMCAPTURE`).
 
-### 3. Quanamic Studio (`536 × 412 DIP`)
+### 3. 5-Tab Productivity Drawer (`Apps | Share | Timer | Notes | Lunar Calendar`)
 
 <p align="center">
-  <img src="assets/feature-studio-glass.svg" alt="Quanamic Studio — 6 Liquid Glass Customizations, On-Demand Font Manager &amp; Safe PC Cleaner" width="100%" />
+  <img src="assets/feature-share-handoff.svg" alt="Unified Share Tab — AirClip QR Handoff, Screen Region OCR, Offline QR Scanner &amp; Generator, Color Picker, Pomodoro, Notes &amp; Lunar Calendar" width="100%" />
 </p>
 
-- **Full Liquid Glass Customization:** Tune **Backdrop Blur (`0–36 px`)**, **Prismatic Rainbow Rim (`0–100%`)**, **Interactive Cursor Liquid Sheen**, **Adaptive Album / Manual Glass Tint (`Clear | Album | Ice | Violet | Warm`)**, **Glass Mode (`Dark | Light | Auto Windows Theme`)**, **Border Weight (`0.5–2.2 px`)**, and **Corner Softness (`50–135%`)**.
-- **On-Demand Font Search & Downloader:** Search, filter (*All / Vietnamese / Local / Cloud*), download official SIL OFL fonts directly to `%APPDATA%\Quanamic\fonts\` via DirectWrite `IDWriteFactory5`, and delete cached fonts anytime.
-- **PC Boost, Process Manager & System Cleaner:**
-  - **One-Click PC Boost:** Safely trims working-set RAM across accessible user processes.
-  - **Process & Startup Manager:** Inspect top RAM consumers, trim per-process RAM, **End Task** with 2-click inline confirmation + OS/self-protection denylist, and toggle `HKCU\...\Run` startup items.
-  - **Safe System Cleaner (11 Providers):** Browser/App Cache, User Temp (`>24h`), Thumbnail Cache, Recycle Bin, DirectX Shader Cache, Crash Dumps, Dev Caches, Prefetch, and safe Windows Settings handoff — with per-file inspection, per-file exclusion, and NTFS symlink/junction validation.
+- **Quick Launch & Bar Pinning (`Apps`):** Launch pinned apps or web links in 1 click, pick from scanned Start Menu apps, and toggle **`On Bar`** per app to promote favorites straight onto the Island's outer Dock Rail / Bento grid.
+- **Unified File Shelf, AirClip, Screen OCR & Offline QR (`Share`):**
+  - **File Drop Shelf + True OLE Drag-Out:** Drop files onto the Island (or `Ctrl+C` in Explorer) to pin them; drag directly **out** (`DoDragDrop` + `CF_HDROP`) into Zalo, Discord, browsers, or folders.
+  - **2-Way AirClip & Handoff (QR Code — iPhone, iPad & Android):** On-demand local Wi-Fi transfer with auto-PIN QR Code for Clipboard text, Web Handoff URLs, and **Photos/Videos/Files up to 250 MB** *(streamed via 8 KB buffer, zero RAM bloat)*.
+  - **Region Screen OCR (`Windows.Media.Ocr`):** Drag across any on-screen region to extract Vietnamese, English, or CJK text offline straight into your clipboard.
+  - **Pure-Rust Offline Screen QR Reader (`V1–V10`) & Custom QR Generator (`V1–V8`):** Drag over any QR code on screen (including dark-mode inverted QRs) to decode & copy instantly, or type any text/URL/Wi-Fi string in `Share` to generate a scannable offline QR card (`up to 192 bytes`).
+  - **RAM-Only Clipboard History & 9×9 Pixel Color Picker:** `WM_CLIPBOARDUPDATE` history with 1-click copy, plus a magnified Direct2D pixel loupe *(hold left mouse `~0.5s` or click to sample `#HEX` / `rgb(...)`)*.
+- **Minimalist Pomodoro (`Timer`) & Live IME Sticky Notes (`Notes`):** `15m / 25m / 45m` `MM:SS` presets and up to 6 sticky notes with instant live **IMM32 Vietnamese/CJK** composition.
+- **Vietnamese Lunar Calendar & `D-Day` Countdown (`Cal`):** Pure-Rust astronomical `UTC+7` Lunar Calendar (Solar ↔ Lunar conversion, Sexagenary *Can Chi* Day/Month/Year, *Mùng 1 & Rằm* highlights, interactive 42-cell month grid) paired with a `D-Day` target countdown badge.
+
+### 4. Quanamic Studio, Network & Developer Tools (`536 × 412 DIP`)
+
+<p align="center">
+  <img src="assets/feature-studio-glass.svg" alt="Quanamic Studio — 4 Style Switcher, 10-Tool Matrix, Localhost Port Killer, Flush DNS, Font Downloader &amp; 11-Provider Safe PC Cleaner" width="100%" />
+</p>
+
+- **4-Style Theme Engine & Dynamic Glass Controls:** Switch between `Pearl Bento`, `TE Industrial`, `Velvet Rail`, and `Dynamic` (with `Dynamic`-exclusive accent presets, backdrop blur `0–36 px`, prismatic rim, cursor sheen, glass tint, dark/light/auto mode, border weight, and corner softness).
+- **10-Tool Island Button Matrix:** Individual Bento toggle switches in `Studio → Island` for all 10 quick tools (`Caffeine`, `AirClip`, `Screen OCR`, `QR Scanner`, `Color Picker`, `Calendar`, `Alt+Space Cmd`, `Drawer`, `PC Boost`, `Audio Mixer`).
+- **Developer Localhost Port Killer & 1-Click `Flush DNS · Ping`:** Inspect active listening dev TCP ports (`3000`, `5173`, `8000`, `8080`, etc. via `GetExtendedTcpTable`) and terminate stuck `node` / `vite` / `python` / `cargo` servers in 1 click, or flush Windows DNS cache (`DnsFlushResolverCache`) with instant TCP latency measurement (`ms`).
+- **On-Demand Font Downloader, PC Boost & 11-Provider Safe System Cleaner:** Download SIL OFL Google Fonts via `IDWriteFactory5`, trim working-set RAM in 1 click, manage processes & `HKCU` startup apps, and safely clean 11 cache categories with per-file exclusion and NTFS symlink/junction protection.
 - **3 Built-in Languages:** English (`EN`), Vietnamese (`VI`), and Simplified Chinese (`中文`).
 
 ---
@@ -79,9 +94,9 @@
 
 | Metric | Target / Measured |
 |---|---|
-| **Standalone Binary (`quanamic.exe`)** | `~996 KB` (`opt-level = "z"`, fat LTO, stripped) |
+| **Standalone Binary (`quanamic.exe`)** | `~1.15 MB` (`opt-level = "z"`, fat LTO, stripped, single `.exe`) |
 | **Idle CPU Usage** | `0.0%` (demand-driven `MsgWaitForMultipleObjectsEx(INFINITE)`) |
-| **Working Set RAM** | `~11–13 MB` (zero per-frame Direct2D allocations, idle DXGI/working-set trim) |
+| **Working Set RAM** | `~11–14 MB` (cached GPU brushes, zero per-frame allocations, idle DXGI/RAM trim) |
 | **Third-Party Dependencies** | Strictly `serde`, `serde_json`, `windows-core`, `windows` |
 
 ---
@@ -90,13 +105,16 @@
 
 ```text
 src-tauri/src/
-├── main.rs               # Win32 window loop, Raw Input hit-testing, IMM32 IME, WM_APP_* dispatch
+├── main.rs               # Win32 event loop, Raw Input, IMM32 IME, Alt+Space hotkey, WM_APP_* dispatch
 ├── core/                 # AppConfig, EN/VI/ZH i18n, display Hz & RAM trim, tray icon
-├── graphics/             # Direct3D 11 / Direct2D 1.1 / DirectWrite renderer & Composition blur
+├── graphics/             # Direct3D 11 / Direct2D 1.1 / DirectWrite renderer, GPU icon cache & Composition blur
 ├── services/             # SMTC media, LRCLIB lyrics, CoreAudio + App Mixer, Open-Meteo weather,
-│                         # AirClip LAN Handoff + QR encoder, fonts, clipboard/shelf/OLE drag-out, sounds
+│   ├── airclip.rs        # On-demand LAN Handoff HTTP server + PIN auth
+│   ├── dev_ocr.rs        # Offline Windows.Media.Ocr region capture & localhost TCP dev port manager
+│   ├── power_suite.rs    # UTC+7 Lunar calendar, D-Day, Alt+Space math, QR V1-V10 codec, DDC/CI brightness, HICON
+│   └── ...               # Brand notification listener, SIL OFL font manager, shelf/OLE drag-out, sounds
 ├── cleaner/              # Safety validator, 11-provider scanner, executor, PC Boost, End Task, Startup
-└── ui/                   # Pure state-driven Direct2D UI, tooltips & unified geometric vector icon set
+└── ui/                   # 4-style state-driven Direct2D UI, auto-expanding dock/bento & geometric vector icons
 ```
 
 ---
@@ -110,10 +128,10 @@ src-tauri/src/
 ### Commands
 
 ```powershell
-# Run unit, integration & security tests (27 tests)
+# Run all unit, integration & security tests (34 tests)
 cargo test --manifest-path src-tauri/Cargo.toml
 
-# Build optimized standalone release executable (~982 KB)
+# Build optimized standalone release executable (~1.15 MB)
 cargo build --release --manifest-path src-tauri/Cargo.toml
 
 # Output binary:
@@ -124,7 +142,7 @@ cargo build --release --manifest-path src-tauri/Cargo.toml
 
 ## Privacy & Security
 
-Quanamic is **local-first** with zero telemetry, zero analytics, and zero accounts. AirClip runs strictly inside your local Wi-Fi network only when explicitly enabled, protected by a per-session 4-digit PIN. See [PRIVACY.md](PRIVACY.md) for full details.
+Quanamic is **local-first** with zero telemetry, zero analytics, and zero accounts. Screen OCR, QR scanning/generation, Lunar Calendar, Monitor Brightness, and Dev Port inspection run **100% offline on your device**. AirClip runs strictly inside your local Wi-Fi network only when explicitly enabled, protected by a per-session 4-digit PIN. See [PRIVACY.md](PRIVACY.md) for full details.
 
 ---
 

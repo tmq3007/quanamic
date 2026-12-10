@@ -2,6 +2,30 @@
 
 All notable changes to **Quanamic** (`github.com/tmq3007/quanamic`) are documented in this file.
 
+## [1.2.0] — 2026-12-10
+
+### Added
+- **4 Switchable Native Direct2D UI Architectures (`Studio → Glass`):**
+  - **Pearl Bento:** Spatial frosted ceramic glass, dual-column Bento deck, high-contrast micro-capsule time indicators, and auto-scaling `3–4` column tool tiles.
+  - **TE Industrial:** Matte warm-aluminum chassis, recessed `OLED // 48KHZ` display, 24-segment LED progress bar, tactile mechanical keycaps, and physical fader slider.
+  - **Velvet Rail:** Deep rose-obsidian backdrop with an **auto-expanding 1- or 2-column Vertical Floating Dock Rail** on the left so all enabled tools and pinned apps remain 100% visible without clicking `Apps`.
+  - **Dynamic:** Renamed from Classic Liquid Glass, with exclusive custom accent color presets, album-adaptive tinting, prismatic rainbow rim, and cursor sheen.
+- **Direct App Pinning on Quick Dock / Bento Bar (`+ Pin` / `On Bar`):**
+  - Pin installed desktop apps (`.lnk` / `.exe`) or web links directly onto the outer Dock Rail / Quick Bar with real native Windows application icons (`SHGetFileInfoW` + WIC `32bppPBGRA` GPU bitmap cache).
+  - Expanded `Studio → Island` quick-tool toggle matrix to all **10 tools**.
+- **Built-in Offline Power Suite (`power_suite.rs` & `dev_ocr.rs`):**
+  - **Vietnamese Lunar Calendar (`UTC+7`) & `D-Day` Countdown:** Pure-Rust Ho Ngoc Duc astronomical calendar (Solar ↔ Lunar, Sexagenary *Can Chi* Day/Month/Year, *Mùng 1 & Rằm* highlights, interactive 42-cell month grid) + clickable Clock & `D-Day` countdown chip on the Idle Pill.
+  - **Global `Alt + Space` Quick Command & Instant Math Calculator:** System-wide `RegisterHotKey` launcher supporting arithmetic & percentages (`24500 * 18 + 15%`, `25k * 4`), quick commands (`t 25`, `b 75`, `n <note>`, `qr <text>`, `dns`), and fuzzy app launching.
+  - **Hardware Monitor Brightness Slider:** 1-click Sun toggle next to Volume controlling Laptop internal panels (`\\.\LCD` IOCTL) and external Desktop monitors (`dxva2.dll` DDC/CI async single-flight worker + GDI Gamma fallback).
+  - **Region Screen OCR (`Windows.Media.Ocr`):** Drag across any screen area to extract multilingual text offline directly into the clipboard.
+  - **Pure-Rust Offline Screen QR Reader (`V1–V10`) & Custom QR Generator (`V1–V8`):** Decode on-screen QR codes (including dark-mode inverted QRs) or generate custom offline QR cards (`up to 192 bytes`) inside `Share`.
+  - **Smart Auto Net-Speed, 1-Click `Flush DNS · Ping` & Localhost Dev Port Killer:** Idle Pill network speed indicator (shown automatically only when `≥ 20 KB/s`, `0` idle wakeups), 1-click `DnsFlushResolverCache` + TCP ping (`ms`), and on-demand listening localhost dev port manager (`3000`, `5173`, `8080`, etc.).
+- **Brand-Aware Notification Icons:** Distinct vector and native desktop app icons per notification source (Zalo, Messenger, Telegram, Discord, Slack, Teams, WhatsApp, Gmail, GitHub, VS Code, Cursor, Claude, ChatGPT, Terminal, and installed apps).
+
+### Fixed & Optimized
+- **Zero Clipped Text & Zero Hidden Quick Icons:** Eliminated dock rail / bento truncation across all 4 styles and added clear hold-duration guidance (`~0.5s`) on the 9×9 Pixel Color Picker.
+- **Maintained Ultra-Minimal Footprint:** Full `v1.2.0` suite compiles to **`~1.15 MB`** (`0.0%` idle CPU, `~11–14 MB` working set RAM, **34/34** unit, integration & security tests passing).
+
 ## [1.1.0] — 2026-12-08
 
 ### Added

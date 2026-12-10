@@ -8,7 +8,7 @@
   .\packaging\build-msix.ps1 -SignTest          # also self-sign a copy for local sideload testing
 #>
 param(
-    [string]$Version = "1.0.0.0",
+    [string]$Version = "1.2.0.0",
     [switch]$SignTest,
     [switch]$SkipBuild
 )
@@ -57,6 +57,10 @@ if (-not (Test-Path $exe)) { throw "Missing $exe" }
 if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
 New-Item -ItemType Directory -Force -Path $assets | Out-Null
 Copy-Item $exe (Join-Path $stage "Quanamic.exe")
+$soundsDir = Join-Path $root "sounds"
+if (Test-Path $soundsDir) {
+    Copy-Item $soundsDir (Join-Path $stage "sounds") -Recurse -Force
+}
 (Get-Content (Join-Path $PSScriptRoot "msix\AppxManifest.xml") -Raw).Replace("__VERSION__", $Version) |
     Set-Content -Path (Join-Path $stage "AppxManifest.xml") -Encoding UTF8
 

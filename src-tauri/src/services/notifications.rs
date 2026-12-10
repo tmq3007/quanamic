@@ -5,7 +5,8 @@ use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use windows::core::VARIANT;
-use windows::Foundation::TypedEventHandler;
+use windows::Foundation::{Size, TypedEventHandler};
+use windows::Storage::Streams::DataReader;
 use windows::UI::Notifications::Management::{
     UserNotificationListener, UserNotificationListenerAccessStatus,
 };
@@ -47,6 +48,8 @@ pub struct NotifBanner {
     pub app_match_hint: String,
     /// If > 0, indicates a browser-tab unread count fallback (e.g. "(3) Instagram").
     pub unread_count: u32,
+    /// Real publisher app logo PNG/image bytes extracted from Windows `AppInfo.DisplayInfo.GetLogo()`.
+    pub icon_bytes: Option<Vec<u8>>,
 }
 
 pub struct NotificationController {
@@ -59,6 +62,33 @@ pub struct NotificationController {
 pub enum NotifWake {
     ToastChanged,
     ConfigChanged,
+}
+
+fn extract_toast_app_logo(n: &windows::UI::Notifications::UserNotification) -> Option<Vec<u8>> {
+    const MAX_LOGO_BYTES: u32 = 512 * 1024;
+    let stream_ref = n
+        .AppInfo()
+        .ok()?
+        .DisplayInfo()
+        .ok()?
+        .GetLogo(Size {
+            Width: 64.0,
+            Height: 64.0,
+        })
+        .ok()?;
+    let stream = stream_ref.OpenReadAsync().ok()?.get().ok()?;
+    let size = stream.Size().ok()? as u32;
+    if size == 0 || size > MAX_LOGO_BYTES {
+        return None;
+    }
+    let reader = DataReader::CreateDataReader(&stream).ok()?;
+    let loaded = reader.LoadAsync(size).ok()?.get().ok()?;
+    if loaded == 0 {
+        return None;
+    }
+    let mut bytes = vec![0u8; loaded as usize];
+    reader.ReadBytes(&mut bytes).ok()?;
+    Some(bytes)
 }
 
 fn sanitize_notif_text(raw: &str, max_chars: usize) -> String {
@@ -1431,6 +1461,7 @@ fn poll_winrt_toasts(
                 .unwrap_or_else(|| raw_app.clone());
             let hint = brand_override.unwrap_or(raw_app.as_str()).to_string();
 
+            let icon_bytes = extract_toast_app_logo(&n);
             *next_banner_id = next_banner_id.wrapping_add(1).max(1);
             fresh_banner = Some(NotifBanner {
                 id: *next_banner_id,
@@ -1442,6 +1473,7 @@ fn poll_winrt_toasts(
                 target_hwnd: 0,
                 app_match_hint: hint,
                 unread_count: 0,
+                icon_bytes,
             });
         }
     }
@@ -1612,6 +1644,7 @@ pub fn start_notification_service(
                                     target_hwnd: tab_hwnd,
                                     app_match_hint: brand.to_string(),
                                     unread_count: count,
+                                    icon_bytes: None,
                                 });
                             }
                         }

@@ -212,6 +212,7 @@ struct GlassBtnKey {
     hovered: bool,
     active: bool,
     primary: bool,
+    light_mode: u8,
     accent_rgb: u32,
 }
 
@@ -243,7 +244,9 @@ pub struct NativeRenderer {
     capsule_brushes: Option<CapsuleBrushCache>,
     glass_panel_brushes: Option<GlassPanelCache>,
     btn_brushes: HashMap<GlassBtnKey, (ID2D1LinearGradientBrush, ID2D1LinearGradientBrush)>,
+    hgrad_brushes: HashMap<(u32, u32, u8), ID2D1LinearGradientBrush>,
     format_cache: HashMap<TextFormatKey, IDWriteTextFormat>,
+    light_adapt: std::cell::Cell<u8>,
     /// Tracks previous frame dirty rect & full-present counter for DXGI `Present1` dirty-rect optimization.
     prev_dirty_rect: Option<RECT>,
     full_present_countdown: u8,
@@ -450,7 +453,9 @@ impl NativeRenderer {
                 capsule_brushes: None,
                 glass_panel_brushes: None,
                 btn_brushes: HashMap::with_capacity(16),
+                hgrad_brushes: HashMap::with_capacity(8),
                 format_cache: HashMap::with_capacity(24),
+                light_adapt: std::cell::Cell::new(0),
                 prev_dirty_rect: None,
                 full_present_countdown: 2,
                 phys_w,
@@ -553,6 +558,9 @@ impl NativeRenderer {
         if self.btn_brushes.is_empty() {
             self.btn_brushes.shrink_to_fit();
         }
+        if self.hgrad_brushes.is_empty() {
+            self.hgrad_brushes.shrink_to_fit();
+        }
     }
 
     /// Releases Direct2D/WIC caches, clears D3D11 immediate context bindings, and calls IDXGIDevice3::Trim()
@@ -562,6 +570,8 @@ impl NativeRenderer {
         self.format_cache.shrink_to_fit();
         self.btn_brushes.clear();
         self.btn_brushes.shrink_to_fit();
+        self.hgrad_brushes.clear();
+        self.hgrad_brushes.shrink_to_fit();
         self.capsule_brushes = None;
         self.glass_panel_brushes = None;
         self.wic = None;
@@ -643,6 +653,78 @@ impl NativeRenderer {
         }
     }
 
+    pub fn set_light_adapt(&self, mode: u8) -> u8 {
+        let prev = self.light_adapt.get();
+        self.light_adapt.set(mode);
+        prev
+    }
+
+    pub fn light_adapt_mode(&self) -> u8 {
+        self.light_adapt.get()
+    }
+
+    fn adapt_ink(&self, c: Rgba) -> Rgba {
+        let mode = self.light_adapt.get();
+        if mode == 0 {
+            return c;
+        }
+        if c.r > 0.84 && c.g > 0.84 && c.b > 0.84 {
+            let a = (c.a * 1.02).clamp(0.0, 0.98);
+            if mode == 1 {
+                return Rgba::u8(15, 23, 42, a);
+            } else {
+                return Rgba::u8(21, 22, 25, a);
+            }
+        }
+        if (c.r + c.g + c.b) > 2.22 {
+            return Rgba::new(c.r * 0.28, c.g * 0.42, c.b * 0.40, c.a);
+        }
+        c
+    }
+
+    fn adapt_fill(&self, c: Rgba) -> Rgba {
+        let mode = self.light_adapt.get();
+        if mode == 0 {
+            return c;
+        }
+        if c.r < 0.16 && c.g < 0.19 && c.b < 0.25 && c.a >= 0.20 && c.a <= 0.88 {
+            return if mode == 1 {
+                Rgba::new(1.0, 1.0, 1.0, 0.84)
+            } else {
+                Rgba::u8(252, 250, 245, 0.95)
+            };
+        }
+        if c.r > 0.86 && c.g > 0.86 && c.b > 0.86 && c.a <= 0.34 {
+            return if mode == 1 {
+                if c.a <= 0.09 {
+                    Rgba::new(1.0, 1.0, 1.0, 0.78)
+                } else {
+                    Rgba::u8(226, 232, 240, 0.82)
+                }
+            } else if c.a <= 0.09 {
+                Rgba::u8(250, 248, 242, 0.94)
+            } else {
+                Rgba::u8(229, 225, 215, 0.92)
+            };
+        }
+        c
+    }
+
+    fn adapt_stroke(&self, c: Rgba) -> Rgba {
+        let mode = self.light_adapt.get();
+        if mode == 0 {
+            return c;
+        }
+        if c.r > 0.84 && c.g > 0.84 && c.b > 0.84 && c.a <= 0.60 {
+            return if mode == 1 {
+                Rgba::u8(148, 163, 184, (c.a * 1.45).clamp(0.20, 0.44))
+            } else {
+                Rgba::u8(21, 22, 25, (c.a * 1.65).clamp(0.18, 0.36))
+            };
+        }
+        c
+    }
+
     pub fn set_brush(&self, color: Rgba) {
         unsafe {
             self.brush.SetColor(&color.to_d2d());
@@ -650,6 +732,7 @@ impl NativeRenderer {
     }
 
     pub fn fill_rounded_rect(&self, x: f32, y: f32, w: f32, h: f32, r: f32, color: Rgba) {
+        let color = self.adapt_fill(color);
         if w <= 0.0 || h <= 0.0 || color.a <= 0.001 {
             return;
         }
@@ -671,6 +754,63 @@ impl NativeRenderer {
     }
 
     #[allow(clippy::too_many_arguments)]
+    pub fn fill_hgradient_rounded_rect(
+        &mut self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        r: f32,
+        left_col: Rgba,
+        right_col: Rgba,
+    ) {
+        if w <= 0.0 || h <= 0.0 || (left_col.a <= 0.001 && right_col.a <= 0.001) {
+            return;
+        }
+        let aq = ((left_col.a.clamp(0.0, 1.0) * 15.0).round() as u8) << 4
+            | ((right_col.a.clamp(0.0, 1.0) * 15.0).round() as u8);
+        let key = (left_col.rgb_key(), right_col.rgb_key(), aq);
+        if !self.hgrad_brushes.contains_key(&key) {
+            if self.hgrad_brushes.len() > 24 {
+                self.hgrad_brushes.clear();
+            }
+            if let Some(b) = self.make_linear_brush(&[
+                D2D1_GRADIENT_STOP {
+                    position: 0.0,
+                    color: left_col.to_d2d(),
+                },
+                D2D1_GRADIENT_STOP {
+                    position: 1.0,
+                    color: right_col.to_d2d(),
+                },
+            ]) {
+                self.hgrad_brushes.insert(key, b);
+            }
+        }
+        if let Some(b) = self.hgrad_brushes.get(&key) {
+            let rad = r.min(w * 0.5).min(h * 0.5).max(0.0);
+            let rr = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: x,
+                    top: y,
+                    right: x + w,
+                    bottom: y + h,
+                },
+                radiusX: rad,
+                radiusY: rad,
+            };
+            unsafe {
+                b.SetStartPoint(D2D_POINT_2F { x, y: y + h * 0.5 });
+                b.SetEndPoint(D2D_POINT_2F {
+                    x: x + w,
+                    y: y + h * 0.5,
+                });
+                self.dc.FillRoundedRectangle(&rr, b);
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn draw_rounded_rect(
         &self,
         x: f32,
@@ -681,6 +821,7 @@ impl NativeRenderer {
         stroke: f32,
         color: Rgba,
     ) {
+        let color = self.adapt_stroke(color);
         if w <= 0.0 || h <= 0.0 || color.a <= 0.001 {
             return;
         }
@@ -702,6 +843,7 @@ impl NativeRenderer {
     }
 
     pub fn fill_circle(&self, cx: f32, cy: f32, r: f32, color: Rgba) {
+        let color = self.adapt_ink(color);
         if r <= 0.0 || color.a <= 0.001 {
             return;
         }
@@ -717,6 +859,7 @@ impl NativeRenderer {
     }
 
     pub fn draw_circle(&self, cx: f32, cy: f32, r: f32, stroke: f32, color: Rgba) {
+        let color = self.adapt_ink(color);
         if r <= 0.0 || color.a <= 0.001 {
             return;
         }
@@ -732,6 +875,7 @@ impl NativeRenderer {
     }
 
     pub fn draw_line(&self, x1: f32, y1: f32, x2: f32, y2: f32, stroke: f32, color: Rgba) {
+        let color = self.adapt_ink(color);
         self.set_brush(color);
         unsafe {
             self.dc.DrawLine(
@@ -745,6 +889,7 @@ impl NativeRenderer {
     }
 
     pub fn fill_triangle(&self, p1: (f32, f32), p2: (f32, f32), p3: (f32, f32), color: Rgba) {
+        let color = self.adapt_ink(color);
         unsafe {
             let Ok(geo) = self.d2d_factory.CreatePathGeometry() else {
                 return;
@@ -835,6 +980,10 @@ impl NativeRenderer {
             "frosted" => 1u8,
             "smoked" => 2u8,
             "crystal" => 3u8,
+            "vision" => 4u8,
+            "industrial" => 5u8,
+            "industrial-oled" => 6u8,
+            "velvet" => 7u8,
             _ => 0u8,
         };
         let alpha = glass_alpha.clamp(0.20, 0.92);
@@ -881,7 +1030,36 @@ impl NativeRenderer {
         let is_liquid = preset_id == 0;
         let boost = if is_liquid { 1.35 } else { 1.0 };
 
-        let (c_top, c_mid, c_bot) = if light_glass {
+        let (c_top, c_mid, c_bot) = if preset_id == 4 {
+            // Style A: visionOS Luminous Frosted Pearl Bento Shell
+            (
+                Rgba::u8(248, 250, 255, 0.92),
+                Rgba::u8(236, 241, 250, 0.94),
+                Rgba::u8(244, 247, 254, 0.93),
+            )
+        } else if preset_id == 5 {
+            // Style B: Teenage Engineering OP-1 Matte Alabaster Bone Shell (#F3F0E8)
+            (
+                Rgba::u8(245, 242, 235, 0.98),
+                Rgba::u8(241, 238, 230, 0.98),
+                Rgba::u8(236, 232, 222, 0.98),
+            )
+        } else if preset_id == 6 {
+            // Style B Idle Telemetry Capsule: Matte Carbon OLED (#151619)
+            (
+                Rgba::u8(26, 28, 33, 0.97),
+                Rgba::u8(21, 22, 25, 0.98),
+                Rgba::u8(16, 17, 20, 0.98),
+            )
+        } else if preset_id == 7 {
+            // Style C: Nordic Aurora Velvet Dusk Shell (#171321)
+            let a_v = (alpha * 0.45 + 0.56).clamp(0.76, 0.95);
+            (
+                Rgba::u8(31, 24, 45, a_v),
+                Rgba::u8(23, 19, 33, (a_v + 0.03).min(0.96)),
+                Rgba::u8(18, 14, 27, (a_v + 0.04).min(0.97)),
+            )
+        } else if light_glass {
             // Luminous Apple-style Light Frosted Liquid Glass (high readability on bright wallpapers)
             let a_mid = (alpha * 0.65 + 0.16 + studio_floor).clamp(0.24, 0.86);
             let a_edge = (a_mid * 0.78).clamp(0.18, 0.78);
@@ -973,9 +1151,9 @@ impl NativeRenderer {
                     )
                 } else {
                     (
-                        Rgba::u8(185, 224, 255, (mid_a * 0.46).clamp(0.06, 0.32)),
-                        Rgba::u8(14, 22, 36, mid_a),
-                        Rgba::u8(145, 212, 255, (mid_a * 0.50).clamp(0.07, 0.34)),
+                        Rgba::u8(34, 211, 238, (mid_a * 0.34).clamp(0.06, 0.26)),
+                        Rgba::u8(10, 15, 26, (mid_a + 0.10).clamp(0.18, 0.76)),
+                        Rgba::u8(52, 211, 153, (mid_a * 0.30).clamp(0.05, 0.24)),
                     )
                 }
             }
@@ -1078,11 +1256,11 @@ impl NativeRenderer {
 
         let prismatic_rim = if prism > 0.02 {
             self.make_linear_brush(&[
-                D2D1_GRADIENT_STOP { position: 0.00, color: Rgba::u8(125, 211, 252, 0.72 * prism).to_d2d() },
-                D2D1_GRADIENT_STOP { position: 0.25, color: Rgba::u8(52, 211, 153, 0.58 * prism).to_d2d() },
-                D2D1_GRADIENT_STOP { position: 0.52, color: Rgba::u8(192, 132, 252, 0.62 * prism).to_d2d() },
-                D2D1_GRADIENT_STOP { position: 0.78, color: Rgba::u8(244, 114, 182, 0.54 * prism).to_d2d() },
-                D2D1_GRADIENT_STOP { position: 1.00, color: Rgba::u8(186, 230, 253, 0.72 * prism).to_d2d() },
+                D2D1_GRADIENT_STOP { position: 0.00, color: Rgba::u8(34, 211, 238, 0.84 * prism).to_d2d() },
+                D2D1_GRADIENT_STOP { position: 0.32, color: Rgba::u8(52, 211, 153, 0.72 * prism).to_d2d() },
+                D2D1_GRADIENT_STOP { position: 0.64, color: Rgba::u8(56, 189, 248, 0.64 * prism).to_d2d() },
+                D2D1_GRADIENT_STOP { position: 0.86, color: Rgba::u8(167, 139, 250, 0.52 * prism).to_d2d() },
+                D2D1_GRADIENT_STOP { position: 1.00, color: Rgba::u8(52, 211, 153, 0.80 * prism).to_d2d() },
             ])
         } else {
             None
@@ -1131,6 +1309,7 @@ impl NativeRenderer {
     ) {
         let rad = r.min(w * 0.5).min(h * 0.5).max(0.0);
 
+        let prev_adapt = self.set_light_adapt(0);
         // 1. 6-layer cubic-feathered Gaussian drop shadow (33% fewer GPU fills than 9-layer, silky smooth!)
         let sh = shadow_intensity.clamp(0.0, 1.0);
         if sh > 0.005 {
@@ -1338,7 +1517,21 @@ impl NativeRenderer {
                     self.dc.DrawRoundedRectangle(&rr, pr, bw, None);
                 }
             }
+            if cache.key.preset_id == 5 {
+                // Crisp 1.2px architectural carbon border for Teenage Engineering Alabaster shell
+                self.set_brush(Rgba::u8(21, 22, 25, 0.28));
+                self.dc.DrawRoundedRectangle(&rr, &self.brush, 1.2, None);
+            } else if cache.key.preset_id == 4 {
+                // Crisp white + subtle slate outer rim for visionOS Frosted Pearl shell
+                self.set_brush(Rgba::u8(148, 163, 184, 0.34));
+                self.dc.DrawRoundedRectangle(&rr, &self.brush, 1.1, None);
+            } else if cache.key.preset_id == 7 {
+                // Warm rose-violet dusk rim for Nordic Aurora Velvet shell
+                self.set_brush(Rgba::u8(244, 114, 182, 0.24));
+                self.dc.DrawRoundedRectangle(&rr, &self.brush, 1.1, None);
+            }
         }
+        self.set_light_adapt(prev_adapt);
     }
 
     /// Draws decoded album art with automatic black-bar trim + crisp `object-fit: cover` center-crop
@@ -1546,6 +1739,59 @@ impl NativeRenderer {
         }
     }
 
+    /// Uploads a 32×32 premultiplied-BGRA8 application icon directly into a GPU `DecodedArt` brush.
+    pub fn create_icon_art_bgra(&self, w: u32, h: u32, pbgra: &[u8]) -> Option<DecodedArt> {
+        if w == 0 || h == 0 || pbgra.len() < (w * h * 4) as usize {
+            return None;
+        }
+        unsafe {
+            let props = D2D1_BITMAP_PROPERTIES1 {
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: 96.0,
+                dpiY: 96.0,
+                ..Default::default()
+            };
+            let bmp1 = self
+                .dc
+                .CreateBitmap(
+                    windows::Win32::Graphics::Direct2D::Common::D2D_SIZE_U {
+                        width: w,
+                        height: h,
+                    },
+                    Some(pbgra.as_ptr() as *const _),
+                    w * 4,
+                    &props,
+                )
+                .ok()?;
+            let bmp: ID2D1Bitmap = bmp1.into();
+            let brush_props = D2D1_BITMAP_BRUSH_PROPERTIES {
+                extendModeX: D2D1_EXTEND_MODE_CLAMP,
+                extendModeY: D2D1_EXTEND_MODE_CLAMP,
+                interpolationMode: D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+            };
+            let art_brush =
+                ID2D1RenderTarget::CreateBitmapBrush(&self.dc, &bmp, Some(&brush_props), None)
+                    .ok()?;
+            Some(DecodedArt {
+                art_brush,
+                backdrop_brush: None,
+                backdrop_w: w as f32,
+                backdrop_h: h as f32,
+                content_rect: D2D_RECT_F {
+                    left: 0.0,
+                    top: 0.0,
+                    right: w as f32,
+                    bottom: h as f32,
+                },
+                tint: Rgba::u8(56, 189, 248, 1.0),
+                is_placeholder_icon: false,
+            })
+        }
+    }
+
     fn get_text_format(
         &mut self,
         family: &str,
@@ -1661,11 +1907,13 @@ impl NativeRenderer {
         primary: bool,
         accent: Rgba,
     ) {
+        let light_mode = self.light_adapt.get();
         let key = GlassBtnKey {
             is_circle: true,
             hovered,
             active,
             primary,
+            light_mode,
             accent_rgb: if primary || active { accent.rgb_key() } else { 0 },
         };
 
@@ -1696,14 +1944,32 @@ impl NativeRenderer {
                     accent.with_alpha(0.88),
                     Rgba::new(1.0, 1.0, 1.0, 0.28),
                 )
-            } else {
-                let h = if hovered { 0.11 } else { 0.0 };
+            } else if light_mode == 1 {
+                let h = if hovered { 0.08 } else { 0.0 };
                 (
-                    Rgba::new(1.0, 1.0, 1.0, 0.22 + h),
-                    Rgba::new(1.0, 1.0, 1.0, 0.11 + h * 0.7),
-                    Rgba::new(1.0, 1.0, 1.0, 0.06 + h * 0.5),
-                    Rgba::new(1.0, 1.0, 1.0, if hovered { 0.52 } else { 0.34 }),
-                    Rgba::new(1.0, 1.0, 1.0, 0.10),
+                    Rgba::new(1.0, 1.0, 1.0, 0.92 + h * 0.5),
+                    Rgba::u8(236, 241, 249, 0.88 + h * 0.5),
+                    Rgba::u8(226, 232, 242, 0.86 + h * 0.5),
+                    Rgba::u8(148, 163, 184, if hovered { 0.55 } else { 0.32 }),
+                    Rgba::u8(148, 163, 184, 0.22),
+                )
+            } else if light_mode == 2 {
+                let h = if hovered { 0.08 } else { 0.0 };
+                (
+                    Rgba::u8(253, 251, 247, 0.96),
+                    Rgba::u8(245, 242, 234, 0.96),
+                    Rgba::u8(232, 228, 218, 0.96 - h),
+                    Rgba::u8(21, 22, 25, if hovered { 0.45 } else { 0.24 }),
+                    Rgba::u8(21, 22, 25, 0.22),
+                )
+            } else {
+                let h = if hovered { 0.12 } else { 0.0 };
+                (
+                    Rgba::u8(24, 34, 52, 0.64 + h),
+                    Rgba::u8(13, 19, 32, 0.68 + h * 0.6),
+                    Rgba::u8(9, 14, 24, 0.72 + h * 0.4),
+                    Rgba::new(0.82, 0.96, 1.0, if hovered { 0.56 } else { 0.28 }),
+                    Rgba::new(1.0, 1.0, 1.0, 0.09),
                 )
             };
 
@@ -1762,11 +2028,13 @@ impl NativeRenderer {
         active: bool,
         accent: Rgba,
     ) {
+        let light_mode = self.light_adapt.get();
         let key = GlassBtnKey {
             is_circle: false,
             hovered,
             active,
             primary: false,
+            light_mode,
             accent_rgb: if active { accent.rgb_key() } else { 0 },
         };
 
@@ -1781,6 +2049,21 @@ impl NativeRenderer {
                     accent.with_alpha(0.14 + hv),
                     accent.with_alpha(0.72),
                     Rgba::new(1.0, 1.0, 1.0, 0.18),
+                )
+            } else if light_mode == 1 {
+                let hv = if hovered { 0.08 } else { 0.0 };
+                (
+                    Rgba::new(1.0, 1.0, 1.0, 0.88 + hv),
+                    Rgba::u8(232, 238, 248, 0.82 + hv),
+                    Rgba::u8(148, 163, 184, if hovered { 0.46 } else { 0.28 }),
+                    Rgba::u8(148, 163, 184, 0.18),
+                )
+            } else if light_mode == 2 {
+                (
+                    Rgba::u8(253, 251, 247, 0.96),
+                    Rgba::u8(239, 235, 225, 0.96),
+                    Rgba::u8(21, 22, 25, if hovered { 0.44 } else { 0.24 }),
+                    Rgba::u8(21, 22, 25, 0.22),
                 )
             } else {
                 let hv = if hovered { 0.10 } else { 0.0 };
@@ -2046,6 +2329,7 @@ impl NativeRenderer {
         align: TextAlign,
         crisp_shadow: bool,
     ) {
+        let color = self.adapt_ink(color);
         if text.is_empty() || w <= 1.0 || h <= 1.0 || color.a <= 0.001 {
             return;
         }
@@ -2054,8 +2338,9 @@ impl NativeRenderer {
         };
         let sx = x.round();
         let sy = y.round();
+        let use_shadow = crisp_shadow && self.light_adapt.get() == 0;
         with_utf16(text, |wide| unsafe {
-            if crisp_shadow {
+            if use_shadow {
                 self.set_brush(Rgba::new(0.0, 0.0, 0.0, 0.54 * color.a));
                 let shadow_rect = D2D_RECT_F {
                     left: sx,

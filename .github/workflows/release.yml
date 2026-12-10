@@ -19,6 +19,10 @@ jobs:
       - name: Setup Rust stable
         uses: dtolnay/rust-toolchain@stable
 
+      - name: Run unit, integration & security tests
+        shell: pwsh
+        run: cargo test --manifest-path src-tauri/Cargo.toml
+
       - name: Build native Windows executable
         shell: pwsh
         run: |
@@ -42,7 +46,7 @@ jobs:
       - name: Build Microsoft Store MSIX
         shell: pwsh
         run: |
-          $ver = if ($env:GITHUB_REF_NAME -match '^v(\d+)\.(\d+)\.(\d+)$') { "$($Matches[1]).$($Matches[2]).$($Matches[3]).0" } else { "1.0.0.0" }
+          $ver = if ($env:GITHUB_REF_NAME -match '^v(\d+)\.(\d+)\.(\d+)$') { "$($Matches[1]).$($Matches[2]).$($Matches[3]).0" } else { "1.2.0.0" }
           ./packaging/build-msix.ps1 -Version $ver -SkipBuild
           Copy-Item "dist/Quanamic_$($ver)_x64.msix" "Quanamic-$($ver)-x64.msix"
 

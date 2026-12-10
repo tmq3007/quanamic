@@ -10,11 +10,14 @@ pub struct QuickApp {
     pub target: String,
     pub icon: String,
     pub color: String,
+    #[serde(default)]
+    pub show_on_bar: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct AppConfig {
+    pub ui_style: String,           // "vision" | "industrial" | "velvet" | "classic"
     pub glass_preset: String,       // "liquid" | "frosted" | "smoked" | "crystal"
     pub glass_theme: String,        // "dark" | "light" | "auto"
     pub glass_blur: f32,            // 0.0..36.0 px Gaussian blur radius
@@ -47,6 +50,9 @@ pub struct AppConfig {
     pub show_weather: bool,
     pub show_battery: bool,
     pub show_sys_stats: bool,
+    pub show_net_speed: bool,
+    pub show_dday_badge: bool,
+    pub enable_quick_cmd_hotkey: bool,
     pub show_ram_pill: bool,
     pub show_media_in_idle: bool,
     pub show_lyrics: bool,          // synced lyrics in expanded Now Playing (Spotify/YouTube)
@@ -84,6 +90,16 @@ pub struct AppConfig {
     pub ghost_mode: bool,           // exclude Island from screenshots / screen capture
     pub show_privacy_dots: bool,    // show green (camera) / orange (mic) privacy dots
     pub show_notifications: bool,   // show Dynamic Island popups for IG/FB/Messenger/Windows toasts
+    pub show_btn_caffeine: bool,     // show Caffeine icon beside Settings on Expanded Island
+    pub show_btn_airclip: bool,      // show AirClip QR icon beside Settings on Expanded Island
+    pub show_btn_ocr: bool,          // show Screen OCR icon beside Settings on Expanded Island
+    pub show_btn_color_picker: bool, // show Color Picker icon beside Settings on Expanded Island
+    pub show_btn_drawer: bool,       // show Productivity Drawer icon beside Settings on Expanded Island
+    pub show_btn_boost: bool,        // show PC Boost icon beside Settings on Expanded Island
+    pub show_btn_audio: bool,        // show Audio Mixer icon beside Settings on Expanded Island
+    pub show_btn_qr_scan: bool,      // show Screen QR Scanner icon on Quick Bar / Rail
+    pub show_btn_calendar: bool,     // show Lunar Calendar & D-Day icon on Quick Bar / Rail
+    pub show_btn_quick_cmd: bool,    // show Quick Command (Alt+Space) icon on Quick Bar / Rail
     pub notif_duration_ms: u32,     // 2000..15000ms auto-dismiss delay for notifications
     pub start_with_windows: bool,   // launch automatically on Windows login
     pub language: String,           // "en" | "vi" | "zh"
@@ -91,24 +107,26 @@ pub struct AppConfig {
     pub enabled_tabs: Vec<String>,
     pub quick_apps: Vec<QuickApp>,
     pub sticky_notes: Vec<String>,
+    pub dday_events: Vec<crate::services::power_suite::DDayEvent>,
 }
 
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
+            ui_style: "velvet".to_string(),
             glass_preset: "liquid".to_string(),
             glass_theme: "dark".to_string(),
             glass_blur: 10.0,
-            glass_opacity: 0.46,
-            specular_intensity: 0.86,
-            glass_prismatic: 0.42,
+            glass_opacity: 0.52,
+            specular_intensity: 0.88,
+            glass_prismatic: 0.55,
             glass_cursor_sheen: true,
             glass_tint_mode: "album".to_string(),
             glass_tint_strength: 0.35,
             glass_border_width: 1.25,
             glass_corner_softness: 1.0,
-            shadow_intensity: 0.45,
-            accent_color: "#38bdf8".to_string(),
+            shadow_intensity: 0.48,
+            accent_color: "#22d3ee".to_string(),
             dock_position: "top-center".to_string(),
             top_offset: 10,
             horizontal_offset: 0,
@@ -128,6 +146,9 @@ impl Default for AppConfig {
             show_weather: true,
             show_battery: true,
             show_sys_stats: true,
+            show_net_speed: true,
+            show_dday_badge: true,
+            enable_quick_cmd_hotkey: true,
             show_ram_pill: false,
             show_media_in_idle: true,
             show_lyrics: true,
@@ -164,6 +185,16 @@ impl Default for AppConfig {
             ghost_mode: false,
             show_privacy_dots: true,
             show_notifications: true,
+            show_btn_caffeine: true,
+            show_btn_airclip: true,
+            show_btn_ocr: true,
+            show_btn_color_picker: true,
+            show_btn_drawer: true,
+            show_btn_boost: true,
+            show_btn_audio: true,
+            show_btn_qr_scan: true,
+            show_btn_calendar: true,
+            show_btn_quick_cmd: true,
             notif_duration_ms: 5000,
             start_with_windows: false,
             language: "en".to_string(),
@@ -181,6 +212,7 @@ impl Default for AppConfig {
                     target: "explorer.exe".to_string(),
                     icon: "folder".to_string(),
                     color: "#38bdf8".to_string(),
+                    show_on_bar: false,
                 },
                 QuickApp {
                     id: "terminal".to_string(),
@@ -188,6 +220,7 @@ impl Default for AppConfig {
                     target: "wt.exe".to_string(),
                     icon: "terminal".to_string(),
                     color: "#a78bfa".to_string(),
+                    show_on_bar: false,
                 },
                 QuickApp {
                     id: "taskmgr".to_string(),
@@ -195,9 +228,11 @@ impl Default for AppConfig {
                     target: "taskmgr.exe".to_string(),
                     icon: "activity".to_string(),
                     color: "#34d399".to_string(),
+                    show_on_bar: false,
                 },
             ],
             sticky_notes: Vec::new(),
+            dday_events: Vec::new(),
         }
     }
 }

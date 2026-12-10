@@ -11,6 +11,7 @@ use crate::core::perf::HardwareProfile;
 use crate::graphics::renderer::{DecodedArt, LiquidGlassExtras, NativeRenderer, Rgba, TextAlign};
 use crate::services::airclip::QrMatrix;
 use crate::services::audio::{AppAudioSession, AudioDevice, VolumeState};
+use crate::services::dev_ocr::ListeningPort;
 use crate::services::lyrics::{LyricStatus, TrackLyrics};
 use crate::services::media::{MediaCommand, MediaInfo};
 use crate::services::notifications::NotifBanner;
@@ -18,7 +19,7 @@ use crate::services::sounds::SystemSound;
 use crate::services::system::SystemStats;
 use crate::services::tools::{ClipboardHistory, ColorSample, FileShelf};
 use crate::services::weather::{WeatherInfo, WeatherKind};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -45,6 +46,14 @@ pub enum StudioTab {
     Glass,
     Island,
     Cleaner,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum UiStyle {
+    VisionPearl,
+    IndustrialTe,
+    AuroraVelvet,
+    ClassicLiquid,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -78,12 +87,16 @@ pub enum FieldId {
     QuickAppTarget,
     FontSearch,
     StickyNoteInput,
+    QuickCommandInput,
+    DDayInput,
+    CustomQrInput,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum SliderId {
     Seek,
     Volume,
+    Brightness,
     AppVolume(u32),
     AnimSpeed,
     LyricsTransSpeed,
@@ -131,7 +144,28 @@ pub enum WidgetAction {
     TimerReset,
     StartColorPicker,
     CancelColorPicker,
+    StartScreenOcr,
+    CancelScreenOcr,
+    StartScreenQrScan,
+    CancelScreenQrScan,
+    GenerateCustomQr,
+    GenerateQrFromClipboard,
+    ClearCustomQr,
+    ToggleBrightnessMode,
+    OpenCalendarDrawer,
+    CalPrevMonth,
+    CalNextMonth,
+    CalToday,
+    DDayAdd,
+    DDayRemove(usize),
+    ToggleQuickCommand,
+    ExecQuickCommand,
+    FlushDnsAndPing,
+    ToggleNetSpeed,
+    ToggleDDayBadge,
+    ToggleQuickCmdHotkey,
     ToggleAirClip,
+    ToggleTopBtn(u8),
     NoteAdd,
     NoteRemove(usize),
     LaunchQuickApp(String),
@@ -140,6 +174,7 @@ pub enum WidgetAction {
     QuickSelectIcon(&'static str),
     QuickAddApp,
     QuickRemoveApp(usize),
+    QuickToggleOnBar(usize),
     QuickPinInstalled(usize),
     QuickEditorTab(u8),
     SelectAudioDevice(String),
@@ -150,9 +185,6 @@ pub enum WidgetAction {
     TrimRam,
     ResetConfig,
     SetMemoryMode(&'static str),
-    ToggleUncap,
-    ToggleReduceMotion,
-    ToggleShowFps,
     SetFontSharpness(&'static str),
     SetFontFamily(&'static str),
     ToggleFontPicker,
@@ -160,6 +192,7 @@ pub enum WidgetAction {
     ClearFontSearch,
     DownloadFont(&'static str),
     DeleteFont(&'static str),
+    SetUiStyle(&'static str),
     SetGlassPreset(&'static str),
     SetGlassTheme(&'static str),
     SetGlassTintMode(&'static str),
@@ -266,6 +299,11 @@ pub enum UiEffect {
     SetCaffeine(bool),
     PlaySound(SystemSound),
     SetColorPickerActive(bool),
+    SetOcrActive(bool),
+    SetQrScanActive(bool),
+    SetBrightness(u8),
+    FlushDnsAndPing,
+    SetQuickCmdHotkey(bool),
     ToggleAirClip(bool),
     SyncAirClipShelf,
 }
@@ -359,6 +397,8 @@ impl CleanerUiState {
 struct IdleTextMetrics {
     clk_str: Option<String>,
     clk_w: f32,
+    dday_str: Option<String>,
+    dday_w: f32,
     weather_str: Option<String>,
     weather_txt_w: f32,
     weather_w: f32,
@@ -368,6 +408,8 @@ struct IdleTextMetrics {
     sys_str: Option<String>,
     sys_w: f32,
     sys_is_ram_icon: bool,
+    net_str: Option<String>,
+    net_w: f32,
     fps_str: Option<String>,
     fps_w: f32,
     priv_w: f32,
@@ -409,11 +451,26 @@ pub struct UiState {
     pub pomo_running: bool,
     pub pomo_last_tick: Instant,
     pub color_picker_active: bool,
+    pub color_pick_hold_progress: f32,
     pub color_sample: Option<ColorSample>,
     pub airclip_running: bool,
     pub airclip_url: String,
     pub airclip_pin: String,
     pub airclip_qr: Option<QrMatrix>,
+    pub dev_ports: Vec<ListeningPort>,
+    pub ocr_stage: u8, // 0=idle, 1=selecting/scanning
+    pub ocr_cur_size: (i32, i32),
+    pub qr_scan_active: bool,
+    pub custom_qr_draft: String,
+    pub custom_qr_text: String,
+    pub custom_qr_matrix: Option<QrMatrix>,
+    pub brightness_mode: bool,
+    pub brightness_level: u8,
+    pub quick_cmd_open: bool,
+    pub quick_cmd_draft: String,
+    pub cal_view_year: i32,
+    pub cal_view_month: u32,
+    pub dday_draft: String,
     pub windows_light_theme: bool,
     pub quick_editor_open: bool,
     pub quick_editor_tab: u8, // 0 = My Apps, 1 = Pick Installed App, 2 = Add Web Link
@@ -496,9 +553,12 @@ pub struct UiState {
     fps_frames: u32,
     fps_last_sample: Instant,
 
-    // Decoded GPU album artwork cache
+    // Decoded GPU album artwork & pinned-app shell icon cache
     pub art_id: u64,
     pub art: Option<DecodedArt>,
+    pub notif_icon: Option<DecodedArt>,
+    pub app_icon_raw: HashMap<String, Option<(u32, u32, Vec<u8>)>>,
+    pub app_icon_gpu: HashMap<String, Option<DecodedArt>>,
 
     // Per-frame interactive hit widgets
     widgets: Vec<HitItem>,
@@ -543,11 +603,26 @@ impl UiState {
             pomo_running: false,
             pomo_last_tick: Instant::now(),
             color_picker_active: false,
+            color_pick_hold_progress: 0.0,
             color_sample: None,
             airclip_running: false,
             airclip_url: String::new(),
             airclip_pin: String::new(),
             airclip_qr: None,
+            dev_ports: Vec::new(),
+            ocr_stage: 0,
+            ocr_cur_size: (0, 0),
+            qr_scan_active: false,
+            custom_qr_draft: String::new(),
+            custom_qr_text: String::new(),
+            custom_qr_matrix: None,
+            brightness_mode: false,
+            brightness_level: 80,
+            quick_cmd_open: false,
+            quick_cmd_draft: String::new(),
+            cal_view_year: 0,
+            cal_view_month: 0,
+            dday_draft: String::new(),
             windows_light_theme: crate::services::system::is_windows_light_theme(),
             quick_editor_open: false,
             quick_editor_tab: 1,
@@ -621,6 +696,9 @@ impl UiState {
             fps_last_sample: Instant::now(),
             art_id: 0,
             art: None,
+            notif_icon: None,
+            app_icon_raw: HashMap::new(),
+            app_icon_gpu: HashMap::new(),
             widgets: Vec::with_capacity(64),
             capsule_rect: RectF {
                 x: (CANVAS_W - 170.0) * 0.5,
@@ -688,6 +766,7 @@ impl UiState {
             return;
         }
         let dur_ms = self.config.notif_duration_ms.clamp(2000, 15000) as u64;
+        self.notif_icon = None;
         self.active_notif = Some(banner);
         self.notif_until = Some(Instant::now() + std::time::Duration::from_millis(dur_ms));
         self.dirty = true;
@@ -758,6 +837,7 @@ impl UiState {
         if self.show_studio() {
             return;
         }
+        self.notif_icon = None;
         self.active_notif = Some(NotifBanner {
             id: 0,
             app_name: app_name.to_string(),
@@ -768,6 +848,7 @@ impl UiState {
             unread_count: 1,
             target_hwnd: 0,
             app_match_hint: String::new(),
+            icon_bytes: None,
         });
         self.notif_until = Some(Instant::now() + std::time::Duration::from_millis(3500));
         self.dirty = true;
@@ -860,19 +941,86 @@ impl UiState {
         }
     }
 
+    pub fn ui_style(&self) -> UiStyle {
+        match self.config.ui_style.as_str() {
+            "vision" => UiStyle::VisionPearl,
+            "industrial" => UiStyle::IndustrialTe,
+            "dynamic" | "classic" => UiStyle::ClassicLiquid,
+            _ => UiStyle::AuroraVelvet,
+        }
+    }
+
+    fn is_style_id_active(&self, sid: &str) -> bool {
+        match sid {
+            "dynamic" => matches!(self.config.ui_style.as_str(), "dynamic" | "classic"),
+            "velvet" => self.config.ui_style == "velvet" || self.config.ui_style.is_empty(),
+            _ => self.config.ui_style == sid,
+        }
+    }
+
+    pub fn style_accent(&self) -> Rgba {
+        match self.ui_style() {
+            UiStyle::VisionPearl => Rgba::u8(79, 70, 229, 1.0),    // Ocean-Indigo #4F46E5
+            UiStyle::IndustrialTe => Rgba::u8(255, 77, 0, 1.0),    // Signal Vermilion #FF4D00
+            UiStyle::AuroraVelvet => Rgba::u8(251, 113, 133, 1.0), // Rose-Coral #FB7185
+            UiStyle::ClassicLiquid => Rgba::from_hex(&self.config.accent_color, 1.0),
+        }
+    }
+
+    pub fn active_bar_item_count(&self) -> usize {
+        let builtin = (self.config.show_btn_caffeine as usize)
+            + (self.config.show_btn_airclip as usize)
+            + (self.config.show_btn_ocr as usize)
+            + (self.config.show_btn_qr_scan as usize)
+            + (self.config.show_btn_color_picker as usize)
+            + (self.config.show_btn_calendar as usize)
+            + (self.config.show_btn_quick_cmd as usize)
+            + (self.config.show_btn_drawer as usize)
+            + (self.config.show_btn_boost as usize)
+            + (self.config.show_btn_audio as usize);
+        let pinned_apps = self
+            .config
+            .quick_apps
+            .iter()
+            .filter(|a| a.show_on_bar)
+            .count();
+        builtin + pinned_apps
+    }
+
+    pub fn expanded_base_card_h(&self, style: UiStyle) -> f32 {
+        match style {
+            UiStyle::VisionPearl | UiStyle::IndustrialTe => 170.0,
+            UiStyle::ClassicLiquid => 164.0,
+            UiStyle::AuroraVelvet => {
+                let n = self.active_bar_item_count();
+                let rows = if n <= 6 { n } else { (n + 1) / 2 };
+                (rows as f32 * 23.5 + 48.0).clamp(164.0, 320.0)
+            }
+        }
+    }
+
     pub fn target_size(&self) -> (f32, f32, f32) {
         let scale = self.config.scale.clamp(0.85, 1.25);
+        let style = self.ui_style();
         if self.show_studio() {
             // Keep Studio at crisp 1.0x so controls never shrink or clip
-            (536.0, 412.0, 26.0)
+            let sr = if style == UiStyle::IndustrialTe {
+                8.0
+            } else {
+                (26.0 * self.config.glass_corner_softness.clamp(0.5, 1.35)).clamp(12.0, 34.0)
+            };
+            (536.0, 412.0, sr)
         } else if self.show_now_playing() {
             let lyrics_extra = if self.has_expanded_lyrics() {
                 92.0 * scale
             } else {
                 0.0
             };
-            let base_h = 164.0 * scale + lyrics_extra;
-            let picker_extra = if self.audio_picker_open {
+            let base_card_h = self.expanded_base_card_h(style);
+            let base_h = base_card_h * scale + lyrics_extra;
+            let picker_extra = if self.quick_cmd_open {
+                72.0
+            } else if self.audio_picker_open {
                 let dev_cnt = self.audio_devices.len().clamp(1, 3) as f32;
                 let app_cnt = self.app_audio_sessions.len().min(4) as f32;
                 let mixer_h = if app_cnt > 0.0 {
@@ -884,23 +1032,37 @@ impl UiState {
             } else if self.quick_launcher_open {
                 match self.drawer_tab {
                     1 => {
-                        let air_h = if self.airclip_running { 90.0 } else { 0.0 };
-                        let picker_h = if self.color_picker_active { 74.0 } else { 0.0 };
+                        let picker_h = if self.color_picker_active { 78.0 } else { 0.0 };
+                        let ocr_h = if self.ocr_stage > 0 || self.qr_scan_active { 34.0 } else { 0.0 };
+                        let gen_bar_h = 30.0;
+                        let custom_qr_h = if self.custom_qr_matrix.is_some() { 88.0 } else { 0.0 };
                         let f_rows = self.shelf.items.len().min(3) as f32;
                         let c_rows = self.clipboard.items.len().min(4) as f32;
-                        let body_h = if f_rows == 0.0 && c_rows == 0.0 {
-                            30.0
+                        if style == UiStyle::AuroraVelvet && self.airclip_running {
+                            let right_rows_h = if f_rows == 0.0 && c_rows == 0.0 {
+                                44.0
+                            } else {
+                                f_rows * 44.0 + c_rows.min(2.0) * 30.0 + if c_rows > 0.0 { 22.0 } else { 0.0 }
+                            };
+                            let right_h = picker_h + ocr_h + custom_qr_h + right_rows_h;
+                            34.0 + gen_bar_h + right_h.max(156.0) + 12.0
                         } else {
-                            let sep = if f_rows > 0.0 && c_rows > 0.0 { 8.0 } else { 0.0 };
-                            f_rows * 32.0 + sep + c_rows * 28.0
-                        };
-                        34.0 + air_h + picker_h + body_h + 10.0
+                            let air_h = if self.airclip_running { 90.0 } else { 0.0 };
+                            let body_h = if f_rows == 0.0 && c_rows == 0.0 {
+                                28.0
+                            } else {
+                                let sep = if f_rows > 0.0 && c_rows > 0.0 { 8.0 } else { 0.0 };
+                                f_rows * 32.0 + sep + c_rows * 28.0
+                            };
+                            34.0 + gen_bar_h + custom_qr_h + air_h + picker_h + ocr_h + body_h + 10.0
+                        }
                     }
                     2 => 136.0,
                     3 => {
                         let rows = self.config.sticky_notes.len().clamp(1, 4) as f32;
                         68.0 + rows * 26.0 + 10.0
                     }
+                    4 => 196.0,
                     _ => {
                         let rows = ((self.config.quick_apps.len().max(1) + 2) / 3).clamp(1, 3) as f32;
                         34.0 + rows * 44.0 + 8.0
@@ -909,10 +1071,27 @@ impl UiState {
             } else {
                 0.0
             };
+            let base_w = match style {
+                UiStyle::VisionPearl => 490.0,
+                UiStyle::IndustrialTe => 494.0,
+                UiStyle::AuroraVelvet => {
+                    if self.active_bar_item_count() > 6 {
+                        520.0
+                    } else {
+                        496.0
+                    }
+                }
+                UiStyle::ClassicLiquid => 444.0,
+            };
+            let rad = if style == UiStyle::IndustrialTe {
+                8.0
+            } else {
+                (26.0 * scale * self.config.glass_corner_softness.clamp(0.5, 1.35)).clamp(10.0, 38.0)
+            };
             (
-                (444.0 * scale).min(CANVAS_W - 16.0),
+                (base_w * scale).min(CANVAS_W - 16.0),
                 (base_h + picker_extra).min(CANVAS_H - 16.0),
-                (26.0 * scale * self.config.glass_corner_softness.clamp(0.5, 1.35)).clamp(10.0, 38.0),
+                rad,
             )
         } else if self.show_vol_hud() {
             (
@@ -984,14 +1163,14 @@ impl UiState {
                 self.lyric_pill_measured_w
                     .clamp(150.0 * scale, cap_w),
                 h.min(CANVAS_H - 20.0),
-                r,
+                if style == UiStyle::IndustrialTe { 7.0 * scale } else { r },
             )
         } else {
             // idle_measured_w already includes exact `scale`!
             (
                 self.idle_measured_w.clamp(92.0, 420.0),
                 (38.0 * scale).round(),
-                19.0 * scale,
+                if style == UiStyle::IndustrialTe { 7.0 * scale } else { 19.0 * scale },
             )
         }
     }
@@ -1224,6 +1403,7 @@ impl UiState {
             if !self.hovered && now >= until {
                 self.notif_until = None;
                 self.active_notif = None;
+                self.notif_icon = None;
                 self.dirty = true;
             }
         }
@@ -1381,6 +1561,7 @@ impl UiState {
             || self.active_slider.is_some()
             || self.focused_field.is_some()
             || self.color_picker_active
+            || self.quick_cmd_open
         {
             return;
         }
@@ -1560,6 +1741,7 @@ impl UiState {
                     self.audio_picker_open = !self.audio_picker_open;
                     if self.audio_picker_open {
                         self.quick_launcher_open = false;
+                        self.quick_cmd_open = false;
                         self.picker_scroll_y = 0.0;
                         effects.push(UiEffect::RefreshAudioDevices);
                     }
@@ -1568,11 +1750,21 @@ impl UiState {
                     self.quick_launcher_open = !self.quick_launcher_open;
                     if self.quick_launcher_open {
                         self.audio_picker_open = false;
+                        self.quick_cmd_open = false;
                     }
                 }
                 WidgetAction::SetDrawerTab(tab) => {
-                    self.drawer_tab = tab.min(3);
-                    if self.drawer_tab != 3 && self.focused_field == Some(FieldId::StickyNoteInput) {
+                    self.drawer_tab = tab.min(4);
+                    self.quick_cmd_open = false;
+                    if self.drawer_tab == 4 && (self.cal_view_year == 0 || self.cal_view_month == 0) {
+                        let (ty, tm, _) = local_today_ymd();
+                        self.cal_view_year = ty;
+                        self.cal_view_month = tm;
+                    }
+                    if matches!(
+                        self.focused_field,
+                        Some(FieldId::StickyNoteInput | FieldId::DDayInput | FieldId::CustomQrInput)
+                    ) {
                         self.focused_field = None;
                         effects.push(UiEffect::SetFocusable(false));
                     }
@@ -1661,6 +1853,10 @@ impl UiState {
                     self.pomo_total_secs = 0;
                 }
                 WidgetAction::StartColorPicker => {
+                    self.quick_launcher_open = true;
+                    self.audio_picker_open = false;
+                    self.drawer_tab = 1;
+                    self.ocr_stage = 0;
                     self.color_picker_active = true;
                     effects.push(UiEffect::SetColorPickerActive(true));
                 }
@@ -1668,6 +1864,173 @@ impl UiState {
                     self.color_picker_active = false;
                     self.color_sample = None;
                     effects.push(UiEffect::SetColorPickerActive(false));
+                }
+                WidgetAction::StartScreenOcr => {
+                    self.quick_launcher_open = true;
+                    self.audio_picker_open = false;
+                    self.quick_cmd_open = false;
+                    self.drawer_tab = 1;
+                    self.color_picker_active = false;
+                    self.color_sample = None;
+                    self.qr_scan_active = false;
+                    self.ocr_stage = 1;
+                    self.ocr_cur_size = (0, 0);
+                    effects.push(UiEffect::SetOcrActive(true));
+                }
+                WidgetAction::CancelScreenOcr => {
+                    self.ocr_stage = 0;
+                    effects.push(UiEffect::SetOcrActive(false));
+                }
+                WidgetAction::StartScreenQrScan => {
+                    self.quick_launcher_open = true;
+                    self.audio_picker_open = false;
+                    self.quick_cmd_open = false;
+                    self.drawer_tab = 1;
+                    self.color_picker_active = false;
+                    self.color_sample = None;
+                    self.ocr_stage = 0;
+                    self.qr_scan_active = true;
+                    effects.push(UiEffect::SetQrScanActive(true));
+                }
+                WidgetAction::CancelScreenQrScan => {
+                    self.qr_scan_active = false;
+                    effects.push(UiEffect::SetQrScanActive(false));
+                }
+                WidgetAction::GenerateCustomQr => {
+                    if self.focused_field == Some(FieldId::CustomQrInput) {
+                        self.custom_qr_draft = format!("{}{}", self.edit_buffer, self.ime_comp)
+                            .trim()
+                            .to_string();
+                        self.edit_buffer.clear();
+                        self.ime_comp.clear();
+                        self.focused_field = None;
+                        effects.push(UiEffect::SetFocusable(false));
+                    }
+                    let txt = self.custom_qr_draft.trim().to_string();
+                    if let Some(mat) = crate::services::power_suite::encode_qr_auto(&txt) {
+                        self.custom_qr_text = txt;
+                        self.custom_qr_matrix = Some(mat);
+                    }
+                }
+                WidgetAction::GenerateQrFromClipboard => {
+                    if let Some(first) = self.clipboard.items.first().cloned() {
+                        let trimmed: String = first.trim().chars().take(180).collect();
+                        if let Some(mat) = crate::services::power_suite::encode_qr_auto(&trimmed) {
+                            self.custom_qr_draft = trimmed.clone();
+                            self.custom_qr_text = trimmed;
+                            self.custom_qr_matrix = Some(mat);
+                        }
+                    }
+                }
+                WidgetAction::ClearCustomQr => {
+                    self.custom_qr_matrix = None;
+                    self.custom_qr_text.clear();
+                }
+                WidgetAction::ToggleBrightnessMode => {
+                    self.brightness_mode = !self.brightness_mode;
+                }
+                WidgetAction::OpenCalendarDrawer => {
+                    let (ty, tm, _) = local_today_ymd();
+                    if self.cal_view_year == 0 || self.cal_view_month == 0 {
+                        self.cal_view_year = ty;
+                        self.cal_view_month = tm;
+                    }
+                    self.expanded = true;
+                    self.settings_open = false;
+                    self.audio_picker_open = false;
+                    self.quick_cmd_open = false;
+                    self.quick_launcher_open = true;
+                    self.drawer_tab = 4;
+                }
+                WidgetAction::CalPrevMonth => {
+                    let (ty, tm, _) = local_today_ymd();
+                    if self.cal_view_year == 0 {
+                        self.cal_view_year = ty;
+                        self.cal_view_month = tm;
+                    }
+                    if self.cal_view_month <= 1 {
+                        self.cal_view_month = 12;
+                        self.cal_view_year = (self.cal_view_year - 1).max(1901);
+                    } else {
+                        self.cal_view_month -= 1;
+                    }
+                }
+                WidgetAction::CalNextMonth => {
+                    let (ty, tm, _) = local_today_ymd();
+                    if self.cal_view_year == 0 {
+                        self.cal_view_year = ty;
+                        self.cal_view_month = tm;
+                    }
+                    if self.cal_view_month >= 12 {
+                        self.cal_view_month = 1;
+                        self.cal_view_year = (self.cal_view_year + 1).min(2100);
+                    } else {
+                        self.cal_view_month += 1;
+                    }
+                }
+                WidgetAction::CalToday => {
+                    let (ty, tm, _) = local_today_ymd();
+                    self.cal_view_year = ty;
+                    self.cal_view_month = tm;
+                }
+                WidgetAction::DDayAdd => {
+                    if self.focused_field == Some(FieldId::DDayInput) {
+                        self.dday_draft = format!("{}{}", self.edit_buffer, self.ime_comp)
+                            .trim()
+                            .to_string();
+                        self.edit_buffer.clear();
+                        self.ime_comp.clear();
+                        self.focused_field = None;
+                        effects.push(UiEffect::SetFocusable(false));
+                    }
+                    let (ty, tm, td) = local_today_ymd();
+                    if let Some(ev) = crate::services::power_suite::parse_dday_input(
+                        &self.dday_draft,
+                        ty,
+                        tm,
+                        td,
+                    ) {
+                        self.config.dday_events.insert(0, ev);
+                        self.config.dday_events.truncate(8);
+                        self.dday_draft.clear();
+                        effects.push(UiEffect::SaveConfig);
+                    }
+                }
+                WidgetAction::DDayRemove(idx) => {
+                    if idx < self.config.dday_events.len() {
+                        self.config.dday_events.remove(idx);
+                        effects.push(UiEffect::SaveConfig);
+                    }
+                }
+                WidgetAction::ToggleQuickCommand => {
+                    let next = !self.quick_cmd_open;
+                    self.toggle_quick_command_bar(next, &mut effects);
+                }
+                WidgetAction::ExecQuickCommand => {
+                    if self.focused_field == Some(FieldId::QuickCommandInput) {
+                        self.quick_cmd_draft = format!("{}{}", self.edit_buffer, self.ime_comp)
+                            .trim()
+                            .to_string();
+                    }
+                    self.execute_quick_command(&mut effects);
+                }
+                WidgetAction::FlushDnsAndPing => {
+                    effects.push(UiEffect::FlushDnsAndPing);
+                }
+                WidgetAction::ToggleNetSpeed => {
+                    self.config.show_net_speed = !self.config.show_net_speed;
+                    effects.push(UiEffect::SaveConfig);
+                }
+                WidgetAction::ToggleDDayBadge => {
+                    self.config.show_dday_badge = !self.config.show_dday_badge;
+                    effects.push(UiEffect::SaveConfig);
+                }
+                WidgetAction::ToggleQuickCmdHotkey => {
+                    self.config.enable_quick_cmd_hotkey = !self.config.enable_quick_cmd_hotkey;
+                    effects.push(UiEffect::SetQuickCmdHotkey(
+                        self.config.enable_quick_cmd_hotkey,
+                    ));
+                    effects.push(UiEffect::SaveConfig);
                 }
                 WidgetAction::ToggleAirClip => {
                     let next = !self.airclip_running;
@@ -1677,6 +2040,24 @@ impl UiState {
                         self.drawer_tab = 1;
                     }
                     effects.push(UiEffect::ToggleAirClip(next));
+                }
+                WidgetAction::ToggleTopBtn(id) => {
+                    match id {
+                        0 => self.config.show_btn_caffeine = !self.config.show_btn_caffeine,
+                        1 => self.config.show_btn_airclip = !self.config.show_btn_airclip,
+                        2 => self.config.show_btn_drawer = !self.config.show_btn_drawer,
+                        3 => self.config.show_btn_boost = !self.config.show_btn_boost,
+                        4 => self.config.show_btn_audio = !self.config.show_btn_audio,
+                        5 => self.config.show_btn_ocr = !self.config.show_btn_ocr,
+                        6 => {
+                            self.config.show_btn_color_picker = !self.config.show_btn_color_picker
+                        }
+                        7 => self.config.show_btn_qr_scan = !self.config.show_btn_qr_scan,
+                        8 => self.config.show_btn_calendar = !self.config.show_btn_calendar,
+                        9 => self.config.show_btn_quick_cmd = !self.config.show_btn_quick_cmd,
+                        _ => {}
+                    }
+                    effects.push(UiEffect::SaveConfig);
                 }
                 WidgetAction::NoteAdd => {
                     if self.focused_field == Some(FieldId::StickyNoteInput) {
@@ -1728,12 +2109,15 @@ impl UiState {
                 }
                 WidgetAction::QuickPinInstalled(idx) => {
                     if let Some(app) = self.cleaner.snapshot.installed_apps.get(idx).cloned() {
-                        let already = self
+                        if let Some(existing) = self
                             .config
                             .quick_apps
-                            .iter()
-                            .any(|q| q.target.eq_ignore_ascii_case(&app.target));
-                        if !already {
+                            .iter_mut()
+                            .find(|q| q.target.eq_ignore_ascii_case(&app.target))
+                        {
+                            existing.show_on_bar = !existing.show_on_bar;
+                            effects.push(UiEffect::SaveConfig);
+                        } else {
                             let id = format!(
                                 "app_{}",
                                 SystemTime::now()
@@ -1747,9 +2131,16 @@ impl UiState {
                                 target: app.target,
                                 icon: app.icon,
                                 color: app.color,
+                                show_on_bar: true, // Pin straight onto the Quick Bar / Velvet Dock Rail!
                             });
                             effects.push(UiEffect::SaveConfig);
                         }
+                    }
+                }
+                WidgetAction::QuickToggleOnBar(idx) => {
+                    if let Some(q) = self.config.quick_apps.get_mut(idx) {
+                        q.show_on_bar = !q.show_on_bar;
+                        effects.push(UiEffect::SaveConfig);
                     }
                 }
                 WidgetAction::QuickSelectIcon(ic) => {
@@ -1788,6 +2179,7 @@ impl UiState {
                             target,
                             icon: self.qa_draft_icon.clone(),
                             color: color.to_string(),
+                            show_on_bar: true, // Pin straight onto the Quick Bar / Velvet Dock Rail!
                         });
                         self.qa_draft_name.clear();
                         self.qa_draft_target.clear();
@@ -1823,6 +2215,7 @@ impl UiState {
                     self.expanded = false;
                     self.audio_picker_open = false;
                     self.quick_launcher_open = false;
+                    self.quick_cmd_open = false;
                     self.focused_field = None;
                     self.idle_trim_at = Some(Instant::now() + std::time::Duration::from_millis(1200));
                     effects.push(UiEffect::SetFocusable(false));
@@ -1972,18 +2365,6 @@ impl UiState {
                     self.config.memory_mode = m.to_string();
                     effects.push(UiEffect::SaveConfig);
                 }
-                WidgetAction::ToggleUncap => {
-                    self.config.uncap_fps = !self.config.uncap_fps;
-                    effects.push(UiEffect::SaveConfig);
-                }
-                WidgetAction::ToggleReduceMotion => {
-                    self.config.reduce_motion = !self.config.reduce_motion;
-                    effects.push(UiEffect::SaveConfig);
-                }
-                WidgetAction::ToggleShowFps => {
-                    self.config.show_fps_overlay = !self.config.show_fps_overlay;
-                    effects.push(UiEffect::SaveConfig);
-                }
                 WidgetAction::SetFontSharpness(m) => {
                     self.config.font_sharpness = m.to_string();
                     effects.push(UiEffect::SaveConfig);
@@ -2019,6 +2400,13 @@ impl UiState {
                 WidgetAction::DeleteFont(f) => {
                     self.font_failed = None;
                     effects.push(UiEffect::DeleteFont(f.to_string()));
+                }
+                WidgetAction::SetUiStyle(st) => {
+                    self.config.ui_style = st.to_string();
+                    if self.studio_tab == StudioTab::Glass {
+                        self.scroll_y = 0.0;
+                    }
+                    effects.push(UiEffect::SaveConfig);
                 }
                 WidgetAction::SetGlassPreset(p) => {
                     self.config.glass_preset = p.to_string();
@@ -2139,6 +2527,7 @@ impl UiState {
                 }
                 WidgetAction::DismissNotif => {
                     self.active_notif = None;
+                    self.notif_icon = None;
                     self.notif_until = None;
                 }
                 WidgetAction::ToggleFullscreenHide => {
@@ -2228,6 +2617,11 @@ impl UiState {
             self.picker_scroll_y =
                 (self.picker_scroll_y - (delta as f32) * 0.35).clamp(0.0, self.picker_max_scroll);
             self.dirty = true;
+        } else if self.expanded && self.brightness_mode {
+            let step: i32 = if delta > 0 { 5 } else { -5 };
+            self.brightness_level = (self.brightness_level as i32 + step).clamp(5, 100) as u8;
+            effects.push(UiEffect::SetBrightness(self.brightness_level));
+            self.dirty = true;
         } else {
             let step = if delta > 0 { 4 } else { -4 };
             effects.push(UiEffect::AdjustVolume(step));
@@ -2247,6 +2641,9 @@ impl UiState {
             return effects;
         }
         if ch == '\x1b' {
+            if field == FieldId::QuickCommandInput {
+                self.quick_cmd_open = false;
+            }
             self.focused_field = None;
             self.ime_comp.clear();
             effects.push(UiEffect::SetFocusable(false));
@@ -2255,9 +2652,7 @@ impl UiState {
         }
         if ch == '\x08' {
             self.edit_buffer.pop();
-            if field == FieldId::FontSearch {
-                self.font_search = self.edit_buffer.clone();
-            }
+            self.sync_live_field_draft(field);
             self.dirty = true;
             return effects;
         }
@@ -2276,23 +2671,35 @@ impl UiState {
             FieldId::QuickAppTarget => self.edit_buffer.chars().count() < 200,
             FieldId::FontSearch => self.edit_buffer.chars().count() < 36,
             FieldId::StickyNoteInput => self.edit_buffer.chars().count() < 72,
+            FieldId::QuickCommandInput => self.edit_buffer.chars().count() < 120,
+            FieldId::DDayInput => self.edit_buffer.chars().count() < 48,
+            FieldId::CustomQrInput => self.edit_buffer.chars().count() < 180,
             _ => ch.is_ascii_digit() && self.edit_buffer.len() < 5,
         };
         if allowed {
             self.edit_buffer.push(ch);
-            if field == FieldId::FontSearch {
-                self.font_search = self.edit_buffer.clone();
-            }
+            self.sync_live_field_draft(field);
             self.dirty = true;
         }
         effects
     }
 
+    fn sync_live_field_draft(&mut self, field: FieldId) {
+        let combined = format!("{}{}", self.edit_buffer, self.ime_comp);
+        match field {
+            FieldId::FontSearch => self.font_search = combined,
+            FieldId::QuickCommandInput => self.quick_cmd_draft = combined,
+            FieldId::DDayInput => self.dday_draft = combined,
+            FieldId::CustomQrInput => self.custom_qr_draft = combined,
+            _ => {}
+        }
+    }
+
     pub fn set_ime_comp(&mut self, comp: String) {
         if self.ime_comp != comp {
             self.ime_comp = comp;
-            if self.focused_field == Some(FieldId::FontSearch) {
-                self.font_search = format!("{}{}", self.edit_buffer, self.ime_comp);
+            if let Some(f) = self.focused_field {
+                self.sync_live_field_draft(f);
             }
             self.dirty = true;
         }
@@ -2320,15 +2727,16 @@ impl UiState {
                 FieldId::QuickAppTarget => self.edit_buffer.chars().count() < 200,
                 FieldId::FontSearch => self.edit_buffer.chars().count() < 36,
                 FieldId::StickyNoteInput => self.edit_buffer.chars().count() < 72,
+                FieldId::QuickCommandInput => self.edit_buffer.chars().count() < 120,
+                FieldId::DDayInput => self.edit_buffer.chars().count() < 48,
+                FieldId::CustomQrInput => self.edit_buffer.chars().count() < 180,
                 _ => ch.is_ascii_digit() && self.edit_buffer.len() < 5,
             };
             if allowed {
                 self.edit_buffer.push(ch);
             }
         }
-        if field == FieldId::FontSearch {
-            self.font_search = self.edit_buffer.clone();
-        }
+        self.sync_live_field_draft(field);
         self.dirty = true;
     }
 
@@ -2375,6 +2783,11 @@ impl UiState {
                     self.volume_hud_until =
                         Some(Instant::now() + std::time::Duration::from_millis(1600));
                 }
+            }
+            SliderId::Brightness => {
+                let lvl = val.round().clamp(5.0, 100.0) as u8;
+                self.brightness_level = lvl;
+                effects.push(UiEffect::SetBrightness(lvl));
             }
             SliderId::AppVolume(pid) => {
                 let lvl = val.round().clamp(0.0, 100.0) as u32;
@@ -2479,6 +2892,9 @@ impl UiState {
             FieldId::QuickAppTarget => self.qa_draft_target.clone(),
             FieldId::FontSearch => self.font_search.clone(),
             FieldId::StickyNoteInput => self.note_draft.clone(),
+            FieldId::QuickCommandInput => self.quick_cmd_draft.clone(),
+            FieldId::DDayInput => self.dday_draft.clone(),
+            FieldId::CustomQrInput => self.custom_qr_draft.clone(),
         }
     }
 
@@ -2636,15 +3052,175 @@ impl UiState {
                     changed = false;
                 }
             }
+            FieldId::QuickCommandInput => {
+                self.quick_cmd_draft = raw;
+                self.execute_quick_command(effects);
+                changed = false;
+            }
+            FieldId::DDayInput => {
+                let (ty, tm, td) = local_today_ymd();
+                if let Some(ev) =
+                    crate::services::power_suite::parse_dday_input(&raw, ty, tm, td)
+                {
+                    self.config.dday_events.insert(0, ev);
+                    self.config.dday_events.truncate(8);
+                    self.dday_draft.clear();
+                    changed = true;
+                } else {
+                    self.dday_draft = raw;
+                    changed = false;
+                }
+            }
+            FieldId::CustomQrInput => {
+                if let Some(mat) = crate::services::power_suite::encode_qr_auto(&raw) {
+                    self.custom_qr_text = raw.clone();
+                    self.custom_qr_draft = raw;
+                    self.custom_qr_matrix = Some(mat);
+                } else {
+                    self.custom_qr_draft = raw;
+                }
+                changed = false;
+            }
         }
         if changed {
             effects.push(UiEffect::SaveConfig);
         }
     }
 
+    pub fn toggle_quick_command_bar(&mut self, open: bool, effects: &mut Vec<UiEffect>) {
+        self.quick_cmd_open = open;
+        if open {
+            self.expanded = true;
+            self.settings_open = false;
+            self.audio_picker_open = false;
+            self.quick_launcher_open = false;
+            self.focused_field = Some(FieldId::QuickCommandInput);
+            self.edit_buffer = self.quick_cmd_draft.clone();
+            self.ime_comp.clear();
+            effects.push(UiEffect::SetFocusable(true));
+        } else {
+            if self.focused_field == Some(FieldId::QuickCommandInput) {
+                self.focused_field = None;
+                self.ime_comp.clear();
+            }
+            effects.push(UiEffect::SetFocusable(false));
+        }
+        self.dirty = true;
+    }
+
+    fn execute_quick_command(&mut self, effects: &mut Vec<UiEffect>) {
+        use crate::services::power_suite::{parse_quick_command, QuickCommandIntent};
+        let app_pairs: Vec<(String, String)> = self
+            .config
+            .quick_apps
+            .iter()
+            .map(|a| (a.name.clone(), a.target.clone()))
+            .collect();
+        match parse_quick_command(&self.quick_cmd_draft, &app_pairs) {
+            QuickCommandIntent::Empty => {}
+            QuickCommandIntent::MathResult { raw_value, .. } => {
+                if !raw_value.is_empty() {
+                    self.clip_copied_flash = Some((
+                        raw_value.clone(),
+                        Instant::now() + std::time::Duration::from_millis(1400),
+                    ));
+                    effects.push(UiEffect::CopyTextToClipboard(raw_value));
+                    effects.push(UiEffect::PlaySound(SystemSound::Pick));
+                    self.quick_cmd_draft.clear();
+                    self.edit_buffer.clear();
+                    self.quick_cmd_open = false;
+                }
+            }
+            QuickCommandIntent::StartTimer { mins } => {
+                self.pomo_total_secs = mins * 60;
+                self.pomo_remaining_secs = mins * 60;
+                self.pomo_running = true;
+                self.pomo_last_tick = Instant::now();
+                self.quick_cmd_draft.clear();
+                self.edit_buffer.clear();
+                self.quick_cmd_open = false;
+                self.quick_launcher_open = true;
+                self.drawer_tab = 2;
+            }
+            QuickCommandIntent::AddNote { text } => {
+                self.config.sticky_notes.insert(0, text);
+                self.config.sticky_notes.truncate(6);
+                effects.push(UiEffect::SaveConfig);
+                self.quick_cmd_draft.clear();
+                self.edit_buffer.clear();
+                self.quick_cmd_open = false;
+                self.quick_launcher_open = true;
+                self.drawer_tab = 3;
+            }
+            QuickCommandIntent::MakeQr { text } => {
+                if let Some(mat) = crate::services::power_suite::encode_qr_auto(&text) {
+                    self.custom_qr_draft = text.clone();
+                    self.custom_qr_text = text;
+                    self.custom_qr_matrix = Some(mat);
+                    self.quick_cmd_draft.clear();
+                    self.edit_buffer.clear();
+                    self.quick_cmd_open = false;
+                    self.quick_launcher_open = true;
+                    self.drawer_tab = 1;
+                }
+            }
+            QuickCommandIntent::SetBrightness { level } => {
+                self.brightness_level = level.clamp(5, 100);
+                self.brightness_mode = true;
+                effects.push(UiEffect::SetBrightness(self.brightness_level));
+                self.quick_cmd_draft.clear();
+                self.edit_buffer.clear();
+                self.quick_cmd_open = false;
+            }
+            QuickCommandIntent::FlushDnsAndPing => {
+                effects.push(UiEffect::FlushDnsAndPing);
+                self.quick_cmd_draft.clear();
+                self.edit_buffer.clear();
+                self.quick_cmd_open = false;
+            }
+            QuickCommandIntent::OpenStudio => {
+                self.quick_cmd_draft.clear();
+                self.edit_buffer.clear();
+                self.quick_cmd_open = false;
+                self.settings_open = true;
+                self.expanded = true;
+            }
+            QuickCommandIntent::RunBoost => {
+                effects.push(UiEffect::PcBoost);
+                self.quick_cmd_draft.clear();
+                self.edit_buffer.clear();
+                self.quick_cmd_open = false;
+            }
+            QuickCommandIntent::ToggleCaffeine => {
+                self.caffeine_active = !self.caffeine_active;
+                self.caffeine_until = None;
+                effects.push(UiEffect::SetCaffeine(self.caffeine_active));
+                self.quick_cmd_draft.clear();
+                self.edit_buffer.clear();
+                self.quick_cmd_open = false;
+            }
+            QuickCommandIntent::LaunchApp { target, .. } => {
+                effects.push(UiEffect::LaunchQuickApp(target));
+                self.quick_cmd_draft.clear();
+                self.edit_buffer.clear();
+                self.quick_cmd_open = false;
+            }
+        }
+    }
+
     /// Renders a complete GPU Direct2D frame!
     pub fn render(&mut self, r: &mut NativeRenderer) {
         self.widgets.clear();
+
+        // Lazily upload extracted 32x32 native Windows app icons into GPU brushes (zero I/O in ui.rs!)
+        if !self.app_icon_raw.is_empty() {
+            let pending: Vec<(String, Option<(u32, u32, Vec<u8>)>)> =
+                self.app_icon_raw.drain().collect();
+            for (target, raw_opt) in pending {
+                let art = raw_opt.and_then(|(w, h, bytes)| r.create_icon_art_bgra(w, h, &bytes));
+                self.app_icon_gpu.insert(target, art);
+            }
+        }
 
         // Decode updated album art lazily on GPU only when thumbnail_id changes,
         // filtering out temporary transparent-corner browser icons (Chrome/Edge logo flash!)
@@ -2707,7 +3283,11 @@ impl UiState {
                 ^ ((self.weather.temp_c as u64).wrapping_mul(131))
                 ^ ((self.weather.kind as u64) << 49)
                 ^ ((self.caffeine_active as u64) << 48)
-                ^ ((self.pomo_remaining_secs as u64).wrapping_mul(97));
+                ^ ((self.pomo_remaining_secs as u64).wrapping_mul(97))
+                ^ ((self.config.show_net_speed as u64) << 47)
+                ^ ((self.stats.net_down_kbps as u64).wrapping_mul(193))
+                ^ ((self.config.show_dday_badge as u64) << 46)
+                ^ ((self.config.dday_events.len() as u64).wrapping_mul(257));
             if sig != self.idle_width_sig {
                 self.idle_width_sig = sig;
                 self.update_idle_width(r);
@@ -2749,7 +3329,8 @@ impl UiState {
             }
         }
 
-        let accent = Rgba::from_hex(&self.config.accent_color, 1.0);
+        let style = self.ui_style();
+        let accent = self.style_accent();
         let crisp = self.config.font_sharpness == "crisp";
         let family = self.config.font_family.clone();
         let fscale = self.config.font_scale.clamp(0.85, 1.35);
@@ -2764,12 +3345,29 @@ impl UiState {
         let cr = self.cur_r;
 
         let (ambient_art, ambient_opacity) =
-            if self.config.ambient_glow && self.media.has_session && !self.show_studio() {
-                let op = if self.show_now_playing() { 0.58 } else { 0.34 };
+            if self.config.ambient_glow
+                && self.media.has_session
+                && !self.show_studio()
+                && style == UiStyle::ClassicLiquid
+            {
+                let op = if self.show_now_playing() { 0.50 } else { 0.32 };
                 (self.art.as_ref(), op)
             } else {
                 (None, 0.0)
             };
+
+        let eff_preset: &str = match style {
+            UiStyle::VisionPearl => "vision",
+            UiStyle::IndustrialTe => {
+                if self.show_studio() || self.show_now_playing() {
+                    "industrial"
+                } else {
+                    "industrial-oled"
+                }
+            }
+            UiStyle::AuroraVelvet => "velvet",
+            UiStyle::ClassicLiquid => self.config.glass_preset.as_str(),
+        };
 
         // Sync real-time DWM GPU Gaussian-blurred backdrop strictly to our morphing capsule!
         r.sync_backdrop(
@@ -2778,35 +3376,56 @@ impl UiState {
             cw,
             ch,
             cr,
-            &self.config.glass_preset,
-            self.config.glass_blur,
+            eff_preset,
+            if style == UiStyle::IndustrialTe {
+                0.0
+            } else {
+                self.config.glass_blur
+            },
             1.0,
         );
 
-        let tint_color = match self.config.glass_tint_mode.as_str() {
-            "clear" => None,
-            "ice" => Some(Rgba::u8(56, 189, 248, 1.0)),
-            "violet" => Some(Rgba::u8(167, 139, 250, 1.0)),
-            "warm" => Some(Rgba::u8(251, 191, 36, 1.0)),
-            _ => ambient_art.map(|a| a.tint),
+        let tint_color = match style {
+            UiStyle::AuroraVelvet => Some(Rgba::u8(244, 114, 182, 1.0)),
+            UiStyle::VisionPearl | UiStyle::IndustrialTe => None,
+            UiStyle::ClassicLiquid => match self.config.glass_tint_mode.as_str() {
+                "clear" => None,
+                "ice" => Some(Rgba::u8(56, 189, 248, 1.0)),
+                "violet" => Some(Rgba::u8(167, 139, 250, 1.0)),
+                "warm" => Some(Rgba::u8(251, 191, 36, 1.0)),
+                _ => ambient_art.map(|a| a.tint),
+            },
         };
-        let light_glass = match self.config.glass_theme.as_str() {
-            "light" => true,
-            "auto" => self.windows_light_theme,
-            _ => false,
+        let light_glass = match style {
+            UiStyle::VisionPearl => true,
+            UiStyle::IndustrialTe => self.show_studio() || self.show_now_playing(),
+            UiStyle::AuroraVelvet => false,
+            UiStyle::ClassicLiquid => match self.config.glass_theme.as_str() {
+                "light" => true,
+                "auto" => self.windows_light_theme,
+                _ => false,
+            },
         };
         let glass_extras = LiquidGlassExtras {
-            prismatic: self.config.glass_prismatic,
-            cursor_sheen: if self.config.glass_cursor_sheen && self.hovered {
+            prismatic: match style {
+                UiStyle::IndustrialTe => 0.0,
+                UiStyle::VisionPearl => 0.12,
+                _ => self.config.glass_prismatic,
+            },
+            cursor_sheen: if self.config.glass_cursor_sheen
+                && self.hovered
+                && style != UiStyle::IndustrialTe
+            {
                 Some((self.mouse_x, self.mouse_y))
             } else {
                 None
             },
             tint_color,
-            tint_strength: if self.config.glass_tint_mode == "clear" {
-                0.0
-            } else {
-                self.config.glass_tint_strength
+            tint_strength: match style {
+                UiStyle::AuroraVelvet => 0.36,
+                UiStyle::ClassicLiquid if self.config.glass_tint_mode == "clear" => 0.0,
+                UiStyle::ClassicLiquid => self.config.glass_tint_strength,
+                _ => 0.0,
             },
             light_glass,
             border_width: self.config.glass_border_width,
@@ -2818,15 +3437,39 @@ impl UiState {
             cw,
             ch,
             cr,
-            &self.config.glass_preset,
+            eff_preset,
             self.config.glass_opacity,
-            self.config.specular_intensity,
+            if style == UiStyle::IndustrialTe {
+                0.0
+            } else {
+                self.config.specular_intensity
+            },
             self.config.shadow_intensity,
             self.show_studio(),
             ambient_art,
             ambient_opacity,
             glass_extras,
         );
+
+        let adapt_mode = match style {
+            UiStyle::VisionPearl => 1,
+            UiStyle::IndustrialTe => {
+                if self.show_studio() || self.show_now_playing() {
+                    2
+                } else {
+                    0
+                }
+            }
+            UiStyle::AuroraVelvet => 0,
+            UiStyle::ClassicLiquid => {
+                if light_glass {
+                    1
+                } else {
+                    0
+                }
+            }
+        };
+        r.set_light_adapt(adapt_mode);
 
         // Clip interior cleanly inside capsule bounds
         r.push_rect_clip(cx + 2.0, cy + 2.0, (cw - 4.0).max(1.0), (ch - 4.0).max(1.0));
@@ -2841,10 +3484,26 @@ impl UiState {
             self.render_notif_banner(r, cx, cy, cw, ch, &family, fscale, base_w, crisp);
         } else {
             self.render_idle_pill(r, cx, cy, cw, ch, accent, &family, fscale, base_w, crisp);
+            if style == UiStyle::IndustrialTe {
+                // Signature Teenage Engineering active Vermilion LED indicator dot on Idle Telemetry Module
+                let prev = r.set_light_adapt(0);
+                r.fill_circle(cx + 8.0, cy + 8.0, 2.5, Rgba::u8(255, 77, 0, 0.98));
+                r.draw_rounded_rect(
+                    cx + 0.6,
+                    cy + 0.6,
+                    (cw - 1.2).max(2.0),
+                    (ch - 1.2).max(2.0),
+                    (cr - 0.5).max(2.0),
+                    1.0,
+                    Rgba::new(1.0, 1.0, 1.0, 0.16),
+                );
+                r.set_light_adapt(prev);
+            }
         }
 
         r.pop_rect_clip();
-        r.end_frame_dirty(!self.config.uncap_fps, cx, cy, cw, ch);
+        r.set_light_adapt(0);
+        r.end_frame_dirty(true, cx, cy, cw, ch);
         self.dirty = false;
     }
 
@@ -3183,10 +3842,12 @@ impl UiState {
             && (self.stats.camera_active || self.stats.mic_active))
             || self.caffeine_active;
         let has_weather = self.config.show_weather && self.weather.ready;
+        let has_net = self.config.show_net_speed && self.stats.net_down_kbps >= 20;
         let has_right = self.config.show_clock
             || has_weather
             || has_bat
             || (self.config.show_sys_stats && self.stats.ram_percent > 0)
+            || has_net
             || self.config.show_fps_overlay
             || has_priv;
 
@@ -3219,6 +3880,18 @@ impl UiState {
         let clk_w = clk_str
             .as_ref()
             .map(|t| r.measure_text_width(t, &family, 13.0 * fscale, 600).ceil() + 2.0 * s)
+            .unwrap_or(0.0);
+
+        let dday_str = if self.config.show_dday_badge && !self.config.dday_events.is_empty() {
+            let (ty, tm, td) = local_today_ymd();
+            crate::services::power_suite::nearest_upcoming_dday(&self.config.dday_events, ty, tm, td)
+                .and_then(|(_, diff, badge)| if diff <= 60 { Some(badge) } else { None })
+        } else {
+            None
+        };
+        let dday_w = dday_str
+            .as_ref()
+            .map(|t| (r.measure_text_width(t, &family, 10.0 * fscale, 700).ceil() + 11.0 * s).max(28.0 * s))
             .unwrap_or(0.0);
 
         let weather_str = if has_weather {
@@ -3263,6 +3936,16 @@ impl UiState {
             sys_txt_w
         };
 
+        let net_str = if self.config.show_net_speed {
+            crate::services::power_suite::format_net_speed_compact(self.stats.net_down_kbps)
+        } else {
+            None
+        };
+        let net_w = net_str
+            .as_ref()
+            .map(|t| r.measure_text_width(t, &family, 11.2 * fscale, 700).ceil() + 2.0 * s)
+            .unwrap_or(0.0);
+
         let fps_str = if self.config.show_fps_overlay {
             let fps_val = if self.live_fps > 0 {
                 self.live_fps
@@ -3293,6 +3976,13 @@ impl UiState {
             right_w += clk_w;
             r_items += 1;
         }
+        if dday_w > 0.0 {
+            if r_items > 0 {
+                right_w += 6.0 * s;
+            }
+            right_w += dday_w;
+            r_items += 1;
+        }
         if weather_w > 0.0 {
             if r_items > 0 {
                 right_w += 8.0 * s;
@@ -3314,6 +4004,13 @@ impl UiState {
             right_w += sys_w;
             r_items += 1;
         }
+        if net_w > 0.0 {
+            if r_items > 0 {
+                right_w += 8.0 * s;
+            }
+            right_w += net_w;
+            r_items += 1;
+        }
         if fps_w > 0.0 {
             if r_items > 0 {
                 right_w += 8.0 * s;
@@ -3331,6 +4028,8 @@ impl UiState {
         self.idle_metrics = IdleTextMetrics {
             clk_str,
             clk_w,
+            dday_str,
+            dday_w,
             weather_str,
             weather_txt_w,
             weather_w,
@@ -3340,6 +4039,8 @@ impl UiState {
             sys_str,
             sys_w,
             sys_is_ram_icon,
+            net_str,
+            net_w,
             fps_str,
             fps_w,
             priv_w,
@@ -3365,7 +4066,7 @@ impl UiState {
 
     #[allow(clippy::too_many_arguments)]
     fn draw_idle_right_group(
-        &self,
+        &mut self,
         r: &mut NativeRenderer,
         mut rx: f32,
         cy: f32,
@@ -3378,148 +4079,210 @@ impl UiState {
         crisp: bool,
         has_priv: bool,
     ) {
-        let m = &self.idle_metrics;
-        if let Some(ref clk) = m.clk_str {
-            r.draw_text(
-                clk,
-                rx,
-                cy,
-                m.clk_w + 4.0,
-                ch,
-                family,
-                13.0 * eff_fscale,
-                600,
-                Rgba::new(1.0, 1.0, 1.0, 0.96),
-                TextAlign::Left,
-                crisp,
-            );
-            rx += m.clk_w + 8.0 * s;
-        }
-        if let Some(ref wtxt) = m.weather_str {
-            let w_col = match self.weather.kind {
-                WeatherKind::Clear => Rgba::u8(250, 204, 21, 0.96),
-                WeatherKind::Rain | WeatherKind::Storm => Rgba::u8(96, 165, 250, 0.96),
-                WeatherKind::Snow => Rgba::u8(186, 230, 253, 0.96),
-                WeatherKind::Cloudy => Rgba::new(1.0, 1.0, 1.0, 0.88),
-            };
-            draw_weather_icon(r, rx + 6.5 * s, mid_y, s, self.weather.kind, w_col);
-            r.draw_text(
-                wtxt,
-                (rx + 16.0 * s).round(),
-                cy - 0.3 * s,
-                m.weather_txt_w + 4.0,
-                ch,
-                family,
-                12.0 * eff_fscale,
-                600,
-                Rgba::new(1.0, 1.0, 1.0, 0.92),
-                TextAlign::Left,
-                crisp,
-            );
-            rx += m.weather_w + 9.0 * s;
-        }
-        if let Some(ref bat) = m.bat_str {
-            draw_battery_icon(
-                r,
-                rx,
-                mid_y + 0.5 * s,
-                s,
-                self.stats.battery_percent,
-                self.stats.is_charging,
-            );
-            let bat_col = if self.stats.is_charging {
-                Rgba::u8(52, 211, 153, 0.96)
-            } else if self.stats.battery_percent <= 20 {
-                Rgba::u8(248, 113, 113, 0.96)
-            } else {
-                Rgba::new(1.0, 1.0, 1.0, 0.90)
-            };
-            r.draw_text(
-                bat,
-                (rx + 24.5 * s).round(),
-                cy - 0.5 * s,
-                m.bat_txt_w + 4.0,
-                ch,
-                family,
-                12.0 * eff_fscale,
-                600,
-                bat_col,
-                TextAlign::Left,
-                crisp,
-            );
-            rx += m.bat_w + 9.0 * s;
-        }
-        if let Some(ref sys) = m.sys_str {
-            let ram_col = if self.stats.ram_percent >= 85 {
-                Rgba::u8(248, 113, 113, 0.98)
-            } else if self.stats.ram_percent >= 70 {
-                Rgba::u8(251, 191, 36, 0.96)
-            } else {
-                Rgba::new(1.0, 1.0, 1.0, 0.86)
-            };
-            if m.sys_is_ram_icon {
-                draw_ram_icon(r, rx + 6.0 * s, mid_y, s, ram_col);
+        let mut cal_hit: Option<RectF> = None;
+        {
+            let m = &self.idle_metrics;
+            if let Some(ref clk) = m.clk_str {
                 r.draw_text(
-                    sys,
-                    (rx + 15.0 * s).round(),
-                    cy,
-                    m.sys_w - 13.0 * s + 4.0,
-                    ch,
-                    family,
-                    11.5 * eff_fscale,
-                    600,
-                    ram_col,
-                    TextAlign::Left,
-                    crisp,
-                );
-            } else {
-                r.draw_text(
-                    sys,
+                    clk,
                     rx,
                     cy,
-                    m.sys_w + 4.0,
+                    m.clk_w + 4.0,
                     ch,
                     family,
-                    11.5 * eff_fscale,
+                    13.0 * eff_fscale,
                     600,
-                    ram_col,
+                    Rgba::new(1.0, 1.0, 1.0, 0.96),
                     TextAlign::Left,
                     crisp,
                 );
+                let hit_w = m.clk_w + if m.dday_w > 0.0 { 6.0 * s + m.dday_w } else { 0.0 };
+                cal_hit = Some(RectF {
+                    x: rx,
+                    y: cy,
+                    w: hit_w,
+                    h: ch,
+                });
+                rx += m.clk_w + if m.dday_w > 0.0 { 6.0 * s } else { 8.0 * s };
             }
-            rx += m.sys_w + 8.0 * s;
+            if let Some(ref dd) = m.dday_str {
+                let bh = 16.5 * s;
+                let by = mid_y - bh * 0.5;
+                r.fill_rounded_rect(rx, by, m.dday_w, bh, bh * 0.5, accent.with_alpha(0.24));
+                r.draw_rounded_rect(rx, by, m.dday_w, bh, bh * 0.5, 1.0, accent.with_alpha(0.75));
+                r.draw_text(
+                    dd,
+                    rx,
+                    by,
+                    m.dday_w,
+                    bh,
+                    family,
+                    10.0 * eff_fscale,
+                    700,
+                    accent,
+                    TextAlign::Center,
+                    crisp,
+                );
+                if cal_hit.is_none() {
+                    cal_hit = Some(RectF {
+                        x: rx,
+                        y: cy,
+                        w: m.dday_w,
+                        h: ch,
+                    });
+                }
+                rx += m.dday_w + 8.0 * s;
+            }
+            if let Some(ref wtxt) = m.weather_str {
+                let w_col = match self.weather.kind {
+                    WeatherKind::Clear => Rgba::u8(250, 204, 21, 0.96),
+                    WeatherKind::Rain | WeatherKind::Storm => Rgba::u8(96, 165, 250, 0.96),
+                    WeatherKind::Snow => Rgba::u8(186, 230, 253, 0.96),
+                    WeatherKind::Cloudy => Rgba::new(1.0, 1.0, 1.0, 0.88),
+                };
+                draw_weather_icon(r, rx + 6.5 * s, mid_y, s, self.weather.kind, w_col);
+                r.draw_text(
+                    wtxt,
+                    (rx + 16.0 * s).round(),
+                    cy - 0.3 * s,
+                    m.weather_txt_w + 4.0,
+                    ch,
+                    family,
+                    12.0 * eff_fscale,
+                    600,
+                    Rgba::new(1.0, 1.0, 1.0, 0.92),
+                    TextAlign::Left,
+                    crisp,
+                );
+                rx += m.weather_w + 9.0 * s;
+            }
+            if let Some(ref bat) = m.bat_str {
+                draw_battery_icon(
+                    r,
+                    rx,
+                    mid_y + 0.5 * s,
+                    s,
+                    self.stats.battery_percent,
+                    self.stats.is_charging,
+                );
+                let bat_col = if self.stats.is_charging {
+                    Rgba::u8(52, 211, 153, 0.96)
+                } else if self.stats.battery_percent <= 20 {
+                    Rgba::u8(248, 113, 113, 0.96)
+                } else {
+                    Rgba::new(1.0, 1.0, 1.0, 0.90)
+                };
+                r.draw_text(
+                    bat,
+                    (rx + 24.5 * s).round(),
+                    cy - 0.5 * s,
+                    m.bat_txt_w + 4.0,
+                    ch,
+                    family,
+                    12.0 * eff_fscale,
+                    600,
+                    bat_col,
+                    TextAlign::Left,
+                    crisp,
+                );
+                rx += m.bat_w + 9.0 * s;
+            }
+            if let Some(ref sys) = m.sys_str {
+                let ram_col = if self.stats.ram_percent >= 85 {
+                    Rgba::u8(248, 113, 113, 0.98)
+                } else if self.stats.ram_percent >= 70 {
+                    Rgba::u8(251, 191, 36, 0.96)
+                } else {
+                    Rgba::new(1.0, 1.0, 1.0, 0.86)
+                };
+                if m.sys_is_ram_icon {
+                    draw_ram_icon(r, rx + 6.0 * s, mid_y, s, ram_col);
+                    r.draw_text(
+                        sys,
+                        (rx + 15.0 * s).round(),
+                        cy,
+                        m.sys_w - 13.0 * s + 4.0,
+                        ch,
+                        family,
+                        11.5 * eff_fscale,
+                        600,
+                        ram_col,
+                        TextAlign::Left,
+                        crisp,
+                    );
+                } else {
+                    r.draw_text(
+                        sys,
+                        rx,
+                        cy,
+                        m.sys_w + 4.0,
+                        ch,
+                        family,
+                        11.5 * eff_fscale,
+                        600,
+                        ram_col,
+                        TextAlign::Left,
+                        crisp,
+                    );
+                }
+                rx += m.sys_w + 8.0 * s;
+            }
+            if let Some(ref net) = m.net_str {
+                r.draw_text(
+                    net,
+                    rx,
+                    cy,
+                    m.net_w + 4.0,
+                    ch,
+                    family,
+                    11.2 * eff_fscale,
+                    700,
+                    Rgba::u8(52, 211, 153, 0.96),
+                    TextAlign::Left,
+                    crisp,
+                );
+                rx += m.net_w + 8.0 * s;
+            }
+            if let Some(ref fps) = m.fps_str {
+                r.draw_text(
+                    fps,
+                    rx,
+                    cy,
+                    m.fps_w + 4.0,
+                    ch,
+                    family,
+                    11.5 * eff_fscale,
+                    700,
+                    accent,
+                    TextAlign::Left,
+                    crisp,
+                );
+                rx += m.fps_w + 8.0 * s;
+            }
+            if has_priv && m.priv_w > 0.0 {
+                let mut dx = rx + 4.0 * s;
+                if self.caffeine_active {
+                    r.fill_circle(dx, mid_y, 5.0 * s, Rgba::u8(251, 191, 36, 0.28));
+                    r.fill_circle(dx, mid_y, 3.0 * s, Rgba::u8(251, 191, 36, 1.0));
+                    dx += 12.0 * s;
+                }
+                if self.config.show_privacy_dots && self.stats.camera_active {
+                    r.fill_circle(dx, mid_y, 5.2 * s, Rgba::u8(34, 197, 94, 0.28));
+                    r.fill_circle(dx, mid_y, 3.1 * s, Rgba::u8(34, 197, 94, 1.0));
+                    dx += 12.0 * s;
+                }
+                if self.config.show_privacy_dots && self.stats.mic_active {
+                    r.fill_circle(dx, mid_y, 5.2 * s, Rgba::u8(251, 146, 60, 0.28));
+                    r.fill_circle(dx, mid_y, 3.1 * s, Rgba::u8(251, 146, 60, 1.0));
+                }
+            }
         }
-        if let Some(ref fps) = m.fps_str {
-            r.draw_text(
-                fps,
-                rx,
-                cy,
-                m.fps_w + 4.0,
-                ch,
-                family,
-                11.5 * eff_fscale,
-                700,
-                accent,
-                TextAlign::Left,
-                crisp,
-            );
-            rx += m.fps_w + 8.0 * s;
-        }
-        if has_priv && m.priv_w > 0.0 {
-            let mut dx = rx + 4.0 * s;
-            if self.caffeine_active {
-                r.fill_circle(dx, mid_y, 5.0 * s, Rgba::u8(251, 191, 36, 0.28));
-                r.fill_circle(dx, mid_y, 3.0 * s, Rgba::u8(251, 191, 36, 1.0));
-                dx += 12.0 * s;
-            }
-            if self.config.show_privacy_dots && self.stats.camera_active {
-                r.fill_circle(dx, mid_y, 5.2 * s, Rgba::u8(34, 197, 94, 0.28));
-                r.fill_circle(dx, mid_y, 3.1 * s, Rgba::u8(34, 197, 94, 1.0));
-                dx += 12.0 * s;
-            }
-            if self.config.show_privacy_dots && self.stats.mic_active {
-                r.fill_circle(dx, mid_y, 5.2 * s, Rgba::u8(251, 146, 60, 0.28));
-                r.fill_circle(dx, mid_y, 3.1 * s, Rgba::u8(251, 146, 60, 1.0));
+        if let Some(hr) = cal_hit {
+            if self.config.show_dday_badge {
+                self.widgets.push(HitItem {
+                    rect: hr,
+                    action: WidgetAction::OpenCalendarDrawer,
+                });
             }
         }
     }
@@ -3549,10 +4312,12 @@ impl UiState {
             && (self.stats.camera_active || self.stats.mic_active))
             || self.caffeine_active;
         let has_weather = self.config.show_weather && self.weather.ready;
+        let has_net = self.config.show_net_speed && self.stats.net_down_kbps >= 20;
         let has_right = self.config.show_clock
             || has_weather
             || has_bat
             || (self.config.show_sys_stats && self.stats.ram_percent > 0)
+            || has_net
             || self.config.show_fps_overlay
             || has_priv;
 
@@ -4287,42 +5052,87 @@ impl UiState {
             action: WidgetAction::OpenNotif,
         });
 
-        // Brand badge squircle on left
+        // Lazily decode real Windows publisher logo (from AppInfo.DisplayInfo.GetLogo()) once per banner
+        if let Some(bytes) = self.active_notif.as_mut().and_then(|n| n.icon_bytes.take()) {
+            self.notif_icon = r.decode_art(&bytes);
+        }
+
+        // Brand badge squircle on left:
+        // 1. Real installed publisher app logo from Windows (`GetLogo()`), if available
+        // 2. Dedicated Direct2D vector icon for Quanamic internal HUDs (AirClip, OCR, Audio, Power, Timer)
+        // 3. Minimalist Bell vector for generic notifications, or brand monogram for browser-tab fallback
         let icon_sz = 42.0;
         let ix = cx + 14.0;
         let iy = cy + (ch - icon_sz) * 0.5;
-        r.fill_rounded_rect(ix, iy, icon_sz, icon_sz, 13.0, brand_col.with_alpha(0.92));
-        r.draw_rounded_rect(
-            ix,
-            iy,
-            icon_sz,
-            icon_sz,
-            13.0,
-            1.0,
-            Rgba::new(1.0, 1.0, 1.0, 0.30),
-        );
-        let badge_txt_col = if notif.accent_hex == "#E2E8F0" {
-            Rgba::u8(15, 23, 42, 0.96)
+        if let Some(ref icon_art) = self.notif_icon {
+            r.draw_art_cover(icon_art, ix, iy, icon_sz, icon_sz, 13.0);
+            r.draw_rounded_rect(
+                ix,
+                iy,
+                icon_sz,
+                icon_sz,
+                13.0,
+                1.0,
+                Rgba::new(1.0, 1.0, 1.0, 0.28),
+            );
         } else {
-            Rgba::new(1.0, 1.0, 1.0, 0.98)
-        };
-        r.draw_text(
-            notif.badge_text,
-            ix,
-            iy,
-            icon_sz,
-            icon_sz,
-            family,
-            if notif.badge_text.len() > 1 {
-                13.5 * fscale
+            r.fill_rounded_rect(ix, iy, icon_sz, icon_sz, 13.0, brand_col.with_alpha(0.92));
+            r.draw_rounded_rect(
+                ix,
+                iy,
+                icon_sz,
+                icon_sz,
+                13.0,
+                1.0,
+                Rgba::new(1.0, 1.0, 1.0, 0.30),
+            );
+            let badge_txt_col = if notif.accent_hex == "#E2E8F0" {
+                Rgba::u8(15, 23, 42, 0.96)
             } else {
-                17.0 * fscale
-            },
-            700,
-            badge_txt_col,
-            TextAlign::Center,
-            crisp,
-        );
+                Rgba::new(1.0, 1.0, 1.0, 0.98)
+            };
+            let icx = ix + icon_sz * 0.5;
+            let icy = iy + icon_sz * 0.5;
+            let app_lo = notif.app_name.to_ascii_lowercase();
+            let title_lo = notif.title.to_ascii_lowercase();
+            if app_lo.contains("airclip") || app_lo.contains("handoff") || app_lo.contains("接力") {
+                draw_airclip_icon(r, icx, icy, badge_txt_col);
+            } else if app_lo.contains("qr") {
+                draw_qr_icon(r, icx, icy, badge_txt_col);
+            } else if app_lo.contains("dns") || app_lo.contains("ping") || app_lo.contains("net") {
+                draw_net_pulse_icon(r, icx, icy, badge_txt_col);
+            } else if app_lo.contains("ocr") {
+                draw_ocr_icon(r, icx, icy, badge_txt_col);
+            } else if app_lo.contains("audio") || title_lo.contains("tai nghe") || title_lo.contains("headphone") || title_lo.contains("speaker") || title_lo.contains("audio") {
+                draw_headphone_icon(r, icx, icy, badge_txt_col);
+            } else if title_lo.contains("sạc") || title_lo.contains("pin") || title_lo.contains("charg") || title_lo.contains("battery") || title_lo.contains("电") {
+                draw_boost_icon(r, icx, icy, badge_txt_col);
+            } else if title_lo.contains("timer") || title_lo.contains("pomodoro") || title_lo.contains("hết giờ") || title_lo.contains("计时") {
+                draw_timer_icon(r, icx, icy, badge_txt_col);
+            } else if title_lo.contains("caffeine") {
+                draw_caffeine_icon(r, icx, icy, badge_txt_col);
+            } else if notif.badge_text == "Q" || notif.badge_text == "N" || notif.badge_text.is_empty() {
+                draw_bell_icon(r, icx, icy, badge_txt_col);
+            } else {
+                r.draw_text(
+                    notif.badge_text,
+                    ix,
+                    iy,
+                    icon_sz,
+                    icon_sz,
+                    family,
+                    if notif.badge_text.len() > 1 {
+                        13.5 * fscale
+                    } else {
+                        17.0 * fscale
+                    },
+                    700,
+                    badge_txt_col,
+                    TextAlign::Center,
+                    crisp,
+                );
+            }
+        }
 
         let tx = ix + icon_sz + 12.0;
         let tw = (cw - (tx - cx) - 38.0).max(80.0);
@@ -4423,12 +5233,163 @@ impl UiState {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn render_color_picker_loupe(
+        &self,
+        r: &mut NativeRenderer,
+        box_r: RectF,
+        accent: Rgba,
+        family: &str,
+        fscale: f32,
+        crisp: bool,
+        lang: Lang,
+        tr: &i18n::Strings,
+    ) {
+        r.fill_rounded_rect(
+            box_r.x,
+            box_r.y,
+            box_r.w,
+            box_r.h,
+            10.0,
+            Rgba::u8(8, 12, 22, 0.54),
+        );
+        r.draw_rounded_rect(
+            box_r.x,
+            box_r.y,
+            box_r.w,
+            box_r.h,
+            10.0,
+            1.0,
+            accent.with_alpha(0.55),
+        );
+        // 9x9 Magnified Pixel Loupe (54x54 DIP) — always drawn in raw true RGB!
+        let lx = box_r.x + 7.0;
+        let ly = box_r.y + 8.0;
+        let cell = 6.0;
+        if let Some(ref sample) = self.color_sample {
+            let prev = r.set_light_adapt(0);
+            for gy in 0..9 {
+                for gx in 0..9 {
+                    let px = sample.grid[gy * 9 + gx];
+                    let pr = ((px >> 16) & 0xFF) as u8;
+                    let pg = ((px >> 8) & 0xFF) as u8;
+                    let pb = (px & 0xFF) as u8;
+                    r.fill_rounded_rect(
+                        lx + gx as f32 * cell,
+                        ly + gy as f32 * cell,
+                        cell,
+                        cell,
+                        0.0,
+                        Rgba::u8(pr, pg, pb, 1.0),
+                    );
+                }
+            }
+            r.draw_rounded_rect(
+                lx + 4.0 * cell,
+                ly + 4.0 * cell,
+                cell,
+                cell,
+                1.0,
+                1.2,
+                Rgba::new(1.0, 1.0, 1.0, 0.95),
+            );
+            let sw_x = lx + 62.0;
+            r.fill_rounded_rect(
+                sw_x,
+                ly + 2.0,
+                22.0,
+                22.0,
+                6.0,
+                Rgba::u8(sample.r, sample.g, sample.b, 1.0),
+            );
+            r.draw_rounded_rect(
+                sw_x,
+                ly + 2.0,
+                22.0,
+                22.0,
+                6.0,
+                1.0,
+                Rgba::u8(148, 163, 184, 0.55),
+            );
+            r.set_light_adapt(prev);
+
+            r.draw_text(
+                &sample.hex,
+                sw_x + 28.0,
+                ly,
+                (box_r.w - 104.0).max(40.0),
+                15.0,
+                family,
+                12.0 * fscale,
+                700,
+                Rgba::new(1.0, 1.0, 1.0, 0.97),
+                TextAlign::Left,
+                crisp,
+            );
+            r.draw_text(
+                &sample.rgb,
+                sw_x + 28.0,
+                ly + 14.0,
+                (box_r.w - 104.0).max(40.0),
+                13.0,
+                family,
+                9.6 * fscale,
+                500,
+                Rgba::new(1.0, 1.0, 1.0, 0.68),
+                TextAlign::Left,
+                crisp,
+            );
+        }
+
+        let prog = self.color_pick_hold_progress.clamp(0.0, 1.0);
+        if prog > 0.01 {
+            let held_txt = i18n::color_pick_holding(lang, prog * 0.5);
+            r.draw_text(
+                &held_txt,
+                lx + 62.0,
+                ly + 30.0,
+                (box_r.w - 72.0).max(40.0),
+                15.0,
+                family,
+                9.4 * fscale,
+                700,
+                accent,
+                TextAlign::Left,
+                crisp,
+            );
+        } else {
+            r.draw_text(
+                tr.color_pick_hint,
+                lx + 62.0,
+                ly + 30.0,
+                (box_r.w - 72.0).max(40.0),
+                15.0,
+                family,
+                9.1 * fscale,
+                600,
+                accent.with_alpha(0.95),
+                TextAlign::Left,
+                crisp,
+            );
+        }
+        // 0.5-Second Left-Click Hold Visual Progress Bar
+        let bar_x = lx + 62.0;
+        let bar_y = ly + 48.0;
+        let bar_w = (box_r.w - 74.0).max(40.0);
+        r.fill_rounded_rect(bar_x, bar_y, bar_w, 5.0, 2.5, Rgba::new(1.0, 1.0, 1.0, 0.14));
+        if prog > 0.01 {
+            let prev = r.set_light_adapt(0);
+            r.fill_rounded_rect(bar_x, bar_y, (bar_w * prog).max(5.0), 5.0, 2.5, accent);
+            r.set_light_adapt(prev);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn render_now_playing(
         &mut self,
         r: &mut NativeRenderer,
-        cx: f32,
+        mut cx: f32,
         cy: f32,
-        cw: f32,
+        mut cw: f32,
         ch: f32,
         accent: Rgba,
         family: &str,
@@ -4436,53 +5397,208 @@ impl UiState {
         base_w: u16,
         crisp: bool,
     ) {
+        let style = self.ui_style();
+        let lang = Lang::from_code(&self.config.language);
+        let tr = i18n::tr(lang);
         let s = self.config.scale.clamp(0.85, 1.0);
-        let pad_x = 16.0 * s;
-        let pad_y = 14.0 * s;
-        let art_sz = (60.0 * s).round();
-        let art_x = cx + pad_x;
-        let art_y = cy + pad_y;
-        let art_r = 14.0 * s;
+        let scale_full = self.config.scale.clamp(0.85, 1.25);
+        let mut hover_tip: Option<(&str, RectF)> = None;
+        let mut hover_tip_owned: Option<(String, RectF)> = None;
 
-        let art_rect = RectF {
-            x: art_x,
-            y: art_y,
-            w: art_sz,
-            h: art_sz,
-        };
-        let art_hov = self.media.has_session && art_rect.contains(self.mouse_x, self.mouse_y);
-        if let Some(ref art) = self.art {
-            r.draw_art_cover(art, art_x, art_y, art_sz, art_sz, art_r);
-            r.draw_rounded_rect(
-                art_x,
-                art_y,
-                art_sz,
-                art_sz,
-                art_r,
-                if art_hov { 1.5 } else { 1.0 },
-                if art_hov {
-                    accent.with_alpha(0.75)
+        let active_is_hp = self
+            .audio_devices
+            .iter()
+            .find(|d| d.is_default)
+            .map(|d| d.is_headphone)
+            .unwrap_or(false);
+        let ram_high = self.stats.ram_percent >= 80;
+        let boost_active = self.cleaner.snapshot.boosting || ram_high;
+
+        // STYLE C (Aurora Velvet): Vertical Left Floating Icon Dock Rail (1-col or 2-col — ZERO hidden icons!)
+        if style == UiStyle::AuroraVelvet {
+            enum RailEntry<'t, 'a> {
+                Tool(u8, bool, &'t str, WidgetAction),
+                App(&'a QuickApp),
+            }
+            let mut entries: Vec<RailEntry<'_, '_>> = Vec::with_capacity(16);
+            if self.config.show_btn_caffeine {
+                entries.push(RailEntry::Tool(0, self.caffeine_active, tr.tip_caffeine, WidgetAction::ToggleCaffeine));
+            }
+            if self.config.show_btn_airclip {
+                entries.push(RailEntry::Tool(1, self.airclip_running, tr.tip_airclip, WidgetAction::ToggleAirClip));
+            }
+            if self.config.show_btn_ocr {
+                entries.push(RailEntry::Tool(
+                    2,
+                    self.ocr_stage > 0,
+                    tr.tip_ocr,
+                    if self.ocr_stage > 0 { WidgetAction::CancelScreenOcr } else { WidgetAction::StartScreenOcr },
+                ));
+            }
+            if self.config.show_btn_qr_scan {
+                entries.push(RailEntry::Tool(
+                    7,
+                    self.qr_scan_active,
+                    tr.tip_qr_scan,
+                    if self.qr_scan_active { WidgetAction::CancelScreenQrScan } else { WidgetAction::StartScreenQrScan },
+                ));
+            }
+            if self.config.show_btn_color_picker {
+                entries.push(RailEntry::Tool(
+                    3,
+                    self.color_picker_active,
+                    tr.tip_color_picker,
+                    if self.color_picker_active { WidgetAction::CancelColorPicker } else { WidgetAction::StartColorPicker },
+                ));
+            }
+            if self.config.show_btn_calendar {
+                entries.push(RailEntry::Tool(
+                    8,
+                    self.quick_launcher_open && self.drawer_tab == 4,
+                    tr.dday_badge_title,
+                    WidgetAction::OpenCalendarDrawer,
+                ));
+            }
+            if self.config.show_btn_quick_cmd {
+                entries.push(RailEntry::Tool(
+                    9,
+                    self.quick_cmd_open,
+                    tr.tip_quick_cmd,
+                    WidgetAction::ToggleQuickCommand,
+                ));
+            }
+            if self.config.show_btn_drawer {
+                entries.push(RailEntry::Tool(4, self.quick_launcher_open, tr.tip_drawer, WidgetAction::ToggleQuickLauncher));
+            }
+            if self.config.show_btn_boost {
+                entries.push(RailEntry::Tool(5, boost_active, tr.tip_boost, WidgetAction::PcBoost));
+            }
+            if self.config.show_btn_audio {
+                entries.push(RailEntry::Tool(6, self.audio_picker_open, tr.tip_audio, WidgetAction::ToggleAudioPicker));
+            }
+            for app in &self.config.quick_apps {
+                if app.show_on_bar {
+                    entries.push(RailEntry::App(app));
+                }
+            }
+
+            let two_col = entries.len() > 6;
+            let rail_x = cx + 8.0;
+            let rail_y = cy + 10.0;
+            let rail_w = if two_col { 58.0 } else { 34.0 };
+            let rail_h = (ch - 20.0).max(120.0);
+            r.fill_rounded_rect(rail_x, rail_y, rail_w, rail_h, 17.0, Rgba::u8(15, 11, 24, 0.62));
+            r.draw_rounded_rect(rail_x, rail_y, rail_w, rail_h, 17.0, 1.0, Rgba::u8(244, 114, 182, 0.20));
+
+            let gear_r = RectF {
+                x: rail_x + (rail_w - 26.0) * 0.5,
+                y: rail_y + rail_h - 29.0,
+                w: 26.0,
+                h: 26.0,
+            };
+            let ghov = gear_r.contains(self.mouse_x, self.mouse_y);
+            if ghov {
+                hover_tip = Some((tr.tip_studio, gear_r));
+                r.fill_circle(gear_r.x + 13.0, gear_r.y + 13.0, 12.0, Rgba::new(1.0, 1.0, 1.0, 0.12));
+            }
+            draw_gear_icon(r, gear_r.x + 13.0, gear_r.y + 13.0, Rgba::u8(233, 213, 255, 0.88));
+            self.widgets.push(HitItem { rect: gear_r, action: WidgetAction::OpenStudio });
+
+            let rows = if two_col { (entries.len() + 1) / 2 } else { entries.len() };
+            let avail_rail = (gear_r.y - (rail_y + 5.0)).max(24.0);
+            let step = if rows == 0 {
+                24.0
+            } else {
+                (avail_rail / rows as f32).clamp(16.0, 26.0)
+            };
+            let mut pending_hits: Vec<HitItem> = Vec::with_capacity(entries.len());
+            for (i, entry) in entries.into_iter().enumerate() {
+                let (col_i, row_i) = if two_col { (i % 2, i / 2) } else { (0, i) };
+                let bx = if two_col {
+                    rail_x + 3.0 + col_i as f32 * 26.0
                 } else {
-                    Rgba::new(1.0, 1.0, 1.0, 0.28)
-                },
-            );
-        } else {
-            r.draw_glass_pill_btn(art_x, art_y, art_sz, art_sz, art_r, art_hov, false, accent);
-            draw_music_icon(r, art_x + art_sz * 0.5, art_y + art_sz * 0.5, 13.0 * s, accent);
-        }
-        if self.media.has_session {
-            self.widgets.push(HitItem {
-                rect: art_rect,
-                action: WidgetAction::ActivateMediaSource,
-            });
+                    rail_x + 4.0
+                };
+                let by = rail_y + 4.0 + row_i as f32 * step;
+                let br = RectF { x: bx, y: by, w: 26.0, h: step.min(25.0) };
+                let hov = br.contains(self.mouse_x, self.mouse_y);
+                let bcx = br.x + 13.0;
+                let bcy = br.y + br.h * 0.5;
+                match entry {
+                    RailEntry::Tool(kind, act, tip, action) => {
+                        if hov {
+                            hover_tip = Some((tip, br));
+                        }
+                        if act {
+                            r.fill_circle(bcx, bcy, 10.8, accent.with_alpha(0.26));
+                            r.draw_circle(bcx, bcy, 10.8, 1.1, accent.with_alpha(0.85));
+                        } else if hov {
+                            r.fill_circle(bcx, bcy, 10.5, Rgba::new(1.0, 1.0, 1.0, 0.12));
+                        }
+                        let ic_col = if act {
+                            Rgba::u8(253, 164, 175, 1.0)
+                        } else {
+                            Rgba::u8(243, 232, 255, 0.86)
+                        };
+                        match kind {
+                            0 => draw_caffeine_icon(r, bcx, bcy, ic_col),
+                            1 => draw_airclip_icon(r, bcx, bcy, ic_col),
+                            2 => draw_ocr_icon(r, bcx, bcy, ic_col),
+                            3 => draw_eyedropper_icon(r, bcx, bcy, ic_col),
+                            4 => {
+                                draw_apps_icon(r, bcx, bcy, ic_col);
+                                if !self.shelf.items.is_empty() {
+                                    r.fill_circle(bcx + 7.5, bcy - 7.5, 2.5, accent);
+                                }
+                            }
+                            5 => draw_boost_icon(r, bcx, bcy, ic_col),
+                            7 => draw_qr_icon(r, bcx, bcy, ic_col),
+                            8 => draw_calendar_icon(r, bcx, bcy, ic_col),
+                            9 => draw_command_icon(r, bcx, bcy, ic_col),
+                            _ => {
+                                if active_is_hp {
+                                    draw_headphone_icon(r, bcx, bcy, ic_col);
+                                } else {
+                                    draw_speaker_output_icon(r, bcx, bcy, ic_col);
+                                }
+                            }
+                        }
+                        pending_hits.push(HitItem { rect: br, action });
+                    }
+                    RailEntry::App(app) => {
+                        if hov {
+                            hover_tip_owned = Some((app.name.clone(), br));
+                        }
+                        let app_col = Rgba::from_hex(&app.color, 1.0);
+                        let sq = 18.0f32;
+                        let sx = (bcx - sq * 0.5).round();
+                        let sy = (bcy - sq * 0.5).round();
+                        if hov {
+                            r.fill_rounded_rect(sx - 2.0, sy - 2.0, sq + 4.0, sq + 4.0, 6.5, app_col.with_alpha(0.26));
+                        }
+                        if let Some(Some(ref icon_art)) = self.app_icon_gpu.get(&app.target) {
+                            r.draw_art_cover(icon_art, sx, sy, sq, sq, 5.0);
+                        } else {
+                            r.fill_rounded_rect(sx, sy, sq, sq, 5.0, app_col.with_alpha(0.24));
+                            r.draw_rounded_rect(sx, sy, sq, sq, 5.0, 1.0, app_col.with_alpha(0.72));
+                            draw_quick_item_icon(r, &app.icon, bcx, bcy, app_col);
+                        }
+                        pending_hits.push(HitItem {
+                            rect: br,
+                            action: WidgetAction::LaunchQuickApp(app.target.clone()),
+                        });
+                    }
+                }
+            }
+            self.widgets.extend(pending_hits);
+
+            let rail_advance = if two_col { 68.0 } else { 44.0 };
+            cx += rail_advance;
+            cw -= rail_advance;
         }
 
-        // Metadata column
-        let meta_x = art_x + art_sz + 13.0;
-        let meta_w = (cw - pad_x * 2.0 - art_sz - 13.0).max(120.0);
-
-        let tr = i18n::tr(Lang::from_code(&self.config.language));
-        // Centered Liquid Glass source badge (no more off-center left-aligned text!)
+        let pad_x = 12.0 * s;
+        let pad_y = 11.0 * s;
         let source_txt = if self.media.has_session {
             if self.media.app_name.is_empty() {
                 tr.source_media.to_string()
@@ -4492,558 +5608,27 @@ impl UiState {
         } else {
             tr.source_fallback.to_string()
         };
-        let badge_txt_w = r
-            .measure_text_width(&source_txt, family, 10.0 * fscale, 700)
-            .ceil();
-        let badge_w = (badge_txt_w + 18.0).clamp(48.0, 156.0);
-        let badge_h = 19.0;
-        let badge_rect = RectF {
-            x: meta_x,
-            y: art_y,
-            w: badge_w,
-            h: badge_h,
-        };
-        let badge_hov = self.media.has_session && badge_rect.contains(self.mouse_x, self.mouse_y);
-        r.draw_glass_pill_btn(
-            meta_x,
-            art_y,
-            badge_w,
-            badge_h,
-            badge_h * 0.5,
-            badge_hov,
-            false,
-            accent,
-        );
-        r.draw_text(
-            &source_txt,
-            meta_x,
-            art_y,
-            badge_w,
-            badge_h,
-            family,
-            10.0 * fscale,
-            700,
-            accent,
-            TextAlign::Center,
-            crisp,
-        );
-        if self.media.has_session {
-            self.widgets.push(HitItem {
-                rect: badge_rect,
-                action: WidgetAction::ActivateMediaSource,
-            });
-        }
-
-        if self.media.session_count > 1 {
-            let sw_txt = format!("{}/{}", self.media.session_index + 1, self.media.session_count);
-            let sw_rect = RectF {
-                x: meta_x + badge_w + 6.0,
-                y: art_y,
-                w: 34.0,
-                h: badge_h,
-            };
-            let hov = sw_rect.contains(self.mouse_x, self.mouse_y);
-            r.draw_glass_pill_btn(
-                sw_rect.x,
-                sw_rect.y,
-                sw_rect.w,
-                sw_rect.h,
-                badge_h * 0.5,
-                hov,
-                false,
-                accent,
-            );
-            r.draw_text(
-                &sw_txt,
-                sw_rect.x,
-                sw_rect.y,
-                sw_rect.w,
-                sw_rect.h,
-                family,
-                10.0 * fscale,
-                600,
-                Rgba::new(1.0, 1.0, 1.0, 0.94),
-                TextAlign::Center,
-                crisp,
-            );
-            self.widgets.push(HitItem {
-                rect: sw_rect,
-                action: WidgetAction::MediaSwitch,
-            });
-        }
-
-        // Liquid Glass top-right action cluster (Caffeine, AirClip QR, Drawer, PC Boost, Audio, Settings)
-        let btn_s = 26.0;
-        let btn_step = 30.0;
-        let gear_rect = RectF {
-            x: cx + cw - pad_x - btn_s,
-            y: art_y - 2.0,
-            w: btn_s,
-            h: btn_s,
-        };
-        let out_rect = RectF {
-            x: gear_rect.x - btn_step,
-            y: art_y - 2.0,
-            w: btn_s,
-            h: btn_s,
-        };
-        let boost_rect = RectF {
-            x: out_rect.x - btn_step,
-            y: art_y - 2.0,
-            w: btn_s,
-            h: btn_s,
-        };
-        let apps_rect = RectF {
-            x: boost_rect.x - btn_step,
-            y: art_y - 2.0,
-            w: btn_s,
-            h: btn_s,
-        };
-        let air_rect = RectF {
-            x: apps_rect.x - btn_step,
-            y: art_y - 2.0,
-            w: btn_s,
-            h: btn_s,
-        };
-        let caf_rect = RectF {
-            x: air_rect.x - btn_step,
-            y: art_y - 2.0,
-            w: btn_s,
-            h: btn_s,
-        };
-        let mut hover_tip: Option<(&str, RectF)> = None;
-        let caf_hov = caf_rect.contains(self.mouse_x, self.mouse_y);
-        if caf_hov {
-            hover_tip = Some((tr.tip_caffeine, caf_rect));
-        }
-        let caf_amber = Rgba::u8(251, 191, 36, 1.0);
-        r.draw_glass_circle_btn(
-            caf_rect.x + btn_s * 0.5,
-            caf_rect.y + btn_s * 0.5,
-            btn_s * 0.5,
-            caf_hov,
-            self.caffeine_active,
-            false,
-            caf_amber,
-        );
-        draw_caffeine_icon(
-            r,
-            caf_rect.x + btn_s * 0.5,
-            caf_rect.y + btn_s * 0.5,
-            if self.caffeine_active {
-                caf_amber
-            } else {
-                Rgba::new(1.0, 1.0, 1.0, 0.92)
-            },
-        );
-        self.widgets.push(HitItem {
-            rect: caf_rect,
-            action: WidgetAction::ToggleCaffeine,
-        });
-        let air_hov = air_rect.contains(self.mouse_x, self.mouse_y);
-        if air_hov {
-            hover_tip = Some((tr.tip_airclip, air_rect));
-        }
-        let air_green = Rgba::u8(52, 211, 153, 1.0);
-        r.draw_glass_circle_btn(
-            air_rect.x + btn_s * 0.5,
-            air_rect.y + btn_s * 0.5,
-            btn_s * 0.5,
-            air_hov,
-            self.airclip_running,
-            false,
-            air_green,
-        );
-        draw_airclip_icon(
-            r,
-            air_rect.x + btn_s * 0.5,
-            air_rect.y + btn_s * 0.5,
-            if self.airclip_running {
-                air_green
-            } else {
-                Rgba::new(1.0, 1.0, 1.0, 0.92)
-            },
-        );
-        self.widgets.push(HitItem {
-            rect: air_rect,
-            action: WidgetAction::ToggleAirClip,
-        });
-        let apps_hov = apps_rect.contains(self.mouse_x, self.mouse_y);
-        if apps_hov {
-            hover_tip = Some((tr.tip_drawer, apps_rect));
-        }
-        r.draw_glass_circle_btn(
-            apps_rect.x + 13.5,
-            apps_rect.y + 13.5,
-            13.5,
-            apps_hov,
-            self.quick_launcher_open,
-            false,
-            accent,
-        );
-        let apps_icon_col = if self.quick_launcher_open {
-            accent
-        } else {
-            Rgba::new(1.0, 1.0, 1.0, 0.94)
-        };
-        draw_apps_icon(r, apps_rect.x + 13.5, apps_rect.y + 13.5, apps_icon_col);
-        if !self.shelf.items.is_empty() {
-            r.fill_circle(apps_rect.x + 22.0, apps_rect.y + 5.0, 3.0, accent);
-        }
-        self.widgets.push(HitItem {
-            rect: apps_rect,
-            action: WidgetAction::ToggleQuickLauncher,
-        });
-        let boost_hov = boost_rect.contains(self.mouse_x, self.mouse_y);
-        if boost_hov {
-            hover_tip = Some((tr.tip_boost, boost_rect));
-        }
-        let ram_high = self.stats.ram_percent >= 80;
-        let boost_active = self.cleaner.snapshot.boosting || ram_high;
-        r.draw_glass_circle_btn(
-            boost_rect.x + 13.5,
-            boost_rect.y + 13.5,
-            13.5,
-            boost_hov,
-            boost_active,
-            false,
-            if self.stats.ram_percent >= 85 {
-                Rgba::u8(248, 113, 113, 1.0)
-            } else {
-                accent
-            },
-        );
-        let boost_icon_col = if self.stats.ram_percent >= 85 {
-            Rgba::u8(254, 202, 202, 1.0)
-        } else if boost_active {
-            accent
-        } else {
-            Rgba::new(1.0, 1.0, 1.0, 0.94)
-        };
-        draw_boost_icon(r, boost_rect.x + 13.5, boost_rect.y + 13.5, boost_icon_col);
-        self.widgets.push(HitItem {
-            rect: boost_rect,
-            action: WidgetAction::PcBoost,
-        });
-        let out_hov = out_rect.contains(self.mouse_x, self.mouse_y);
-        if out_hov {
-            hover_tip = Some((tr.tip_audio, out_rect));
-        }
-        let active_is_hp = self
-            .audio_devices
-            .iter()
-            .find(|d| d.is_default)
-            .map(|d| d.is_headphone)
-            .unwrap_or(false);
-        r.draw_glass_circle_btn(
-            out_rect.x + 13.5,
-            out_rect.y + 13.5,
-            13.5,
-            out_hov,
-            self.audio_picker_open,
-            false,
-            accent,
-        );
-        let out_icon_col = if self.audio_picker_open {
-            accent
-        } else {
-            Rgba::new(1.0, 1.0, 1.0, 0.94)
-        };
-        if active_is_hp {
-            draw_headphone_icon(r, out_rect.x + 13.5, out_rect.y + 13.5, out_icon_col);
-        } else {
-            draw_speaker_output_icon(r, out_rect.x + 13.5, out_rect.y + 13.5, out_icon_col);
-        }
-        self.widgets.push(HitItem {
-            rect: out_rect,
-            action: WidgetAction::ToggleAudioPicker,
-        });
-
-        let gear_hov = gear_rect.contains(self.mouse_x, self.mouse_y);
-        if gear_hov {
-            hover_tip = Some((tr.tip_studio, gear_rect));
-        }
-        r.draw_glass_circle_btn(
-            gear_rect.x + 13.5,
-            gear_rect.y + 13.5,
-            13.5,
-            gear_hov,
-            false,
-            false,
-            accent,
-        );
-        draw_gear_icon(
-            r,
-            gear_rect.x + 13.5,
-            gear_rect.y + 13.5,
-            Rgba::new(1.0, 1.0, 1.0, 0.94),
-        );
-        self.widgets.push(HitItem {
-            rect: gear_rect,
-            action: WidgetAction::OpenStudio,
-        });
-
-        let title = if self.media.has_session {
+        let title_str = if self.media.has_session {
             if self.media.title.is_empty() {
-                tr.now_playing
+                tr.now_playing.to_string()
             } else {
-                &self.media.title
+                self.media.title.clone()
             }
         } else {
-            tr.ready_title
+            tr.ready_title.to_string()
         };
-        let artist = if self.media.has_session {
+        let artist_str = if self.media.has_session {
             if !self.media.artist.is_empty() {
-                self.media.artist.as_str()
+                self.media.artist.clone()
             } else if !self.media.album.is_empty() {
-                self.media.album.as_str()
+                self.media.album.clone()
             } else {
-                tr.playing_windows
+                tr.playing_windows.to_string()
             }
         } else {
-            tr.ready_sub
+            tr.ready_sub.to_string()
         };
 
-        // Ping-pong horizontal marquee for long song titles & artists so NOTHING EVER gets truncated with "..."!
-        let title_avail_w = (meta_w - 64.0).max(80.0);
-        let title_sz = 14.2 * fscale;
-        let title_w = r.measure_text_width(title, family, title_sz, 700).ceil();
-        let title_overflow = (title_w - title_avail_w + 8.0).max(0.0);
-        r.push_rect_clip(meta_x, art_y + 21.0, title_avail_w, 23.0);
-        if title_overflow > 0.5 {
-            let off = ping_pong_offset(self.title_marquee_secs, title_overflow, 26.0 * s);
-            r.draw_text(
-                title,
-                meta_x - off,
-                art_y + 22.0,
-                title_w + 24.0,
-                21.0,
-                family,
-                title_sz,
-                700,
-                Rgba::new(1.0, 1.0, 1.0, 0.98),
-                TextAlign::Left,
-                crisp,
-            );
-        } else {
-            r.draw_text(
-                title,
-                meta_x,
-                art_y + 22.0,
-                title_avail_w.max(title_w + 20.0),
-                21.0,
-                family,
-                title_sz,
-                700,
-                Rgba::new(1.0, 1.0, 1.0, 0.98),
-                TextAlign::Left,
-                crisp,
-            );
-        }
-        r.pop_rect_clip();
-
-        let artist_sz = 11.8 * fscale;
-        let artist_w = r.measure_text_width(artist, family, artist_sz, base_w).ceil();
-        let artist_overflow = (artist_w - meta_w + 8.0).max(0.0);
-        r.push_rect_clip(meta_x, art_y + 42.0, meta_w, 19.0);
-        if artist_overflow > 0.5 {
-            let off = ping_pong_offset(self.title_marquee_secs, artist_overflow, 24.0 * s);
-            r.draw_text(
-                artist,
-                meta_x - off,
-                art_y + 43.0,
-                artist_w + 24.0,
-                17.0,
-                family,
-                artist_sz,
-                base_w,
-                Rgba::new(1.0, 1.0, 1.0, 0.74),
-                TextAlign::Left,
-                crisp,
-            );
-        } else {
-            r.draw_text(
-                artist,
-                meta_x,
-                art_y + 43.0,
-                meta_w.max(artist_w + 20.0),
-                17.0,
-                family,
-                artist_sz,
-                base_w,
-                Rgba::new(1.0, 1.0, 1.0, 0.74),
-                TextAlign::Left,
-                crisp,
-            );
-        }
-        r.pop_rect_clip();
-        self.title_has_overflow = title_overflow > 0.5 || artist_overflow > 0.5;
-
-        // Tight, balanced vertical rhythm + optional centered 3-line Liquid Glass Live Lyrics stage!
-        let show_lyr = self.has_expanded_lyrics();
-        let lyrics_extra_h = if show_lyr { 92.0 * s } else { 0.0 };
-        if show_lyr {
-            let stage_x = cx + pad_x;
-            let stage_y = cy + 82.0 * s;
-            let stage_w = (cw - pad_x * 2.0).max(80.0);
-            let stage_h = 84.0 * s;
-            let panel_tint = self.art.as_ref().map(|a| a.tint).unwrap_or(accent);
-            r.draw_liquid_glass_panel(
-                stage_x,
-                stage_y,
-                stage_w,
-                stage_h,
-                15.0 * s,
-                panel_tint,
-                self.config.specular_intensity,
-            );
-
-            // Resolve (prev2, prev, current, next) non-empty lines around active playback position (ZERO heap allocs!)
-            let (prev2_txt, prev_txt, cur_txt, next_txt) = self.resolve_lyric_window();
-
-            let tx = stage_x + 12.0 * s;
-            let tw = (stage_w - 24.0 * s).max(40.0);
-            let cur_sz = 13.0 * fscale;
-            let sub_sz = 11.0 * fscale;
-            let prev_wraps = !prev_txt.is_empty()
-                && r.measure_text_width(prev_txt, family, sub_sz, 500) > tw + 1.0;
-            let cur_wraps =
-                !cur_txt.is_empty() && r.measure_text_width(cur_txt, family, cur_sz, 700) > tw + 1.0;
-            let next_wraps = !next_txt.is_empty()
-                && r.measure_text_width(next_txt, family, sub_sz, 500) > tw + 1.0;
-
-            let row_h = 16.5 * s;
-            let prev_h = if prev_wraps { 25.5 * s } else { row_h };
-            let active_h = if cur_wraps { 29.0 * s } else { 19.0 * s };
-            let next_h = if next_wraps { 25.5 * s } else { row_h };
-            let exp_gap = if prev_wraps || cur_wraps || next_wraps {
-                3.5 * s
-            } else {
-                5.5 * s
-            };
-            let total_h = prev_h + active_h + next_h + exp_gap * 2.0;
-            let top_y = stage_y + (stage_h - total_h) * 0.5;
-            let prev_y = top_y;
-            let active_y = prev_y + prev_h + exp_gap;
-            let next_y = active_y + active_h + exp_gap;
-            let t = self.lyric_anim.clamp(0.0, 1.0);
-            let ease = 1.0 - (1.0 - t).powi(3);
-            let shift = row_h * (1.0 - ease);
-
-            let lyr_align = self.lyric_text_align();
-            r.push_rect_clip(tx, stage_y + 2.0 * s, tw, (stage_h - 4.0 * s).max(1.0));
-            if !self.lyric_is_real {
-                // Intro / instrumental break: show ONLY the song title cleanly (no dim lines above/below!)
-                let intro_title = if !self.lyric_cur_text.is_empty() {
-                    self.lyric_cur_text.as_str()
-                } else {
-                    self.media.title.trim()
-                };
-                draw_lyric_wrapped(
-                    r,
-                    intro_title,
-                    tx,
-                    stage_y + 6.0 * s,
-                    tw,
-                    tw,
-                    tw,
-                    (stage_h - 12.0 * s).max(20.0),
-                    family,
-                    cur_sz,
-                    700,
-                    Rgba::new(1.0, 1.0, 1.0, 0.92),
-                    lyr_align,
-                    crisp,
-                );
-            } else {
-                if t < 0.999 && !prev2_txt.is_empty() {
-                    let a = 0.36 * (1.0 - ease);
-                    if a > 0.02 {
-                        draw_lyric_wrapped(
-                            r,
-                            prev2_txt,
-                            tx,
-                            prev_y - row_h + shift,
-                            tw,
-                            tw,
-                            tw,
-                            row_h,
-                            family,
-                            sub_sz,
-                            500,
-                            Rgba::new(1.0, 1.0, 1.0, a),
-                            lyr_align,
-                            crisp,
-                        );
-                    }
-                }
-                if !prev_txt.is_empty() {
-                    let a = 0.38 + (0.96 - 0.38) * (1.0 - ease);
-                    draw_lyric_wrapped(
-                        r,
-                        prev_txt,
-                        tx,
-                        prev_y + shift,
-                        tw,
-                        tw,
-                        tw,
-                        prev_h,
-                        family,
-                        sub_sz,
-                        500,
-                        Rgba::new(1.0, 1.0, 1.0, a),
-                        lyr_align,
-                        crisp,
-                    );
-                }
-                if !cur_txt.is_empty() {
-                    let a = 0.44 + (0.98 - 0.44) * ease;
-                    draw_lyric_wrapped(
-                        r,
-                        cur_txt,
-                        tx,
-                        active_y + shift,
-                        tw,
-                        tw,
-                        tw,
-                        active_h,
-                        family,
-                        cur_sz,
-                        700,
-                        Rgba::new(1.0, 1.0, 1.0, a),
-                        lyr_align,
-                        crisp,
-                    );
-                }
-                if !next_txt.is_empty() {
-                    let a = 0.44 * ease;
-                    if a > 0.02 {
-                        draw_lyric_wrapped(
-                            r,
-                            next_txt,
-                            tx,
-                            next_y + shift,
-                            tw,
-                            tw,
-                            tw,
-                            next_h,
-                            family,
-                            sub_sz,
-                            500,
-                            Rgba::new(1.0, 1.0, 1.0, a),
-                            lyr_align,
-                            crisp,
-                        );
-                    }
-                }
-            }
-            r.pop_rect_clip();
-        }
-
-        let media_base_h =
-            ((164.0 + if show_lyr { 92.0 } else { 0.0 }) * self.config.scale.clamp(0.85, 1.25))
-                .min(ch);
-        let seek_y = cy + 86.0 * s + lyrics_extra_h;
         let eff_dur = if self.media.duration_secs > 0.0 {
             self.media.duration_secs
         } else if self.has_expanded_lyrics() {
@@ -5053,283 +5638,1042 @@ impl UiState {
         };
         let pos_txt = format_duration(self.display_pos_secs);
         let dur_txt = format_duration(eff_dur);
-        r.draw_text(
-            &pos_txt,
-            cx + pad_x,
-            seek_y,
-            36.0,
-            20.0,
-            family,
-            11.0 * fscale,
-            600,
-            Rgba::new(1.0, 1.0, 1.0, 0.76),
-            TextAlign::Left,
-            crisp,
-        );
-        let track_rect = RectF {
-            x: cx + pad_x + 42.0,
-            y: seek_y,
-            w: (cw - pad_x * 2.0 - 84.0).max(40.0),
-            h: 20.0,
-        };
         let pct = if eff_dur > 0.0 {
             (self.display_pos_secs / eff_dur).clamp(0.0, 1.0) as f32
         } else {
             0.0
-        };
-        draw_slider(r, track_rect, pct, accent);
-        if self.media.has_session && eff_dur > 0.0 {
-            self.widgets.push(HitItem {
-                rect: track_rect,
-                action: WidgetAction::DragSlider {
-                    id: SliderId::Seek,
-                    min: 0.0,
-                    max: self.media.duration_secs as f32,
-                },
-            });
-        }
-        r.draw_text(
-            &dur_txt,
-            cx + cw - pad_x - 36.0,
-            seek_y,
-            36.0,
-            20.0,
-            family,
-            11.0 * fscale,
-            600,
-            Rgba::new(1.0, 1.0, 1.0, 0.76),
-            TextAlign::Right,
-            crisp,
-        );
-
-        // Bottom controls row: Prev, Play/Pause, Next, EQ, and inline volume (all Liquid Glass!)
-        let ctrl_y = cy + 131.0 * s + lyrics_extra_h;
-        let prev_rect = RectF {
-            x: cx + pad_x,
-            y: ctrl_y - 16.0,
-            w: 32.0,
-            h: 32.0,
-        };
-        let play_rect = RectF {
-            x: cx + pad_x + 40.0,
-            y: ctrl_y - 18.0,
-            w: 36.0,
-            h: 36.0,
-        };
-        let next_rect = RectF {
-            x: cx + pad_x + 84.0,
-            y: ctrl_y - 16.0,
-            w: 32.0,
-            h: 32.0,
-        };
-
-        let prev_hov = prev_rect.contains(self.mouse_x, self.mouse_y);
-        r.draw_glass_circle_btn(
-            prev_rect.x + 16.0,
-            ctrl_y,
-            16.0,
-            prev_hov,
-            false,
-            false,
-            accent,
-        );
-        draw_skip_icon(r, prev_rect.x + 16.0, ctrl_y, false, Rgba::new(1.0, 1.0, 1.0, 0.96));
-        self.widgets.push(HitItem {
-            rect: prev_rect,
-            action: WidgetAction::MediaPrev,
-        });
-
-        let play_hov = play_rect.contains(self.mouse_x, self.mouse_y);
-        r.draw_glass_circle_btn(
-            play_rect.x + 18.0,
-            ctrl_y,
-            if play_hov { 19.0 } else { 18.0 },
-            play_hov,
-            false,
-            true,
-            accent,
-        );
-        draw_play_pause_icon(
-            r,
-            play_rect.x + 18.0,
-            ctrl_y,
-            self.media.is_playing,
-            Rgba::new(1.0, 1.0, 1.0, 0.98),
-        );
-        self.widgets.push(HitItem {
-            rect: play_rect,
-            action: WidgetAction::MediaToggle,
-        });
-
-        let next_hov = next_rect.contains(self.mouse_x, self.mouse_y);
-        r.draw_glass_circle_btn(
-            next_rect.x + 16.0,
-            ctrl_y,
-            16.0,
-            next_hov,
-            false,
-            false,
-            accent,
-        );
-        draw_skip_icon(r, next_rect.x + 16.0, ctrl_y, true, Rgba::new(1.0, 1.0, 1.0, 0.96));
-        self.widgets.push(HitItem {
-            rect: next_rect,
-            action: WidgetAction::MediaNext,
-        });
-
-        draw_eq_bars(
-            r,
-            cx + pad_x + 128.0,
-            ctrl_y,
-            self.media.is_playing,
-            self.eq_phase,
-            accent,
-        );
-
-        // Inline Volume (Liquid Glass mute button)
-        let vol_btn = RectF {
-            x: cx + cw - pad_x - 134.0,
-            y: ctrl_y - 13.5,
-            w: 27.0,
-            h: 27.0,
-        };
-        let vol_hov = vol_btn.contains(self.mouse_x, self.mouse_y);
-        r.draw_glass_circle_btn(
-            vol_btn.x + 13.5,
-            ctrl_y,
-            13.5,
-            vol_hov,
-            self.volume.muted,
-            false,
-            Rgba::u8(248, 113, 113, 1.0),
-        );
-        draw_volume_icon(
-            r,
-            vol_btn.x + 13.5,
-            ctrl_y,
-            self.volume.muted || self.volume.level == 0,
-            Rgba::new(1.0, 1.0, 1.0, 0.96),
-        );
-        self.widgets.push(HitItem {
-            rect: vol_btn,
-            action: WidgetAction::ToggleMute,
-        });
-
-        let vol_track = RectF {
-            x: vol_btn.x + 34.0,
-            y: ctrl_y - 10.0,
-            w: 100.0,
-            h: 20.0,
         };
         let vol_pct = if self.volume.muted {
             0.0
         } else {
             self.volume.level as f32 / 100.0
         };
-        draw_slider(r, vol_track, vol_pct, accent);
-        self.widgets.push(HitItem {
-            rect: vol_track,
-            action: WidgetAction::DragSlider {
-                id: SliderId::Volume,
-                min: 0.0,
-                max: 100.0,
-            },
-        });
+        let show_lyr = self.has_expanded_lyrics();
 
-        // Inline expandable Audio Output Device Switcher OR Quick Launch (Apps & Links)
+        match style {
+            UiStyle::VisionPearl => {
+                let deck_y = cy + pad_y;
+                let deck_h = 148.0 * s;
+                let left_w = ((cw - pad_x * 2.0 - 10.0) * 0.53).round();
+                let right_x = cx + pad_x + left_w + 10.0;
+                let right_w = (cw - pad_x * 2.0 - left_w - 10.0).max(120.0);
+
+                let mc = RectF { x: cx + pad_x, y: deck_y, w: left_w, h: deck_h };
+                let prev = r.set_light_adapt(0);
+                r.fill_rounded_rect(mc.x, mc.y, mc.w, mc.h, 16.0, Rgba::new(1.0, 1.0, 1.0, 0.90));
+                r.draw_rounded_rect(mc.x, mc.y, mc.w, mc.h, 16.0, 1.0, Rgba::u8(203, 213, 225, 0.70));
+
+                let art_sz = (46.0 * s).round();
+                let art_x = mc.x + 10.0;
+                let art_y = mc.y + 10.0;
+                if let Some(ref art) = self.art {
+                    r.draw_art_cover(art, art_x, art_y, art_sz, art_sz, 11.0);
+                } else {
+                    r.fill_rounded_rect(art_x, art_y, art_sz, art_sz, 11.0, Rgba::u8(238, 242, 255, 1.0));
+                    draw_music_icon(r, art_x + art_sz * 0.5, art_y + art_sz * 0.5, 11.0, accent);
+                }
+                if self.media.has_session {
+                    self.widgets.push(HitItem { rect: RectF { x: art_x, y: art_y, w: art_sz, h: art_sz }, action: WidgetAction::ActivateMediaSource });
+                }
+
+                let mx = art_x + art_sz + 9.0;
+                let mw = (mc.x + mc.w - mx - 10.0).max(60.0);
+                let bw = (r.measure_text_width(&source_txt, family, 8.8 * fscale, 700) + 14.0).clamp(42.0, 110.0);
+                r.fill_rounded_rect(mx, art_y, bw, 16.0, 8.0, Rgba::u8(238, 242, 255, 1.0));
+                r.draw_text(&source_txt, mx, art_y, bw, 16.0, family, 8.8 * fscale, 700, accent, TextAlign::Center, false);
+                if self.media.has_session {
+                    self.widgets.push(HitItem { rect: RectF { x: mx, y: art_y, w: bw, h: 16.0 }, action: WidgetAction::ActivateMediaSource });
+                }
+                if self.media.session_count > 1 {
+                    let sw_txt = format!("{}/{}", self.media.session_index + 1, self.media.session_count);
+                    let sw_r = RectF { x: mx + bw + 4.0, y: art_y, w: 28.0, h: 16.0 };
+                    r.fill_rounded_rect(sw_r.x, sw_r.y, sw_r.w, sw_r.h, 8.0, Rgba::u8(226, 232, 240, 0.9));
+                    r.draw_text(&sw_txt, sw_r.x, sw_r.y, sw_r.w, sw_r.h, family, 8.5 * fscale, 700, Rgba::u8(51, 65, 85, 0.9), TextAlign::Center, false);
+                    self.widgets.push(HitItem { rect: sw_r, action: WidgetAction::MediaSwitch });
+                }
+
+                let t_sz = 12.2 * fscale;
+                let t_w = r.measure_text_width(&title_str, family, t_sz, 700).ceil();
+                let t_over = (t_w - mw + 6.0).max(0.0);
+                r.push_rect_clip(mx, art_y + 17.0, mw, 18.0);
+                let t_off = if t_over > 0.5 { ping_pong_offset(self.title_marquee_secs, t_over, 24.0 * s) } else { 0.0 };
+                r.draw_text(&title_str, mx - t_off, art_y + 17.0, t_w.max(mw) + 16.0, 18.0, family, t_sz, 700, Rgba::u8(15, 23, 42, 0.98), TextAlign::Left, false);
+                r.pop_rect_clip();
+
+                let a_sz = 10.2 * fscale;
+                let a_w = r.measure_text_width(&artist_str, family, a_sz, base_w).ceil();
+                let a_over = (a_w - mw + 6.0).max(0.0);
+                r.push_rect_clip(mx, art_y + 34.0, mw, 15.0);
+                let a_off = if a_over > 0.5 { ping_pong_offset(self.title_marquee_secs, a_over, 22.0 * s) } else { 0.0 };
+                r.draw_text(&artist_str, mx - a_off, art_y + 34.0, a_w.max(mw) + 16.0, 15.0, family, a_sz, base_w, Rgba::u8(100, 116, 139, 0.92), TextAlign::Left, false);
+                r.pop_rect_clip();
+                self.title_has_overflow = t_over > 0.5 || a_over > 0.5;
+
+                let cy_ctrl = mc.y + 84.0 * s;
+                let mid_mc = mc.x + mc.w * 0.5;
+                let prev_r = RectF { x: mid_mc - 56.0, y: cy_ctrl - 14.0, w: 28.0, h: 28.0 };
+                let play_r = RectF { x: mid_mc - 17.0, y: cy_ctrl - 17.0, w: 34.0, h: 34.0 };
+                let next_r = RectF { x: mid_mc + 28.0, y: cy_ctrl - 14.0, w: 28.0, h: 28.0 };
+                if prev_r.contains(self.mouse_x, self.mouse_y) {
+                    r.fill_circle(prev_r.x + 14.0, cy_ctrl, 13.0, Rgba::u8(226, 232, 240, 0.8));
+                }
+                draw_skip_icon(r, prev_r.x + 14.0, cy_ctrl, false, Rgba::u8(30, 41, 59, 0.90));
+                self.widgets.push(HitItem { rect: prev_r, action: WidgetAction::MediaPrev });
+
+                let phov = play_r.contains(self.mouse_x, self.mouse_y);
+                r.fill_circle(mid_mc, cy_ctrl, if phov { 17.5 } else { 16.5 }, accent);
+                draw_play_pause_icon(r, mid_mc, cy_ctrl, self.media.is_playing, Rgba::new(1.0, 1.0, 1.0, 0.99));
+                self.widgets.push(HitItem { rect: play_r, action: WidgetAction::MediaToggle });
+
+                if next_r.contains(self.mouse_x, self.mouse_y) {
+                    r.fill_circle(next_r.x + 14.0, cy_ctrl, 13.0, Rgba::u8(226, 232, 240, 0.8));
+                }
+                draw_skip_icon(r, next_r.x + 14.0, cy_ctrl, true, Rgba::u8(30, 41, 59, 0.90));
+                self.widgets.push(HitItem { rect: next_r, action: WidgetAction::MediaNext });
+
+                let pill_s = RectF { x: mc.x + 10.0, y: mc.y + mc.h - 31.0, w: mc.w - 20.0, h: 21.0 };
+                r.fill_rounded_rect(pill_s.x, pill_s.y, pill_s.w, pill_s.h, 10.5, Rgba::u8(226, 232, 240, 0.95));
+                if pct > 0.01 {
+                    let fw = (pill_s.w * pct).max(21.0).min(pill_s.w);
+                    r.fill_rounded_rect(pill_s.x, pill_s.y, fw, pill_s.h, 10.5, accent.with_alpha(0.88));
+                }
+                // High-contrast frosted micro-capsules around timestamps so text is 100% readable at every slider position
+                r.fill_rounded_rect(pill_s.x + 4.0, pill_s.y + 3.0, 38.0, 15.0, 7.5, Rgba::new(1.0, 1.0, 1.0, 0.88));
+                r.draw_text(&pos_txt, pill_s.x + 4.0, pill_s.y + 3.0, 38.0, 15.0, family, 8.8 * fscale, 700, Rgba::u8(15, 23, 42, 0.96), TextAlign::Center, false);
+                r.fill_rounded_rect(pill_s.x + pill_s.w - 42.0, pill_s.y + 3.0, 38.0, 15.0, 7.5, Rgba::new(1.0, 1.0, 1.0, 0.88));
+                r.draw_text(&dur_txt, pill_s.x + pill_s.w - 42.0, pill_s.y + 3.0, 38.0, 15.0, family, 8.8 * fscale, 700, Rgba::u8(15, 23, 42, 0.92), TextAlign::Center, false);
+                if self.media.has_session && eff_dur > 0.0 {
+                    self.widgets.push(HitItem { rect: pill_s, action: WidgetAction::DragSlider { id: SliderId::Seek, min: 0.0, max: self.media.duration_secs as f32 } });
+                }
+
+                // Dynamic Bento Grid: fits ALL enabled quick tools & pinned apps (auto-scales 3..4 cols, zero cut-off!)
+                let mut tiles: Vec<(u8, String, bool, String, Option<String>, WidgetAction)> = Vec::with_capacity(14);
+                if self.config.show_btn_caffeine {
+                    tiles.push((0, "Caffeine".into(), self.caffeine_active, tr.tip_caffeine.into(), None, WidgetAction::ToggleCaffeine));
+                }
+                if self.config.show_btn_airclip {
+                    tiles.push((1, "AirClip".into(), self.airclip_running, tr.tip_airclip.into(), None, WidgetAction::ToggleAirClip));
+                }
+                if self.config.show_btn_ocr {
+                    tiles.push((2, "OCR".into(), self.ocr_stage > 0, tr.tip_ocr.into(), None, if self.ocr_stage > 0 { WidgetAction::CancelScreenOcr } else { WidgetAction::StartScreenOcr }));
+                }
+                if self.config.show_btn_qr_scan {
+                    tiles.push((8, "QR".into(), self.qr_scan_active, tr.tip_qr_scan.into(), None, if self.qr_scan_active { WidgetAction::CancelScreenQrScan } else { WidgetAction::StartScreenQrScan }));
+                }
+                if self.config.show_btn_color_picker {
+                    tiles.push((3, "Picker".into(), self.color_picker_active, tr.tip_color_picker.into(), None, if self.color_picker_active { WidgetAction::CancelColorPicker } else { WidgetAction::StartColorPicker }));
+                }
+                if self.config.show_btn_calendar {
+                    tiles.push((9, tr.tab_calendar.into(), self.quick_launcher_open && self.drawer_tab == 4, tr.dday_badge_title.into(), None, WidgetAction::OpenCalendarDrawer));
+                }
+                if self.config.show_btn_quick_cmd {
+                    tiles.push((10, "Cmd".into(), self.quick_cmd_open, tr.tip_quick_cmd.into(), None, WidgetAction::ToggleQuickCommand));
+                }
+                if self.config.show_btn_drawer {
+                    tiles.push((4, "Drawer".into(), self.quick_launcher_open, tr.tip_drawer.into(), None, WidgetAction::ToggleQuickLauncher));
+                }
+                if self.config.show_btn_boost {
+                    tiles.push((5, "Boost".into(), boost_active, tr.tip_boost.into(), None, WidgetAction::PcBoost));
+                }
+                for app in &self.config.quick_apps {
+                    if app.show_on_bar {
+                        tiles.push((11, app.name.clone(), false, app.name.clone(), Some(app.target.clone()), WidgetAction::LaunchQuickApp(app.target.clone())));
+                    }
+                }
+                tiles.push((7, "Studio".into(), false, tr.tip_studio.into(), None, WidgetAction::OpenStudio));
+
+                let n_tiles = tiles.len().max(1);
+                let cols = if n_tiles <= 6 { 3 } else { 4 };
+                let rows_t = (n_tiles + cols - 1) / cols;
+                let tg = if cols == 4 { 4.5f32 } else { 6.0f32 };
+                let tw_tile = ((right_w - tg * (cols as f32 - 1.0)) / cols as f32).max(34.0);
+                let avail_th = (deck_h - 33.0).max(56.0);
+                let gap_y = if rows_t >= 3 { 4.0f32 } else { 6.0f32 };
+                let th_tile = ((avail_th - gap_y * (rows_t.saturating_sub(1) as f32)) / rows_t as f32).clamp(22.0, 52.0 * s);
+                let compact_tile = th_tile < 36.0;
+                for (idx, (kind, lbl, act, tip, app_target, action)) in tiles.into_iter().enumerate() {
+                    let c = idx % cols;
+                    let rw = idx / cols;
+                    let tr_b = RectF {
+                        x: right_x + c as f32 * (tw_tile + tg),
+                        y: deck_y + rw as f32 * (th_tile + gap_y),
+                        w: tw_tile,
+                        h: th_tile,
+                    };
+                    let hov = tr_b.contains(self.mouse_x, self.mouse_y);
+                    if hov {
+                        hover_tip_owned = Some((tip, tr_b));
+                    }
+                    r.fill_rounded_rect(tr_b.x, tr_b.y, tr_b.w, tr_b.h, if compact_tile { 9.0 } else { 12.0 }, if act { accent } else if hov { Rgba::new(1.0, 1.0, 1.0, 0.98) } else { Rgba::new(1.0, 1.0, 1.0, 0.88) });
+                    if !act {
+                        r.draw_rounded_rect(tr_b.x, tr_b.y, tr_b.w, tr_b.h, if compact_tile { 9.0 } else { 12.0 }, 1.0, Rgba::u8(203, 213, 225, 0.70));
+                    }
+                    let fg = if act { Rgba::new(1.0, 1.0, 1.0, 0.99) } else { Rgba::u8(15, 23, 42, 0.92) };
+                    let icx = tr_b.x + tr_b.w * 0.5;
+                    let icy = if compact_tile { tr_b.y + tr_b.h * 0.5 } else { tr_b.y + 17.0 * s };
+                    if let Some(ref tgt) = app_target {
+                        if let Some(Some(ref icon_art)) = self.app_icon_gpu.get(tgt) {
+                            let isz = if compact_tile { 16.0 } else { 18.0 };
+                            r.draw_art_cover(icon_art, (icx - isz * 0.5).round(), (icy - isz * 0.5).round(), isz, isz, 4.5);
+                        } else {
+                            draw_apps_icon(r, icx, icy, accent);
+                        }
+                    } else {
+                        match kind {
+                            0 => draw_caffeine_icon(r, icx, icy, fg),
+                            1 => draw_airclip_icon(r, icx, icy, fg),
+                            2 => draw_ocr_icon(r, icx, icy, fg),
+                            3 => draw_eyedropper_icon(r, icx, icy, fg),
+                            4 => draw_apps_icon(r, icx, icy, fg),
+                            5 => draw_boost_icon(r, icx, icy, fg),
+                            8 => draw_qr_icon(r, icx, icy, fg),
+                            9 => draw_calendar_icon(r, icx, icy, fg),
+                            10 => draw_command_icon(r, icx, icy, fg),
+                            _ => draw_gear_icon(r, icx, icy, fg),
+                        }
+                    }
+                    if !compact_tile {
+                        r.draw_text(&lbl, tr_b.x + 2.0, tr_b.y + tr_b.h - 19.0, tr_b.w - 4.0, 15.0, family, 8.4 * fscale, 600, fg, TextAlign::Center, false);
+                    }
+                    self.widgets.push(HitItem { rect: tr_b, action });
+                }
+
+                let aud_w = if self.config.show_btn_audio { 25.0 } else { 0.0 };
+                let bri_btn_w = 25.0;
+                let extra_btns = bri_btn_w + 5.0 + if aud_w > 0.0 { aud_w + 5.0 } else { 0.0 };
+                let vol_cap = RectF {
+                    x: right_x,
+                    y: deck_y + deck_h - 27.0,
+                    w: (right_w - extra_btns).max(74.0),
+                    h: 25.0,
+                };
+                let bar_pct = if self.brightness_mode {
+                    (self.brightness_level as f32 / 100.0).clamp(0.05, 1.0)
+                } else {
+                    vol_pct
+                };
+                let sun_amber = Rgba::u8(245, 158, 11, 1.0);
+                r.fill_rounded_rect(vol_cap.x, vol_cap.y, vol_cap.w, vol_cap.h, 12.5, Rgba::u8(226, 232, 240, 0.95));
+                if bar_pct > 0.01 {
+                    let vfw = (vol_cap.w * bar_pct).max(25.0).min(vol_cap.w);
+                    r.fill_rounded_rect(
+                        vol_cap.x,
+                        vol_cap.y,
+                        vfw,
+                        vol_cap.h,
+                        12.5,
+                        if self.brightness_mode {
+                            Rgba::u8(254, 243, 199, 0.98)
+                        } else {
+                            Rgba::new(1.0, 1.0, 1.0, 0.98)
+                        },
+                    );
+                }
+                r.draw_rounded_rect(
+                    vol_cap.x,
+                    vol_cap.y,
+                    vol_cap.w,
+                    vol_cap.h,
+                    12.5,
+                    1.0,
+                    if self.brightness_mode {
+                        sun_amber.with_alpha(0.65)
+                    } else {
+                        Rgba::u8(203, 213, 225, 0.80)
+                    },
+                );
+                if self.brightness_mode {
+                    draw_sun_brightness_icon(r, vol_cap.x + 14.0, vol_cap.y + 12.5, sun_amber);
+                    self.widgets.push(HitItem {
+                        rect: RectF { x: vol_cap.x, y: vol_cap.y, w: 28.0, h: vol_cap.h },
+                        action: WidgetAction::ToggleBrightnessMode,
+                    });
+                    self.widgets.push(HitItem {
+                        rect: RectF { x: vol_cap.x + 28.0, y: vol_cap.y, w: (vol_cap.w - 28.0).max(20.0), h: vol_cap.h },
+                        action: WidgetAction::DragSlider { id: SliderId::Brightness, min: 5.0, max: 100.0 },
+                    });
+                } else {
+                    draw_volume_icon(r, vol_cap.x + 14.0, vol_cap.y + 12.5, self.volume.muted || self.volume.level == 0, Rgba::u8(15, 23, 42, 0.90));
+                    self.widgets.push(HitItem { rect: RectF { x: vol_cap.x, y: vol_cap.y, w: 28.0, h: vol_cap.h }, action: WidgetAction::ToggleMute });
+                    self.widgets.push(HitItem { rect: RectF { x: vol_cap.x + 28.0, y: vol_cap.y, w: (vol_cap.w - 28.0).max(20.0), h: vol_cap.h }, action: WidgetAction::DragSlider { id: SliderId::Volume, min: 0.0, max: 100.0 } });
+                }
+
+                let br_btn = RectF { x: vol_cap.x + vol_cap.w + 5.0, y: vol_cap.y, w: 25.0, h: 25.0 };
+                if br_btn.contains(self.mouse_x, self.mouse_y) {
+                    hover_tip = Some((tr.tip_brightness, br_btn));
+                }
+                r.fill_rounded_rect(
+                    br_btn.x,
+                    br_btn.y,
+                    25.0,
+                    25.0,
+                    12.5,
+                    if self.brightness_mode { sun_amber } else { Rgba::new(1.0, 1.0, 1.0, 0.90) },
+                );
+                draw_sun_brightness_icon(
+                    r,
+                    br_btn.x + 12.5,
+                    br_btn.y + 12.5,
+                    if self.brightness_mode { Rgba::new(1.0, 1.0, 1.0, 1.0) } else { Rgba::u8(15, 23, 42, 0.88) },
+                );
+                self.widgets.push(HitItem { rect: br_btn, action: WidgetAction::ToggleBrightnessMode });
+
+                if self.config.show_btn_audio {
+                    let ar = RectF { x: br_btn.x + 30.0, y: vol_cap.y, w: 25.0, h: 25.0 };
+                    if ar.contains(self.mouse_x, self.mouse_y) {
+                        hover_tip = Some((tr.tip_audio, ar));
+                    }
+                    r.fill_rounded_rect(ar.x, ar.y, 25.0, 25.0, 12.5, if self.audio_picker_open { accent } else { Rgba::new(1.0, 1.0, 1.0, 0.90) });
+                    let aic = if self.audio_picker_open { Rgba::new(1.0, 1.0, 1.0, 1.0) } else { Rgba::u8(15, 23, 42, 0.90) };
+                    if active_is_hp { draw_headphone_icon(r, ar.x + 12.5, ar.y + 12.5, aic); } else { draw_speaker_output_icon(r, ar.x + 12.5, ar.y + 12.5, aic); }
+                    self.widgets.push(HitItem { rect: ar, action: WidgetAction::ToggleAudioPicker });
+                }
+                r.set_light_adapt(prev);
+            }
+
+            UiStyle::IndustrialTe => {
+                let prev = r.set_light_adapt(0);
+                let deck_y = cy + pad_y;
+                let deck_h = 148.0 * s;
+                let oled_w = ((cw - pad_x * 2.0 - 10.0) * 0.54).round();
+                let key_x = cx + pad_x + oled_w + 10.0;
+                let key_w = (cw - pad_x * 2.0 - oled_w - 10.0).max(120.0);
+
+                let oled = RectF { x: cx + pad_x, y: deck_y, w: oled_w, h: deck_h };
+                r.fill_rounded_rect(oled.x, oled.y, oled.w, oled.h, 5.0, Rgba::u8(21, 22, 25, 0.98));
+                r.draw_rounded_rect(oled.x, oled.y, oled.w, oled.h, 5.0, 1.0, Rgba::u8(21, 22, 25, 1.0));
+
+                let art_sz = (44.0 * s).round();
+                let art_x = oled.x + 10.0;
+                let art_y = oled.y + 10.0;
+                if let Some(ref art) = self.art {
+                    r.draw_art_cover(art, art_x, art_y, art_sz, art_sz, 3.0);
+                } else {
+                    r.fill_rounded_rect(art_x, art_y, art_sz, art_sz, 3.0, Rgba::u8(36, 38, 44, 1.0));
+                    draw_music_icon(r, art_x + art_sz * 0.5, art_y + art_sz * 0.5, 11.0, accent);
+                }
+                r.draw_rounded_rect(art_x, art_y, art_sz, art_sz, 3.0, 1.0, Rgba::new(1.0, 1.0, 1.0, 0.22));
+                if self.media.has_session {
+                    self.widgets.push(HitItem { rect: RectF { x: art_x, y: art_y, w: art_sz, h: art_sz }, action: WidgetAction::ActivateMediaSource });
+                }
+
+                let mx = art_x + art_sz + 10.0;
+                let mw = (oled.x + oled.w - mx - 10.0).max(60.0);
+                let bw = (r.measure_text_width(&source_txt, "Consolas", 8.8 * fscale, 700) + 20.0).clamp(48.0, 112.0);
+                r.fill_rounded_rect(mx, art_y, bw, 15.0, 2.5, Rgba::u8(38, 40, 46, 1.0));
+                r.fill_circle(mx + 6.5, art_y + 7.5, 2.3, accent);
+                r.draw_text(&source_txt, mx + 12.0, art_y, bw - 14.0, 15.0, "Consolas", 8.6 * fscale, 700, Rgba::new(1.0, 1.0, 1.0, 0.92), TextAlign::Left, false);
+                if self.media.has_session {
+                    self.widgets.push(HitItem { rect: RectF { x: mx, y: art_y, w: bw, h: 15.0 }, action: WidgetAction::ActivateMediaSource });
+                }
+                let ch_lbl = if self.media.session_count > 1 {
+                    format!("CH-0{}/{}", self.media.session_index + 1, self.media.session_count)
+                } else {
+                    "CH-01".to_string()
+                };
+                let ch_r = RectF { x: oled.x + oled.w - 48.0, y: art_y, w: 38.0, h: 15.0 };
+                r.draw_text(&ch_lbl, ch_r.x, ch_r.y, ch_r.w, ch_r.h, "Consolas", 8.5 * fscale, 600, Rgba::new(1.0, 1.0, 1.0, 0.45), TextAlign::Right, false);
+                if self.media.session_count > 1 {
+                    self.widgets.push(HitItem { rect: ch_r, action: WidgetAction::MediaSwitch });
+                }
+
+                let t_sz = 12.4 * fscale;
+                let t_w = r.measure_text_width(&title_str, family, t_sz, 700).ceil();
+                let t_over = (t_w - mw + 6.0).max(0.0);
+                r.push_rect_clip(mx, art_y + 18.0, mw, 18.0);
+                let t_off = if t_over > 0.5 { ping_pong_offset(self.title_marquee_secs, t_over, 24.0 * s) } else { 0.0 };
+                r.draw_text(&title_str, mx - t_off, art_y + 18.0, t_w.max(mw) + 16.0, 18.0, family, t_sz, 700, Rgba::new(1.0, 1.0, 1.0, 0.98), TextAlign::Left, false);
+                r.pop_rect_clip();
+
+                let a_sz = 10.2 * fscale;
+                let a_w = r.measure_text_width(&artist_str, family, a_sz, base_w).ceil();
+                let a_over = (a_w - mw + 6.0).max(0.0);
+                r.push_rect_clip(mx, art_y + 36.0, mw, 15.0);
+                let a_off = if a_over > 0.5 { ping_pong_offset(self.title_marquee_secs, a_over, 22.0 * s) } else { 0.0 };
+                r.draw_text(&artist_str, mx - a_off, art_y + 36.0, a_w.max(mw) + 16.0, 15.0, family, a_sz, base_w, Rgba::new(1.0, 1.0, 1.0, 0.62), TextAlign::Left, false);
+                r.pop_rect_clip();
+                self.title_has_overflow = t_over > 0.5 || a_over > 0.5;
+
+                let seg_area = RectF { x: oled.x + 10.0, y: oled.y + oled.h - 38.0, w: oled.w - 20.0, h: 12.0 };
+                let n_seg = 24usize;
+                let s_gap = 2.0f32;
+                let s_w = ((seg_area.w - s_gap * (n_seg as f32 - 1.0)) / n_seg as f32).max(2.0);
+                let lit_n = (pct * n_seg as f32).round() as usize;
+                for i in 0..n_seg {
+                    let sx = seg_area.x + i as f32 * (s_w + s_gap);
+                    r.fill_rounded_rect(sx, seg_area.y + 2.0, s_w, 7.5, 1.0, if i < lit_n { accent } else { Rgba::u8(52, 34, 28, 0.85) });
+                }
+                if self.media.has_session && eff_dur > 0.0 {
+                    self.widgets.push(HitItem { rect: seg_area, action: WidgetAction::DragSlider { id: SliderId::Seek, min: 0.0, max: self.media.duration_secs as f32 } });
+                }
+                r.draw_text("OLED // 48KHZ", oled.x + 10.0, oled.y + oled.h - 21.0, 96.0, 14.0, "Consolas", 8.6 * fscale, 600, Rgba::new(1.0, 1.0, 1.0, 0.50), TextAlign::Left, false);
+                let tc_str = format!("{pos_txt} / {dur_txt}");
+                r.draw_text(&tc_str, oled.x + oled.w - 110.0, oled.y + oled.h - 21.0, 100.0, 14.0, "Consolas", 9.0 * fscale, 700, Rgba::new(1.0, 1.0, 1.0, 0.88), TextAlign::Right, false);
+
+                let kw3 = ((key_w - 8.0) / 3.0).max(36.0);
+                let kh_tr = 31.0 * s;
+                for (i, act_tr) in [WidgetAction::MediaPrev, WidgetAction::MediaToggle, WidgetAction::MediaNext].into_iter().enumerate() {
+                    let kr = RectF { x: key_x + i as f32 * (kw3 + 4.0), y: deck_y, w: kw3, h: kh_tr };
+                    let hov = kr.contains(self.mouse_x, self.mouse_y);
+                    r.fill_rounded_rect(kr.x, kr.y, kr.w, kr.h, 3.5, if hov { Rgba::new(1.0, 1.0, 1.0, 1.0) } else { Rgba::u8(252, 250, 245, 0.98) });
+                    r.draw_rounded_rect(kr.x, kr.y, kr.w, kr.h, 3.5, 1.0, Rgba::u8(21, 22, 25, 0.25));
+                    let kcx = kr.x + kr.w * 0.5;
+                    let kcy = kr.y + kr.h * 0.5;
+                    match i {
+                        0 => draw_skip_icon(r, kcx, kcy, false, Rgba::u8(21, 22, 25, 0.94)),
+                        1 => {
+                            draw_play_pause_icon(r, kcx, kcy, self.media.is_playing, Rgba::u8(21, 22, 25, 0.96));
+                            r.fill_circle(kr.x + kr.w - 5.5, kr.y + 5.5, 2.0, if self.media.is_playing { accent } else { Rgba::u8(180, 176, 168, 1.0) });
+                        }
+                        _ => draw_skip_icon(r, kcx, kcy, true, Rgba::u8(21, 22, 25, 0.94)),
+                    }
+                    self.widgets.push(HitItem { rect: kr, action: act_tr });
+                }
+
+                let mut te_keys: Vec<(String, bool, String, WidgetAction)> = Vec::with_capacity(14);
+                if self.config.show_btn_caffeine {
+                    te_keys.push(("CAFFEINE".into(), self.caffeine_active, tr.tip_caffeine.into(), WidgetAction::ToggleCaffeine));
+                }
+                if self.config.show_btn_airclip {
+                    te_keys.push(("AIRCLIP".into(), self.airclip_running, tr.tip_airclip.into(), WidgetAction::ToggleAirClip));
+                }
+                if self.config.show_btn_ocr {
+                    te_keys.push(("OCR".into(), self.ocr_stage > 0, tr.tip_ocr.into(), if self.ocr_stage > 0 { WidgetAction::CancelScreenOcr } else { WidgetAction::StartScreenOcr }));
+                }
+                if self.config.show_btn_qr_scan {
+                    te_keys.push(("QR".into(), self.qr_scan_active, tr.tip_qr_scan.into(), if self.qr_scan_active { WidgetAction::CancelScreenQrScan } else { WidgetAction::StartScreenQrScan }));
+                }
+                if self.config.show_btn_color_picker {
+                    te_keys.push(("PICKER".into(), self.color_picker_active, tr.tip_color_picker.into(), if self.color_picker_active { WidgetAction::CancelColorPicker } else { WidgetAction::StartColorPicker }));
+                }
+                if self.config.show_btn_calendar {
+                    te_keys.push(("CAL".into(), self.quick_launcher_open && self.drawer_tab == 4, tr.dday_badge_title.into(), WidgetAction::OpenCalendarDrawer));
+                }
+                if self.config.show_btn_quick_cmd {
+                    te_keys.push(("CMD".into(), self.quick_cmd_open, tr.tip_quick_cmd.into(), WidgetAction::ToggleQuickCommand));
+                }
+                if self.config.show_btn_drawer {
+                    te_keys.push(("DRAWER".into(), self.quick_launcher_open, tr.tip_drawer.into(), WidgetAction::ToggleQuickLauncher));
+                }
+                if self.config.show_btn_boost {
+                    te_keys.push(("BOOST".into(), boost_active, tr.tip_boost.into(), WidgetAction::PcBoost));
+                }
+                if self.config.show_btn_audio {
+                    te_keys.push(("AUDIO".into(), self.audio_picker_open, tr.tip_audio.into(), WidgetAction::ToggleAudioPicker));
+                }
+                for app in &self.config.quick_apps {
+                    if app.show_on_bar {
+                        let up: String = app.name.to_uppercase().chars().take(7).collect();
+                        te_keys.push((up, false, app.name.clone(), WidgetAction::LaunchQuickApp(app.target.clone())));
+                    }
+                }
+                te_keys.push(("STUDIO".into(), false, tr.tip_studio.into(), WidgetAction::OpenStudio));
+
+                let n_te = te_keys.len().max(1);
+                let te_cols = if n_te <= 6 { 3 } else { 4 };
+                let te_rows = (n_te + te_cols - 1) / te_cols;
+                let te_gx = if te_cols == 4 { 3.0f32 } else { 4.0f32 };
+                let kw_c = ((key_w - te_gx * (te_cols as f32 - 1.0)) / te_cols as f32).max(28.0);
+                let sw_top = deck_y + kh_tr + 5.0;
+                let avail_kh = (deck_y + deck_h - 28.0 - sw_top).max(36.0);
+                let te_gy = if te_rows >= 3 { 3.0f32 } else { 5.0f32 };
+                let kh_sw = ((avail_kh - te_gy * (te_rows.saturating_sub(1) as f32)) / te_rows as f32).clamp(15.0, 25.0 * s);
+                for (idx, (klbl, kact, ktip, kaction)) in te_keys.into_iter().enumerate() {
+                    let c = idx % te_cols;
+                    let rw = idx / te_cols;
+                    let kr = RectF { x: key_x + c as f32 * (kw_c + te_gx), y: sw_top + rw as f32 * (kh_sw + te_gy), w: kw_c, h: kh_sw };
+                    let hov = kr.contains(self.mouse_x, self.mouse_y);
+                    if hov { hover_tip_owned = Some((ktip, kr)); }
+                    r.fill_rounded_rect(kr.x, kr.y, kr.w, kr.h, 3.0, if hov { Rgba::new(1.0, 1.0, 1.0, 1.0) } else { Rgba::u8(250, 248, 242, 0.96) });
+                    r.draw_rounded_rect(kr.x, kr.y, kr.w, kr.h, 3.0, 1.0, if kact { accent.with_alpha(0.75) } else { Rgba::u8(21, 22, 25, 0.22) });
+                    let k_avail = (kr.w - 11.0).max(16.0);
+                    let mut k_sz = (if te_cols == 4 { 7.4 } else { 8.2 }) * fscale;
+                    let kw_txt = r.measure_text_width(&klbl, "Consolas", k_sz, 700);
+                    if kw_txt > k_avail {
+                        k_sz = (k_sz * (k_avail / kw_txt)).max(6.2);
+                    }
+                    r.draw_text(&klbl, kr.x + 3.5, kr.y, k_avail + 2.0, kr.h, "Consolas", k_sz, 700, Rgba::u8(21, 22, 25, 0.92), TextAlign::Left, false);
+                    r.fill_circle(kr.x + kr.w - 4.5, kr.y + kr.h * 0.5, 2.0, if kact { accent } else { Rgba::u8(196, 192, 182, 1.0) });
+                    self.widgets.push(HitItem { rect: kr, action: kaction });
+                }
+
+                let vf_r = RectF { x: key_x, y: deck_y + deck_h - 24.0, w: key_w, h: 24.0 };
+                r.fill_rounded_rect(vf_r.x, vf_r.y, vf_r.w, vf_r.h, 3.0, Rgba::u8(250, 248, 242, 0.96));
+                r.draw_rounded_rect(vf_r.x, vf_r.y, vf_r.w, vf_r.h, 3.0, 1.0, Rgba::u8(21, 22, 25, 0.22));
+                let vol_lbl = if self.brightness_mode {
+                    format!("BRI {}%", self.brightness_level)
+                } else if self.volume.muted {
+                    "MUTE".to_string()
+                } else {
+                    format!("VOL {}%", self.volume.level)
+                };
+                r.draw_text(
+                    &vol_lbl,
+                    vf_r.x + 5.0,
+                    vf_r.y,
+                    50.0,
+                    vf_r.h,
+                    "Consolas",
+                    8.3 * fscale,
+                    700,
+                    if self.brightness_mode || self.volume.muted { accent } else { Rgba::u8(21, 22, 25, 0.92) },
+                    TextAlign::Left,
+                    false,
+                );
+                self.widgets.push(HitItem {
+                    rect: RectF { x: vf_r.x, y: vf_r.y, w: 53.0, h: vf_r.h },
+                    action: if self.brightness_mode { WidgetAction::ToggleBrightnessMode } else { WidgetAction::ToggleMute },
+                });
+
+                let sw_br = RectF { x: vf_r.x + vf_r.w - 23.0, y: vf_r.y + 2.0, w: 21.0, h: 20.0 };
+                if sw_br.contains(self.mouse_x, self.mouse_y) {
+                    hover_tip = Some((tr.tip_brightness, sw_br));
+                }
+                r.fill_rounded_rect(
+                    sw_br.x,
+                    sw_br.y,
+                    sw_br.w,
+                    sw_br.h,
+                    2.5,
+                    if self.brightness_mode { accent } else { Rgba::u8(232, 228, 220, 0.95) },
+                );
+                draw_sun_brightness_icon(
+                    r,
+                    sw_br.x + 10.5,
+                    sw_br.y + 10.0,
+                    if self.brightness_mode { Rgba::new(1.0, 1.0, 1.0, 1.0) } else { Rgba::u8(21, 22, 25, 0.85) },
+                );
+                self.widgets.push(HitItem { rect: sw_br, action: WidgetAction::ToggleBrightnessMode });
+
+                let vbar = RectF { x: vf_r.x + 55.0, y: vf_r.y + 4.0, w: (vf_r.w - 82.0).max(30.0), h: vf_r.h - 8.0 };
+                let vsegs = 10usize;
+                let vgap = 2.0f32;
+                let vsw = ((vbar.w - vgap * (vsegs as f32 - 1.0)) / vsegs as f32).max(2.0);
+                let te_pct = if self.brightness_mode {
+                    (self.brightness_level as f32 / 100.0).clamp(0.05, 1.0)
+                } else {
+                    vol_pct
+                };
+                let vlit = (te_pct * vsegs as f32).round() as usize;
+                for i in 0..vsegs {
+                    let sx = vbar.x + i as f32 * (vsw + vgap);
+                    let col = if i < vlit {
+                        if self.brightness_mode || (i + 2 >= vlit && vlit > 0) { accent } else { Rgba::u8(21, 22, 25, 0.95) }
+                    } else {
+                        Rgba::u8(218, 214, 204, 0.95)
+                    };
+                    r.fill_rounded_rect(sx, vbar.y + 3.5, vsw, 8.5, 1.0, col);
+                }
+                self.widgets.push(HitItem {
+                    rect: vbar,
+                    action: WidgetAction::DragSlider {
+                        id: if self.brightness_mode { SliderId::Brightness } else { SliderId::Volume },
+                        min: if self.brightness_mode { 5.0 } else { 0.0 },
+                        max: 100.0,
+                    },
+                });
+                r.set_light_adapt(prev);
+            }
+
+            UiStyle::AuroraVelvet => {
+                let velvet_h = (self.expanded_base_card_h(style) - 22.0) * s;
+                let card = RectF { x: cx + 4.0, y: cy + 10.0, w: cw - 14.0, h: velvet_h.max(142.0 * s) };
+                r.fill_rounded_rect(card.x, card.y, card.w, card.h, 18.0, Rgba::u8(33, 26, 49, 0.72));
+                r.draw_rounded_rect(card.x, card.y, card.w, card.h, 18.0, 1.0, Rgba::u8(244, 114, 182, 0.22));
+
+                let art_sz = (56.0 * s).round();
+                let art_x = card.x + 12.0;
+                let art_y = card.y + 12.0;
+                if let Some(ref art) = self.art {
+                    r.draw_art_cover(art, art_x, art_y, art_sz, art_sz, 13.0);
+                    r.draw_rounded_rect(art_x, art_y, art_sz, art_sz, 13.0, 1.0, Rgba::u8(244, 114, 182, 0.35));
+                } else {
+                    r.fill_rounded_rect(art_x, art_y, art_sz, art_sz, 13.0, Rgba::u8(48, 38, 70, 0.85));
+                    draw_music_icon(r, art_x + art_sz * 0.5, art_y + art_sz * 0.5, 13.0, accent);
+                }
+                if self.media.has_session {
+                    self.widgets.push(HitItem { rect: RectF { x: art_x, y: art_y, w: art_sz, h: art_sz }, action: WidgetAction::ActivateMediaSource });
+                }
+
+                let tr_cap = RectF { x: card.x + card.w - 106.0, y: art_y + 8.0, w: 94.0, h: 36.0 };
+                r.fill_rounded_rect(tr_cap.x, tr_cap.y, tr_cap.w, tr_cap.h, 18.0, Rgba::u8(19, 15, 30, 0.72));
+                r.draw_rounded_rect(tr_cap.x, tr_cap.y, tr_cap.w, tr_cap.h, 18.0, 1.0, Rgba::new(1.0, 1.0, 1.0, 0.12));
+                let pv_r = RectF { x: tr_cap.x + 4.0, y: tr_cap.y + 4.0, w: 26.0, h: 28.0 };
+                let pl_r = RectF { x: tr_cap.x + 32.0, y: tr_cap.y + 3.0, w: 30.0, h: 30.0 };
+                let nx_r = RectF { x: tr_cap.x + 64.0, y: tr_cap.y + 4.0, w: 26.0, h: 28.0 };
+                draw_skip_icon(r, pv_r.x + 13.0, tr_cap.y + 18.0, false, Rgba::u8(243, 232, 255, 0.88));
+                self.widgets.push(HitItem { rect: pv_r, action: WidgetAction::MediaPrev });
+                r.fill_hgradient_rounded_rect(pl_r.x, pl_r.y, 30.0, 30.0, 15.0, Rgba::u8(251, 113, 133, 0.98), Rgba::u8(192, 132, 252, 0.98));
+                draw_play_pause_icon(r, pl_r.x + 15.0, pl_r.y + 15.0, self.media.is_playing, Rgba::u8(23, 19, 33, 0.98));
+                self.widgets.push(HitItem { rect: pl_r, action: WidgetAction::MediaToggle });
+                draw_skip_icon(r, nx_r.x + 13.0, tr_cap.y + 18.0, true, Rgba::u8(243, 232, 255, 0.88));
+                self.widgets.push(HitItem { rect: nx_r, action: WidgetAction::MediaNext });
+
+                let mx = art_x + art_sz + 12.0;
+                let mw = (tr_cap.x - mx - 10.0).max(70.0);
+                let bw = (r.measure_text_width(&source_txt, family, 9.2 * fscale, 700) + 16.0).clamp(46.0, 120.0);
+                r.fill_rounded_rect(mx, art_y, bw, 17.0, 8.5, Rgba::u8(251, 113, 133, 0.22));
+                r.draw_rounded_rect(mx, art_y, bw, 17.0, 8.5, 1.0, Rgba::u8(251, 113, 133, 0.48));
+                r.draw_text(&source_txt, mx, art_y, bw, 17.0, family, 9.2 * fscale, 700, Rgba::u8(253, 164, 175, 1.0), TextAlign::Center, false);
+                if self.media.has_session {
+                    self.widgets.push(HitItem { rect: RectF { x: mx, y: art_y, w: bw, h: 17.0 }, action: WidgetAction::ActivateMediaSource });
+                }
+                if self.media.session_count > 1 {
+                    let sw_txt = format!("{}/{}", self.media.session_index + 1, self.media.session_count);
+                    let sw_r = RectF { x: mx + bw + 5.0, y: art_y, w: 30.0, h: 17.0 };
+                    r.fill_rounded_rect(sw_r.x, sw_r.y, sw_r.w, sw_r.h, 8.5, Rgba::new(1.0, 1.0, 1.0, 0.10));
+                    r.draw_text(&sw_txt, sw_r.x, sw_r.y, sw_r.w, sw_r.h, family, 8.8 * fscale, 600, Rgba::new(1.0, 1.0, 1.0, 0.85), TextAlign::Center, false);
+                    self.widgets.push(HitItem { rect: sw_r, action: WidgetAction::MediaSwitch });
+                }
+
+                let t_sz = 13.4 * fscale;
+                let t_w = r.measure_text_width(&title_str, family, t_sz, 700).ceil();
+                let t_over = (t_w - mw + 6.0).max(0.0);
+                r.push_rect_clip(mx, art_y + 19.0, mw, 20.0);
+                let t_off = if t_over > 0.5 { ping_pong_offset(self.title_marquee_secs, t_over, 24.0 * s) } else { 0.0 };
+                r.draw_text(&title_str, mx - t_off, art_y + 19.0, t_w.max(mw) + 16.0, 20.0, family, t_sz, 700, Rgba::u8(250, 245, 255, 0.98), TextAlign::Left, crisp);
+                r.pop_rect_clip();
+
+                let a_sz = 11.0 * fscale;
+                let a_w = r.measure_text_width(&artist_str, family, a_sz, base_w).ceil();
+                let a_over = (a_w - mw + 6.0).max(0.0);
+                r.push_rect_clip(mx, art_y + 39.0, mw, 17.0);
+                let a_off = if a_over > 0.5 { ping_pong_offset(self.title_marquee_secs, a_over, 22.0 * s) } else { 0.0 };
+                r.draw_text(&artist_str, mx - a_off, art_y + 39.0, a_w.max(mw) + 16.0, 17.0, family, a_sz, base_w, Rgba::u8(216, 180, 254, 0.78), TextAlign::Left, crisp);
+                r.pop_rect_clip();
+                self.title_has_overflow = t_over > 0.5 || a_over > 0.5;
+
+                let sc_y = card.y + card.h - 32.0;
+                r.draw_text(&pos_txt, card.x + 12.0, sc_y, 34.0, 20.0, family, 10.2 * fscale, 600, Rgba::u8(233, 213, 255, 0.78), TextAlign::Left, false);
+                let vol_zone_w = 108.0;
+                let seek_r = RectF {
+                    x: card.x + 48.0,
+                    y: sc_y,
+                    w: (card.w - 60.0 - 38.0 - vol_zone_w - 14.0).max(50.0),
+                    h: 20.0,
+                };
+                let sy_mid = sc_y + 10.0;
+                r.fill_rounded_rect(seek_r.x, sy_mid - 3.2, seek_r.w, 6.4, 3.2, Rgba::u8(16, 12, 26, 0.85));
+                if pct > 0.01 {
+                    r.fill_hgradient_rounded_rect(seek_r.x, sy_mid - 3.2, (seek_r.w * pct).max(6.4), 6.4, 3.2, Rgba::u8(251, 113, 133, 0.98), Rgba::u8(192, 132, 252, 0.98));
+                }
+                r.fill_circle(seek_r.x + seek_r.w * pct, sy_mid, 5.5, Rgba::u8(255, 241, 242, 0.98));
+                if self.media.has_session && eff_dur > 0.0 {
+                    self.widgets.push(HitItem { rect: seek_r, action: WidgetAction::DragSlider { id: SliderId::Seek, min: 0.0, max: self.media.duration_secs as f32 } });
+                }
+                r.draw_text(&dur_txt, seek_r.x + seek_r.w + 4.0, sc_y, 34.0, 20.0, family, 10.2 * fscale, 600, Rgba::u8(233, 213, 255, 0.78), TextAlign::Right, false);
+
+                let vx = card.x + card.w - vol_zone_w - 10.0;
+                r.fill_rounded_rect(vx, sc_y + 1.0, vol_zone_w, 18.0, 9.0, Rgba::u8(19, 15, 30, 0.76));
+                let sun_r = RectF { x: vx + vol_zone_w - 20.0, y: sc_y, w: 20.0, h: 20.0 };
+                if sun_r.contains(self.mouse_x, self.mouse_y) {
+                    hover_tip = Some((tr.tip_brightness, sun_r));
+                }
+                let sun_amber = Rgba::u8(251, 191, 36, 1.0);
+                if self.brightness_mode {
+                    draw_sun_brightness_icon(r, vx + 11.0, sy_mid, sun_amber);
+                    self.widgets.push(HitItem { rect: RectF { x: vx, y: sc_y, w: 22.0, h: 20.0 }, action: WidgetAction::ToggleBrightnessMode });
+                    draw_volume_icon(r, sun_r.x + 9.5, sy_mid, self.volume.muted || self.volume.level == 0, Rgba::u8(243, 232, 255, 0.52));
+                } else {
+                    draw_volume_icon(r, vx + 11.0, sy_mid, self.volume.muted || self.volume.level == 0, Rgba::u8(243, 232, 255, 0.90));
+                    self.widgets.push(HitItem { rect: RectF { x: vx, y: sc_y, w: 22.0, h: 20.0 }, action: WidgetAction::ToggleMute });
+                    draw_sun_brightness_icon(r, sun_r.x + 9.5, sy_mid, Rgba::u8(243, 232, 255, 0.65));
+                }
+                self.widgets.push(HitItem { rect: sun_r, action: WidgetAction::ToggleBrightnessMode });
+
+                let vt_r = RectF { x: vx + 23.0, y: sc_y, w: vol_zone_w - 46.0, h: 20.0 };
+                let vel_pct = if self.brightness_mode {
+                    (self.brightness_level as f32 / 100.0).clamp(0.05, 1.0)
+                } else {
+                    vol_pct
+                };
+                r.fill_rounded_rect(vt_r.x, sy_mid - 2.6, vt_r.w, 5.2, 2.6, Rgba::new(1.0, 1.0, 1.0, 0.14));
+                if vel_pct > 0.01 {
+                    if self.brightness_mode {
+                        r.fill_hgradient_rounded_rect(vt_r.x, sy_mid - 2.6, (vt_r.w * vel_pct).max(5.0), 5.2, 2.6, sun_amber, Rgba::u8(251, 113, 133, 0.96));
+                    } else {
+                        r.fill_hgradient_rounded_rect(vt_r.x, sy_mid - 2.6, (vt_r.w * vel_pct).max(5.0), 5.2, 2.6, Rgba::u8(251, 113, 133, 0.96), Rgba::u8(192, 132, 252, 0.96));
+                    }
+                }
+                r.fill_circle(vt_r.x + vt_r.w * vel_pct, sy_mid, 4.2, Rgba::new(1.0, 1.0, 1.0, 0.98));
+                self.widgets.push(HitItem {
+                    rect: vt_r,
+                    action: WidgetAction::DragSlider {
+                        id: if self.brightness_mode { SliderId::Brightness } else { SliderId::Volume },
+                        min: if self.brightness_mode { 5.0 } else { 0.0 },
+                        max: 100.0,
+                    },
+                });
+            }
+
+            UiStyle::ClassicLiquid => {
+                let pad_c = 16.0 * s;
+                let art_sz = (60.0 * s).round();
+                let art_x = cx + pad_c;
+                let art_y = cy + 14.0 * s;
+                let art_r = 14.0 * s;
+                let art_rect = RectF { x: art_x, y: art_y, w: art_sz, h: art_sz };
+                let art_hov = self.media.has_session && art_rect.contains(self.mouse_x, self.mouse_y);
+                if let Some(ref art) = self.art {
+                    r.draw_art_cover(art, art_x, art_y, art_sz, art_sz, art_r);
+                    r.draw_rounded_rect(art_x, art_y, art_sz, art_sz, art_r, if art_hov { 1.5 } else { 1.0 }, if art_hov { accent.with_alpha(0.75) } else { Rgba::new(1.0, 1.0, 1.0, 0.28) });
+                } else {
+                    r.draw_glass_pill_btn(art_x, art_y, art_sz, art_sz, art_r, art_hov, false, accent);
+                    draw_music_icon(r, art_x + art_sz * 0.5, art_y + art_sz * 0.5, 13.0 * s, accent);
+                }
+                if self.media.has_session {
+                    self.widgets.push(HitItem { rect: art_rect, action: WidgetAction::ActivateMediaSource });
+                }
+                let meta_x = art_x + art_sz + 13.0;
+                let meta_w = (cw - pad_c * 2.0 - art_sz - 13.0).max(120.0);
+                let badge_w = (r.measure_text_width(&source_txt, family, 10.0 * fscale, 700).ceil() + 18.0).clamp(48.0, 156.0);
+                r.draw_glass_pill_btn(meta_x, art_y, badge_w, 19.0, 9.5, false, false, accent);
+                r.draw_text(&source_txt, meta_x, art_y, badge_w, 19.0, family, 10.0 * fscale, 700, accent, TextAlign::Center, crisp);
+                if self.media.has_session {
+                    self.widgets.push(HitItem { rect: RectF { x: meta_x, y: art_y, w: badge_w, h: 19.0 }, action: WidgetAction::ActivateMediaSource });
+                }
+                if self.media.session_count > 1 {
+                    let sw_txt = format!("{}/{}", self.media.session_index + 1, self.media.session_count);
+                    let sw_r = RectF { x: meta_x + badge_w + 6.0, y: art_y, w: 34.0, h: 19.0 };
+                    r.draw_glass_pill_btn(sw_r.x, sw_r.y, sw_r.w, sw_r.h, 9.5, sw_r.contains(self.mouse_x, self.mouse_y), false, accent);
+                    r.draw_text(&sw_txt, sw_r.x, sw_r.y, sw_r.w, sw_r.h, family, 10.0 * fscale, 600, Rgba::new(1.0, 1.0, 1.0, 0.94), TextAlign::Center, crisp);
+                    self.widgets.push(HitItem { rect: sw_r, action: WidgetAction::MediaSwitch });
+                }
+                let min_bx = meta_x + badge_w + if self.media.session_count > 1 { 46.0 } else { 8.0 };
+                let start_bx = cx + cw - pad_c - 22.0;
+                let mut bx = start_bx;
+                let mut by = art_y - 2.0;
+                let step_x = 24.0f32;
+                let mut push_top_circle = |show: bool, act: bool, col: Rgba, tip: String, kind: u8, app_tgt: Option<String>, action: WidgetAction| {
+                    if !show { return; }
+                    if bx < min_bx && (by - (art_y - 2.0)).abs() < 1.0 {
+                        bx = start_bx;
+                        by = art_y + 23.0;
+                    }
+                    let br = RectF { x: bx, y: by, w: 22.0, h: 22.0 };
+                    bx -= step_x;
+                    let hov = br.contains(self.mouse_x, self.mouse_y);
+                    if hov { hover_tip_owned = Some((tip, br)); }
+                    let bcx = br.x + 11.0;
+                    let bcy = br.y + 11.0;
+                    r.draw_glass_circle_btn(bcx, bcy, 11.0, hov, act, false, col);
+                    if let Some(ref tgt) = app_tgt {
+                        if let Some(Some(ref icon_art)) = self.app_icon_gpu.get(tgt) {
+                            r.draw_art_cover(icon_art, (bcx - 7.5).round(), (bcy - 7.5).round(), 15.0, 15.0, 4.0);
+                        } else {
+                            draw_apps_icon(r, bcx, bcy, col);
+                        }
+                    } else {
+                        let ic = if act { col } else { Rgba::new(1.0, 1.0, 1.0, 0.94) };
+                        match kind {
+                            0 => draw_gear_icon(r, bcx, bcy, ic),
+                            1 => if active_is_hp { draw_headphone_icon(r, bcx, bcy, ic) } else { draw_speaker_output_icon(r, bcx, bcy, ic) },
+                            2 => draw_boost_icon(r, bcx, bcy, ic),
+                            3 => draw_apps_icon(r, bcx, bcy, ic),
+                            4 => draw_eyedropper_icon(r, bcx, bcy, ic),
+                            5 => draw_ocr_icon(r, bcx, bcy, ic),
+                            6 => draw_airclip_icon(r, bcx, bcy, ic),
+                            8 => draw_qr_icon(r, bcx, bcy, ic),
+                            9 => draw_calendar_icon(r, bcx, bcy, ic),
+                            10 => draw_command_icon(r, bcx, bcy, ic),
+                            _ => draw_caffeine_icon(r, bcx, bcy, ic),
+                        }
+                    }
+                    self.widgets.push(HitItem { rect: br, action });
+                };
+                push_top_circle(true, false, accent, tr.tip_studio.into(), 0, None, WidgetAction::OpenStudio);
+                push_top_circle(self.config.show_btn_audio, self.audio_picker_open, accent, tr.tip_audio.into(), 1, None, WidgetAction::ToggleAudioPicker);
+                push_top_circle(self.config.show_btn_boost, boost_active, accent, tr.tip_boost.into(), 2, None, WidgetAction::PcBoost);
+                push_top_circle(self.config.show_btn_drawer, self.quick_launcher_open, accent, tr.tip_drawer.into(), 3, None, WidgetAction::ToggleQuickLauncher);
+                push_top_circle(self.config.show_btn_quick_cmd, self.quick_cmd_open, accent, tr.tip_quick_cmd.into(), 10, None, WidgetAction::ToggleQuickCommand);
+                push_top_circle(self.config.show_btn_calendar, self.quick_launcher_open && self.drawer_tab == 4, accent, tr.dday_badge_title.into(), 9, None, WidgetAction::OpenCalendarDrawer);
+                push_top_circle(self.config.show_btn_color_picker, self.color_picker_active, accent, tr.tip_color_picker.into(), 4, None, if self.color_picker_active { WidgetAction::CancelColorPicker } else { WidgetAction::StartColorPicker });
+                push_top_circle(self.config.show_btn_qr_scan, self.qr_scan_active, accent, tr.tip_qr_scan.into(), 8, None, if self.qr_scan_active { WidgetAction::CancelScreenQrScan } else { WidgetAction::StartScreenQrScan });
+                push_top_circle(self.config.show_btn_ocr, self.ocr_stage > 0, Rgba::u8(56, 189, 248, 1.0), tr.tip_ocr.into(), 5, None, if self.ocr_stage > 0 { WidgetAction::CancelScreenOcr } else { WidgetAction::StartScreenOcr });
+                push_top_circle(self.config.show_btn_airclip, self.airclip_running, Rgba::u8(52, 211, 153, 1.0), tr.tip_airclip.into(), 6, None, WidgetAction::ToggleAirClip);
+                push_top_circle(self.config.show_btn_caffeine, self.caffeine_active, Rgba::u8(251, 191, 36, 1.0), tr.tip_caffeine.into(), 7, None, WidgetAction::ToggleCaffeine);
+                let pinned_dyn: Vec<QuickApp> = self.config.quick_apps.iter().filter(|a| a.show_on_bar).cloned().collect();
+                for app in pinned_dyn {
+                    let col = Rgba::from_hex(&app.color, 1.0);
+                    push_top_circle(true, false, col, app.name, 99, Some(app.target.clone()), WidgetAction::LaunchQuickApp(app.target));
+                }
+
+                let two_top_rows = (by - (art_y - 2.0)).abs() > 1.0;
+                let title_w_dyn = if two_top_rows {
+                    (bx - meta_x + 18.0).max(80.0)
+                } else {
+                    (meta_w - 8.0).max(80.0)
+                };
+                r.draw_text(&title_str, meta_x, art_y + 22.0, title_w_dyn, 21.0, family, 14.0 * fscale, 700, Rgba::new(1.0, 1.0, 1.0, 0.98), TextAlign::Left, crisp);
+                r.draw_text(&artist_str, meta_x, art_y + 43.0, meta_w, 17.0, family, 11.8 * fscale, base_w, Rgba::new(1.0, 1.0, 1.0, 0.74), TextAlign::Left, crisp);
+
+                let lyr_off = if show_lyr { 92.0 * s } else { 0.0 };
+                let seek_y = cy + 86.0 * s + lyr_off;
+                r.draw_text(&pos_txt, cx + pad_c, seek_y, 36.0, 20.0, family, 11.0 * fscale, 600, Rgba::new(1.0, 1.0, 1.0, 0.76), TextAlign::Left, crisp);
+                let trk = RectF { x: cx + pad_c + 42.0, y: seek_y, w: (cw - pad_c * 2.0 - 84.0).max(40.0), h: 20.0 };
+                draw_slider(r, trk, pct, accent);
+                if self.media.has_session && eff_dur > 0.0 {
+                    self.widgets.push(HitItem { rect: trk, action: WidgetAction::DragSlider { id: SliderId::Seek, min: 0.0, max: self.media.duration_secs as f32 } });
+                }
+                r.draw_text(&dur_txt, cx + cw - pad_c - 36.0, seek_y, 36.0, 20.0, family, 11.0 * fscale, 600, Rgba::new(1.0, 1.0, 1.0, 0.76), TextAlign::Right, crisp);
+
+                let ctrl_y = cy + 131.0 * s + lyr_off;
+                let pv = RectF { x: cx + pad_c, y: ctrl_y - 16.0, w: 32.0, h: 32.0 };
+                let pl = RectF { x: cx + pad_c + 40.0, y: ctrl_y - 18.0, w: 36.0, h: 36.0 };
+                let nx = RectF { x: cx + pad_c + 84.0, y: ctrl_y - 16.0, w: 32.0, h: 32.0 };
+                r.draw_glass_circle_btn(pv.x + 16.0, ctrl_y, 16.0, pv.contains(self.mouse_x, self.mouse_y), false, false, accent);
+                draw_skip_icon(r, pv.x + 16.0, ctrl_y, false, Rgba::new(1.0, 1.0, 1.0, 0.96));
+                self.widgets.push(HitItem { rect: pv, action: WidgetAction::MediaPrev });
+                r.draw_glass_circle_btn(pl.x + 18.0, ctrl_y, 18.0, pl.contains(self.mouse_x, self.mouse_y), false, true, accent);
+                draw_play_pause_icon(r, pl.x + 18.0, ctrl_y, self.media.is_playing, Rgba::new(1.0, 1.0, 1.0, 0.98));
+                self.widgets.push(HitItem { rect: pl, action: WidgetAction::MediaToggle });
+                r.draw_glass_circle_btn(nx.x + 16.0, ctrl_y, 16.0, nx.contains(self.mouse_x, self.mouse_y), false, false, accent);
+                draw_skip_icon(r, nx.x + 16.0, ctrl_y, true, Rgba::new(1.0, 1.0, 1.0, 0.96));
+                self.widgets.push(HitItem { rect: nx, action: WidgetAction::MediaNext });
+                draw_eq_bars(r, cx + pad_c + 128.0, ctrl_y, self.media.is_playing, self.eq_phase, accent);
+
+                let sun_amber = Rgba::u8(251, 191, 36, 1.0);
+                let sb = RectF { x: cx + cw - pad_c - 160.0, y: ctrl_y - 13.5, w: 27.0, h: 27.0 };
+                if sb.contains(self.mouse_x, self.mouse_y) {
+                    hover_tip = Some((tr.tip_brightness, sb));
+                }
+                r.draw_glass_circle_btn(sb.x + 13.5, ctrl_y, 13.5, sb.contains(self.mouse_x, self.mouse_y), self.brightness_mode, false, sun_amber);
+                draw_sun_brightness_icon(
+                    r,
+                    sb.x + 13.5,
+                    ctrl_y,
+                    if self.brightness_mode { sun_amber } else { Rgba::new(1.0, 1.0, 1.0, 0.88) },
+                );
+                self.widgets.push(HitItem { rect: sb, action: WidgetAction::ToggleBrightnessMode });
+
+                let vb = RectF { x: cx + cw - pad_c - 129.0, y: ctrl_y - 13.5, w: 27.0, h: 27.0 };
+                r.draw_glass_circle_btn(vb.x + 13.5, ctrl_y, 13.5, vb.contains(self.mouse_x, self.mouse_y), self.volume.muted && !self.brightness_mode, false, Rgba::u8(248, 113, 113, 1.0));
+                draw_volume_icon(r, vb.x + 13.5, ctrl_y, self.volume.muted || self.volume.level == 0, Rgba::new(1.0, 1.0, 1.0, 0.96));
+                self.widgets.push(HitItem {
+                    rect: vb,
+                    action: if self.brightness_mode { WidgetAction::ToggleBrightnessMode } else { WidgetAction::ToggleMute },
+                });
+                let vt = RectF { x: vb.x + 33.0, y: ctrl_y - 10.0, w: 96.0, h: 20.0 };
+                let dyn_pct = if self.brightness_mode {
+                    (self.brightness_level as f32 / 100.0).clamp(0.05, 1.0)
+                } else {
+                    vol_pct
+                };
+                draw_slider(r, vt, dyn_pct, if self.brightness_mode { sun_amber } else { accent });
+                self.widgets.push(HitItem {
+                    rect: vt,
+                    action: WidgetAction::DragSlider {
+                        id: if self.brightness_mode { SliderId::Brightness } else { SliderId::Volume },
+                        min: if self.brightness_mode { 5.0 } else { 0.0 },
+                        max: 100.0,
+                    },
+                });
+            }
+        }
+
+        let base_card_h = self.expanded_base_card_h(style);
+        if show_lyr {
+            let stage_x = cx + pad_x;
+            let stage_y = if style == UiStyle::ClassicLiquid {
+                cy + 82.0 * s
+            } else {
+                cy + (base_card_h - 8.0) * s
+            };
+            let stage_w = (cw - pad_x * 2.0).max(80.0);
+            let stage_h = 84.0 * s;
+            let panel_tint = self.art.as_ref().map(|a| a.tint).unwrap_or(accent);
+            if style == UiStyle::IndustrialTe {
+                let prev = r.set_light_adapt(0);
+                r.fill_rounded_rect(stage_x, stage_y, stage_w, stage_h, 4.0, Rgba::u8(21, 22, 25, 0.96));
+                r.set_light_adapt(prev);
+            } else {
+                r.draw_liquid_glass_panel(stage_x, stage_y, stage_w, stage_h, 15.0 * s, panel_tint, self.config.specular_intensity);
+            }
+            let prev_lyr = if style == UiStyle::IndustrialTe { r.set_light_adapt(0) } else { r.light_adapt_mode() };
+            let (prev2_txt, prev_txt, cur_txt, next_txt) = self.resolve_lyric_window();
+            let tx = stage_x + 12.0 * s;
+            let tw = (stage_w - 24.0 * s).max(40.0);
+            let cur_sz = 13.0 * fscale;
+            let sub_sz = 11.0 * fscale;
+            let prev_wraps = !prev_txt.is_empty() && r.measure_text_width(prev_txt, family, sub_sz, 500) > tw + 1.0;
+            let cur_wraps = !cur_txt.is_empty() && r.measure_text_width(cur_txt, family, cur_sz, 700) > tw + 1.0;
+            let next_wraps = !next_txt.is_empty() && r.measure_text_width(next_txt, family, sub_sz, 500) > tw + 1.0;
+            let row_h = 16.5 * s;
+            let prev_h = if prev_wraps { 25.5 * s } else { row_h };
+            let active_h = if cur_wraps { 29.0 * s } else { 19.0 * s };
+            let next_h = if next_wraps { 25.5 * s } else { row_h };
+            let exp_gap = if prev_wraps || cur_wraps || next_wraps { 3.5 * s } else { 5.5 * s };
+            let total_h = prev_h + active_h + next_h + exp_gap * 2.0;
+            let top_y = stage_y + (stage_h - total_h) * 0.5;
+            let active_y = top_y + prev_h + exp_gap;
+            let next_y = active_y + active_h + exp_gap;
+            let t = self.lyric_anim.clamp(0.0, 1.0);
+            let ease = 1.0 - (1.0 - t).powi(3);
+            let shift = row_h * (1.0 - ease);
+            let lyr_align = self.lyric_text_align();
+            r.push_rect_clip(tx, stage_y + 2.0 * s, tw, (stage_h - 4.0 * s).max(1.0));
+            if !self.lyric_is_real {
+                let intro_title = if !self.lyric_cur_text.is_empty() { self.lyric_cur_text.as_str() } else { self.media.title.trim() };
+                draw_lyric_wrapped(r, intro_title, tx, stage_y + 6.0 * s, tw, tw, tw, (stage_h - 12.0 * s).max(20.0), family, cur_sz, 700, Rgba::new(1.0, 1.0, 1.0, 0.92), lyr_align, crisp);
+            } else {
+                if t < 0.999 && !prev2_txt.is_empty() {
+                    let a = 0.36 * (1.0 - ease);
+                    if a > 0.02 { draw_lyric_wrapped(r, prev2_txt, tx, top_y - row_h + shift, tw, tw, tw, row_h, family, sub_sz, 500, Rgba::new(1.0, 1.0, 1.0, a), lyr_align, crisp); }
+                }
+                if !prev_txt.is_empty() {
+                    let a = 0.38 + (0.96 - 0.38) * (1.0 - ease);
+                    draw_lyric_wrapped(r, prev_txt, tx, top_y + shift, tw, tw, tw, prev_h, family, sub_sz, 500, Rgba::new(1.0, 1.0, 1.0, a), lyr_align, crisp);
+                }
+                if !cur_txt.is_empty() {
+                    let a = 0.44 + (0.98 - 0.44) * ease;
+                    draw_lyric_wrapped(r, cur_txt, tx, active_y + shift, tw, tw, tw, active_h, family, cur_sz, 700, Rgba::new(1.0, 1.0, 1.0, a), lyr_align, crisp);
+                }
+                if !next_txt.is_empty() {
+                    let a = 0.44 * ease;
+                    if a > 0.02 { draw_lyric_wrapped(r, next_txt, tx, next_y + shift, tw, tw, tw, next_h, family, sub_sz, 500, Rgba::new(1.0, 1.0, 1.0, a), lyr_align, crisp); }
+                }
+            }
+            r.pop_rect_clip();
+            if style == UiStyle::IndustrialTe {
+                r.set_light_adapt(prev_lyr);
+            }
+        }
+
+        let media_base_h = ((base_card_h + if show_lyr { 92.0 } else { 0.0 }) * scale_full).min(ch);
+
+        // Inline Quick Command (`Alt + Space`), Productivity Drawer, OR Audio Output Switcher
         let picker_top = cy + media_base_h + 2.0;
         let picker_avail = (cy + ch - 10.0) - picker_top;
-        if self.quick_launcher_open && picker_avail > 28.0 {
-            r.fill_rounded_rect(
+        if self.quick_cmd_open && picker_avail > 28.0 {
+            self.render_quick_command_bar(
+                r,
                 cx + pad_x,
                 picker_top,
                 cw - pad_x * 2.0,
-                1.0,
-                0.5,
-                Rgba::new(1.0, 1.0, 1.0, 0.16),
+                accent,
+                family,
+                fscale,
+                crisp,
+                lang,
+                tr,
             );
+        } else if self.quick_launcher_open && picker_avail > 28.0 {
+            r.fill_rounded_rect(cx + pad_x, picker_top, cw - pad_x * 2.0, 1.0, 0.5, accent.with_alpha(0.22));
 
-            // Compact 4-tab switcher header: Apps | Share (Shelf+Clip) | Timer | Notes
-            let tab_y = picker_top + 4.0;
-            let mut tx_tab = cx + pad_x;
-            let tab_defs: [(u8, &str); 4] = [
-                (0, "Apps"),
-                (1, "Share"),
-                (2, "Timer"),
-                (3, "Notes"),
+            let tab_y = picker_top + 5.0;
+            let mut tx_tab = cx + pad_x + 2.0;
+            let is_te = style == UiStyle::IndustrialTe;
+            let is_pearl = style == UiStyle::VisionPearl;
+            let is_velvet = style == UiStyle::AuroraVelvet;
+            let tab_defs: [(u8, &str, &str); 5] = [
+                (0, "Apps", "01 APPS"),
+                (1, "Share", "02 SHARE"),
+                (2, "Timer", "03 TIMER"),
+                (3, "Notes", "04 NOTES"),
+                (4, tr.tab_calendar, "05 CAL"),
             ];
-            for (tid, tlbl) in tab_defs {
-                let tw = (r.measure_text_width(tlbl, family, 9.2 * fscale, 600) + 23.0).max(50.0);
-                let tr_tab = RectF {
-                    x: tx_tab,
-                    y: tab_y,
-                    w: tw,
-                    h: 20.0,
+            if !is_te {
+                let mut rail_w = 4.0f32;
+                for (_, tlbl, _) in tab_defs {
+                    rail_w += (r.measure_text_width(tlbl, family, 9.0 * fscale, 600) + 21.0).max(45.0) + 2.5;
+                }
+                let prev = r.set_light_adapt(0);
+                r.fill_rounded_rect(
+                    cx + pad_x,
+                    tab_y - 1.5,
+                    rail_w - 2.5,
+                    23.0,
+                    11.5,
+                    if is_pearl { Rgba::u8(226, 232, 240, 0.92) } else if is_velvet { Rgba::u8(16, 12, 26, 0.72) } else { Rgba::u8(6, 10, 18, 0.56) },
+                );
+                r.set_light_adapt(prev);
+            }
+            for (tid, tlbl, te_lbl) in tab_defs {
+                let disp = if is_te { te_lbl } else { tlbl };
+                let tfont = if is_te { "Consolas" } else { family };
+                let tw = if is_te {
+                    (r.measure_text_width(disp, tfont, 8.8 * fscale, 700) + 14.0).max(50.0)
+                } else {
+                    (r.measure_text_width(disp, family, 9.0 * fscale, 600) + 21.0).max(45.0)
                 };
+                let tr_tab = RectF { x: tx_tab, y: tab_y, w: tw, h: 20.0 };
                 let act = self.drawer_tab == tid;
                 let hov = tr_tab.contains(self.mouse_x, self.mouse_y);
-                r.fill_rounded_rect(
-                    tr_tab.x,
-                    tr_tab.y,
-                    tr_tab.w,
-                    tr_tab.h,
-                    9.0,
+                let prev = r.set_light_adapt(0);
+                if is_te {
                     if act {
-                        accent.with_alpha(0.24)
-                    } else {
-                        Rgba::new(1.0, 1.0, 1.0, if hov { 0.14 } else { 0.06 })
-                    },
-                );
-                if act {
-                    r.draw_rounded_rect(
-                        tr_tab.x,
-                        tr_tab.y,
-                        tr_tab.w,
-                        tr_tab.h,
-                        9.0,
-                        1.0,
-                        accent.with_alpha(0.50),
-                    );
-                }
-                let ic_col = if act {
-                    accent
+                        r.fill_rounded_rect(tr_tab.x, tr_tab.y + 18.0, tr_tab.w, 2.0, 1.0, accent);
+                        r.fill_circle(tr_tab.x + tr_tab.w - 4.5, tr_tab.y + 10.0, 2.1, accent);
+                    }
+                    r.draw_text(disp, tr_tab.x, tr_tab.y, tr_tab.w - if act { 7.0 } else { 0.0 }, tr_tab.h, "Consolas", 8.8 * fscale, if act { 700 } else { 600 }, Rgba::u8(21, 22, 25, if act { 0.98 } else { 0.62 }), TextAlign::Left, false);
                 } else {
-                    Rgba::new(1.0, 1.0, 1.0, 0.78)
-                };
-                let ic_x = tr_tab.x + 10.0;
-                let ic_y = tr_tab.y + 10.0;
-                match tid {
-                    0 => draw_apps_icon(r, ic_x, ic_y, ic_col),
-                    1 => draw_shelf_icon(r, ic_x, ic_y, ic_col),
-                    2 => draw_timer_icon(r, ic_x, ic_y, ic_col),
-                    _ => draw_note_icon(r, ic_x, ic_y, ic_col),
+                    if act && is_velvet {
+                        r.fill_hgradient_rounded_rect(tr_tab.x, tr_tab.y, tr_tab.w, tr_tab.h, 10.0, Rgba::u8(251, 113, 133, 0.95), Rgba::u8(192, 132, 252, 0.95));
+                    } else if act && is_pearl {
+                        r.fill_rounded_rect(tr_tab.x, tr_tab.y, tr_tab.w, tr_tab.h, 10.0, accent);
+                    } else if act || hov {
+                        r.fill_rounded_rect(tr_tab.x, tr_tab.y, tr_tab.w, tr_tab.h, 10.0, if act { accent.with_alpha(0.26) } else if is_pearl { Rgba::u8(15, 23, 42, 0.08) } else { Rgba::new(1.0, 1.0, 1.0, 0.10) });
+                    }
+                    let fg = if act && is_velvet { Rgba::u8(23, 19, 33, 0.98) } else if act && is_pearl { Rgba::new(1.0, 1.0, 1.0, 0.99) } else if is_pearl { Rgba::u8(51, 65, 85, 0.85) } else { Rgba::new(1.0, 1.0, 1.0, if act { 0.98 } else { 0.72 }) };
+                    let ic_x = tr_tab.x + 9.5;
+                    let ic_y = tr_tab.y + 10.0;
+                    match tid {
+                        0 => draw_apps_icon(r, ic_x, ic_y, fg),
+                        1 => draw_shelf_icon(r, ic_x, ic_y, fg),
+                        2 => draw_timer_icon(r, ic_x, ic_y, fg),
+                        3 => draw_note_icon(r, ic_x, ic_y, fg),
+                        _ => draw_calendar_icon(r, ic_x, ic_y, fg),
+                    }
+                    r.draw_text(disp, tr_tab.x + 16.5, tr_tab.y, tr_tab.w - 18.5, tr_tab.h, family, 9.0 * fscale, if act { 700 } else { 600 }, fg, TextAlign::Center, false);
                 }
-                r.draw_text(
-                    tlbl,
-                    tr_tab.x + 17.0,
-                    tr_tab.y,
-                    tr_tab.w - 19.0,
-                    tr_tab.h,
-                    family,
-                    9.2 * fscale,
-                    600,
-                    Rgba::new(1.0, 1.0, 1.0, if act { 0.98 } else { 0.72 }),
-                    TextAlign::Center,
-                    crisp,
+                r.set_light_adapt(prev);
+                self.widgets.push(HitItem { rect: tr_tab, action: WidgetAction::SetDrawerTab(tid) });
+                tx_tab += tw + if is_te { 7.0 } else { 2.5 };
+            }
+
+            // Always-accessible `>_` Quick Command button on far right of Drawer bar
+            let qcmd_btn = RectF {
+                x: cx + cw - pad_x - 20.0,
+                y: tab_y + 1.0,
+                w: 20.0,
+                h: 18.0,
+            };
+            if qcmd_btn.x >= tx_tab + 4.0 {
+                let qhov = qcmd_btn.contains(self.mouse_x, self.mouse_y);
+                if qhov {
+                    hover_tip = Some((tr.tip_quick_cmd, qcmd_btn));
+                }
+                r.fill_rounded_rect(
+                    qcmd_btn.x,
+                    qcmd_btn.y,
+                    qcmd_btn.w,
+                    qcmd_btn.h,
+                    6.5,
+                    Rgba::new(1.0, 1.0, 1.0, if qhov { 0.22 } else { 0.10 }),
+                );
+                draw_command_icon(
+                    r,
+                    qcmd_btn.x + 10.0,
+                    qcmd_btn.y + 9.0,
+                    Rgba::new(1.0, 1.0, 1.0, 0.90),
                 );
                 self.widgets.push(HitItem {
-                    rect: tr_tab,
-                    action: WidgetAction::SetDrawerTab(tid),
+                    rect: qcmd_btn,
+                    action: WidgetAction::ToggleQuickCommand,
                 });
-                tx_tab += tw + 4.0;
             }
 
             // Right-side contextual action button
-            if self.drawer_tab == 0 {
+            let right_edge_x = if qcmd_btn.x >= tx_tab + 4.0 {
+                qcmd_btn.x - 4.0
+            } else {
+                cx + cw - pad_x
+            };
+            if self.drawer_tab == 0 && right_edge_x - 40.0 >= tx_tab + 4.0 {
                 let edit_btn = RectF {
-                    x: cx + cw - pad_x - 42.0,
+                    x: right_edge_x - 40.0,
                     y: tab_y + 1.0,
-                    w: 42.0,
+                    w: 40.0,
                     h: 18.0,
                 };
                 let ehov = edit_btn.contains(self.mouse_x, self.mouse_y);
@@ -5348,7 +6692,7 @@ impl UiState {
                     edit_btn.w,
                     edit_btn.h,
                     family,
-                    9.5 * fscale,
+                    9.3 * fscale,
                     600,
                     Rgba::new(1.0, 1.0, 1.0, 0.88),
                     TextAlign::Center,
@@ -5359,8 +6703,54 @@ impl UiState {
                     action: WidgetAction::OpenQuickEditor,
                 });
             } else if self.drawer_tab == 1 {
-                let mut right_x = cx + cw - pad_x;
-                if !self.shelf.items.is_empty() || !self.clipboard.items.is_empty() {
+                let min_rx = tx_tab + 4.0;
+                let mut right_x = right_edge_x;
+                // 1-Click Screen QR Reader button (decodes ANY QR code on screen offline!)
+                if right_x - 20.0 >= min_rx {
+                    right_x -= 20.0;
+                    let qr_btn = RectF {
+                        x: right_x,
+                        y: tab_y + 1.0,
+                        w: 20.0,
+                        h: 18.0,
+                    };
+                    let qrhov = qr_btn.contains(self.mouse_x, self.mouse_y);
+                    if qrhov {
+                        hover_tip = Some((tr.tip_qr_scan, qr_btn));
+                    }
+                    r.fill_rounded_rect(
+                        qr_btn.x,
+                        qr_btn.y,
+                        qr_btn.w,
+                        qr_btn.h,
+                        6.5,
+                        if self.qr_scan_active {
+                            accent.with_alpha(0.36)
+                        } else {
+                            Rgba::new(1.0, 1.0, 1.0, if qrhov { 0.22 } else { 0.11 })
+                        },
+                    );
+                    draw_qr_icon(
+                        r,
+                        qr_btn.x + 10.0,
+                        qr_btn.y + 9.0,
+                        if self.qr_scan_active {
+                            accent
+                        } else {
+                            Rgba::new(1.0, 1.0, 1.0, 0.90)
+                        },
+                    );
+                    self.widgets.push(HitItem {
+                        rect: qr_btn,
+                        action: if self.qr_scan_active {
+                            WidgetAction::CancelScreenQrScan
+                        } else {
+                            WidgetAction::StartScreenQrScan
+                        },
+                    });
+                    right_x -= 4.0;
+                }
+                if (!self.shelf.items.is_empty() || !self.clipboard.items.is_empty()) && right_x - 42.0 >= min_rx {
                     let clr_w = 42.0;
                     right_x -= clr_w;
                     let clr_btn = RectF {
@@ -5397,7 +6787,7 @@ impl UiState {
                     });
                     right_x -= 4.0;
                 }
-                if !self.shelf.items.is_empty() {
+                if !self.shelf.items.is_empty() && right_x - 48.0 >= min_rx {
                     let drag_all_w = 48.0;
                     right_x -= drag_all_w;
                     let da_btn = RectF {
@@ -5435,113 +6825,164 @@ impl UiState {
                     right_x -= 4.0;
                 }
 
-                // Instant Pixel Color Picker button
-                let cp_w = 20.0;
-                right_x -= cp_w;
-                let cp_btn = RectF {
-                    x: right_x,
-                    y: tab_y + 1.0,
-                    w: cp_w,
-                    h: 18.0,
-                };
-                let cphov = cp_btn.contains(self.mouse_x, self.mouse_y);
-                if cphov {
-                    hover_tip = Some((tr.tip_color_picker, cp_btn));
+                // Instant Pixel Color Picker button (only show here if hidden from top-right bar)
+                if !self.config.show_btn_color_picker && right_x - 20.0 >= min_rx {
+                    let cp_w = 20.0;
+                    right_x -= cp_w;
+                    let cp_btn = RectF {
+                        x: right_x,
+                        y: tab_y + 1.0,
+                        w: cp_w,
+                        h: 18.0,
+                    };
+                    let cphov = cp_btn.contains(self.mouse_x, self.mouse_y);
+                    if cphov {
+                        hover_tip = Some((tr.tip_color_picker, cp_btn));
+                    }
+                    r.fill_rounded_rect(
+                        cp_btn.x,
+                        cp_btn.y,
+                        cp_btn.w,
+                        cp_btn.h,
+                        7.0,
+                        if self.color_picker_active {
+                            accent.with_alpha(0.36)
+                        } else {
+                            Rgba::new(1.0, 1.0, 1.0, if cphov { 0.20 } else { 0.10 })
+                        },
+                    );
+                    draw_eyedropper_icon(
+                        r,
+                        cp_btn.x + cp_btn.w * 0.5,
+                        cp_btn.y + cp_btn.h * 0.5,
+                        if self.color_picker_active {
+                            accent
+                        } else {
+                            Rgba::new(1.0, 1.0, 1.0, 0.88)
+                        },
+                    );
+                    self.widgets.push(HitItem {
+                        rect: cp_btn,
+                        action: if self.color_picker_active {
+                            WidgetAction::CancelColorPicker
+                        } else {
+                            WidgetAction::StartColorPicker
+                        },
+                    });
+                    right_x -= 4.0;
                 }
-                r.fill_rounded_rect(
-                    cp_btn.x,
-                    cp_btn.y,
-                    cp_btn.w,
-                    cp_btn.h,
-                    7.0,
-                    if self.color_picker_active {
-                        accent.with_alpha(0.36)
-                    } else {
-                        Rgba::new(1.0, 1.0, 1.0, if cphov { 0.20 } else { 0.10 })
-                    },
-                );
-                draw_eyedropper_icon(
-                    r,
-                    cp_btn.x + cp_btn.w * 0.5,
-                    cp_btn.y + cp_btn.h * 0.5,
-                    if self.color_picker_active {
-                        accent
-                    } else {
-                        Rgba::new(1.0, 1.0, 1.0, 0.88)
-                    },
-                );
-                self.widgets.push(HitItem {
-                    rect: cp_btn,
-                    action: if self.color_picker_active {
-                        WidgetAction::CancelColorPicker
-                    } else {
-                        WidgetAction::StartColorPicker
-                    },
-                });
-                right_x -= 4.0;
 
-                // Explicit Share toggle pill — only shares pinned Shelf + Clip when ON!
-                let sh_lbl = if self.airclip_running {
-                    tr.shelf_sharing
-                } else {
-                    tr.shelf_share
-                };
-                let sh_w = (r.measure_text_width(sh_lbl, family, 8.8 * fscale, 600) + 22.0)
-                    .clamp(54.0, 86.0);
-                right_x -= sh_w;
-                let sh_btn = RectF {
-                    x: right_x,
-                    y: tab_y + 1.0,
-                    w: sh_w,
-                    h: 18.0,
-                };
-                let shov = sh_btn.contains(self.mouse_x, self.mouse_y);
-                if shov {
-                    hover_tip = Some((tr.tip_airclip, sh_btn));
+                // Instant Screen OCR button (only show here if hidden from top-right bar)
+                if !self.config.show_btn_ocr && right_x - 20.0 >= min_rx {
+                    let ocr_w = 20.0;
+                    right_x -= ocr_w;
+                    let ocr_btn = RectF {
+                        x: right_x,
+                        y: tab_y + 1.0,
+                        w: ocr_w,
+                        h: 18.0,
+                    };
+                    let ocr_hov = ocr_btn.contains(self.mouse_x, self.mouse_y);
+                    if ocr_hov {
+                        hover_tip = Some((tr.tip_ocr, ocr_btn));
+                    }
+                    r.fill_rounded_rect(
+                        ocr_btn.x,
+                        ocr_btn.y,
+                        ocr_btn.w,
+                        ocr_btn.h,
+                        7.0,
+                        if self.ocr_stage > 0 {
+                            Rgba::u8(56, 189, 248, 0.34)
+                        } else {
+                            Rgba::new(1.0, 1.0, 1.0, if ocr_hov { 0.20 } else { 0.10 })
+                        },
+                    );
+                    draw_ocr_icon(
+                        r,
+                        ocr_btn.x + ocr_btn.w * 0.5,
+                        ocr_btn.y + ocr_btn.h * 0.5,
+                        if self.ocr_stage > 0 {
+                            Rgba::u8(125, 211, 252, 1.0)
+                        } else {
+                            Rgba::new(1.0, 1.0, 1.0, 0.88)
+                        },
+                    );
+                    self.widgets.push(HitItem {
+                        rect: ocr_btn,
+                        action: if self.ocr_stage > 0 {
+                            WidgetAction::CancelScreenOcr
+                        } else {
+                            WidgetAction::StartScreenOcr
+                        },
+                    });
+                    right_x -= 4.0;
                 }
-                r.fill_rounded_rect(
-                    sh_btn.x,
-                    sh_btn.y,
-                    sh_btn.w,
-                    sh_btn.h,
-                    7.0,
-                    if self.airclip_running {
-                        Rgba::u8(52, 211, 153, if shov { 0.38 } else { 0.26 })
+
+                // Explicit Share toggle pill (only show here if hidden from top-right bar)
+                if !self.config.show_btn_airclip && right_x - 56.0 >= min_rx {
+                    let sh_lbl = if self.airclip_running {
+                        tr.shelf_sharing
                     } else {
-                        Rgba::new(1.0, 1.0, 1.0, if shov { 0.20 } else { 0.11 })
-                    },
-                );
-                draw_airclip_icon(
-                    r,
-                    sh_btn.x + 10.0,
-                    sh_btn.y + sh_btn.h * 0.5,
-                    if self.airclip_running {
-                        Rgba::u8(167, 243, 208, 1.0)
-                    } else {
-                        Rgba::new(1.0, 1.0, 1.0, 0.88)
-                    },
-                );
-                r.draw_text(
-                    sh_lbl,
-                    sh_btn.x + 17.0,
-                    sh_btn.y,
-                    sh_btn.w - 20.0,
-                    sh_btn.h,
-                    family,
-                    8.8 * fscale,
-                    600,
-                    if self.airclip_running {
-                        Rgba::u8(167, 243, 208, 1.0)
-                    } else {
-                        Rgba::new(1.0, 1.0, 1.0, 0.92)
-                    },
-                    TextAlign::Center,
-                    crisp,
-                );
-                self.widgets.push(HitItem {
-                    rect: sh_btn,
-                    action: WidgetAction::ToggleAirClip,
-                });
+                        tr.shelf_share
+                    };
+                    let sh_w = (r.measure_text_width(sh_lbl, family, 8.8 * fscale, 600) + 22.0)
+                        .clamp(54.0, 86.0);
+                    right_x -= sh_w;
+                    let sh_btn = RectF {
+                        x: right_x,
+                        y: tab_y + 1.0,
+                        w: sh_w,
+                        h: 18.0,
+                    };
+                    let shov = sh_btn.contains(self.mouse_x, self.mouse_y);
+                    if shov {
+                        hover_tip = Some((tr.tip_airclip, sh_btn));
+                    }
+                    r.fill_rounded_rect(
+                        sh_btn.x,
+                        sh_btn.y,
+                        sh_btn.w,
+                        sh_btn.h,
+                        7.0,
+                        if self.airclip_running {
+                            Rgba::u8(52, 211, 153, if shov { 0.38 } else { 0.26 })
+                        } else {
+                            Rgba::new(1.0, 1.0, 1.0, if shov { 0.20 } else { 0.11 })
+                        },
+                    );
+                    draw_airclip_icon(
+                        r,
+                        sh_btn.x + 10.0,
+                        sh_btn.y + sh_btn.h * 0.5,
+                        if self.airclip_running {
+                            Rgba::u8(167, 243, 208, 1.0)
+                        } else {
+                            Rgba::new(1.0, 1.0, 1.0, 0.88)
+                        },
+                    );
+                    r.draw_text(
+                        sh_lbl,
+                        sh_btn.x + 17.0,
+                        sh_btn.y,
+                        sh_btn.w - 20.0,
+                        sh_btn.h,
+                        family,
+                        8.8 * fscale,
+                        600,
+                        if self.airclip_running {
+                            Rgba::u8(167, 243, 208, 1.0)
+                        } else {
+                            Rgba::new(1.0, 1.0, 1.0, 0.92)
+                        },
+                        TextAlign::Center,
+                        crisp,
+                    );
+                    self.widgets.push(HitItem {
+                        rect: sh_btn,
+                        action: WidgetAction::ToggleAirClip,
+                    });
+                }
             }
 
             let body_y = picker_top + 28.0;
@@ -5549,590 +6990,338 @@ impl UiState {
 
             match self.drawer_tab {
                 1 => {
-                    // Tab 1: Unified File Drop Shelf + On-Demand AirClip Share (QR)
-                    let mut shelf_top = body_y;
-                    if self.airclip_running {
-                        let ac_r = RectF {
+                    // Instant Offline QR Generator Bar (create QR for ANY URL, Wi-Fi or text without LAN server!)
+                    let body_y = self.render_custom_qr_generator_bar(
+                        r,
+                        cx + pad_x,
+                        body_y,
+                        row_w,
+                        style,
+                        accent,
+                        family,
+                        fscale,
+                        crisp,
+                        tr,
+                    );
+                    if style == UiStyle::AuroraVelvet && self.airclip_running {
+                        // STYLE C: 2-Column Parallel QR + Shelf/Clipboard Bento (Stitch Style C!)
+                        let qr_card = RectF {
                             x: cx + pad_x,
-                            y: shelf_top,
-                            w: row_w,
-                            h: 84.0,
+                            y: body_y,
+                            w: 152.0,
+                            h: 154.0,
                         };
-                        r.fill_rounded_rect(
-                            ac_r.x,
-                            ac_r.y,
-                            ac_r.w,
-                            ac_r.h,
-                            10.0,
-                            Rgba::u8(52, 211, 153, 0.11),
-                        );
-                        r.draw_rounded_rect(
-                            ac_r.x,
-                            ac_r.y,
-                            ac_r.w,
-                            ac_r.h,
-                            10.0,
-                            1.0,
-                            Rgba::u8(52, 211, 153, 0.32),
-                        );
+                        r.fill_rounded_rect(qr_card.x, qr_card.y, qr_card.w, qr_card.h, 16.0, Rgba::u8(33, 26, 49, 0.76));
+                        r.draw_rounded_rect(qr_card.x, qr_card.y, qr_card.w, qr_card.h, 16.0, 1.0, Rgba::u8(244, 114, 182, 0.22));
 
-                        // Scannable QR Code (29×29 V3-L + white quiet zone for instant iPhone Camera lock)
-                        let qr_box = 74.0;
-                        let qr_x = (ac_r.x + 5.0).round();
-                        let qr_y = (ac_r.y + 5.0).round();
-                        r.fill_rounded_rect(
-                            qr_x,
-                            qr_y,
-                            qr_box,
-                            qr_box,
-                            6.0,
-                            Rgba::new(1.0, 1.0, 1.0, 1.0),
-                        );
+                        let qr_box = 76.0;
+                        let qr_x = (qr_card.x + (qr_card.w - qr_box) * 0.5).round();
+                        let qr_y = (qr_card.y + 8.0).round();
+                        r.fill_rounded_rect(qr_x, qr_y, qr_box, qr_box, 10.0, Rgba::new(1.0, 1.0, 1.0, 1.0));
                         if let Some(ref qr) = self.airclip_qr {
-                            let pad_q = 5.0;
+                            let pad_q = 6.0;
                             let cell = (qr_box - pad_q * 2.0) / (qr.size as f32);
-                            let black = Rgba::new(0.04, 0.05, 0.07, 1.0);
+                            let black = Rgba::u8(23, 19, 33, 1.0);
                             for row in 0..qr.size {
                                 for col in 0..qr.size {
                                     if qr.is_dark(row, col) {
-                                        r.fill_rounded_rect(
-                                            qr_x + pad_q + col as f32 * cell,
-                                            qr_y + pad_q + row as f32 * cell,
-                                            cell + 0.15,
-                                            cell + 0.15,
-                                            0.0,
-                                            black,
-                                        );
+                                        r.fill_rounded_rect(qr_x + pad_q + col as f32 * cell, qr_y + pad_q + row as f32 * cell, cell + 0.15, cell + 0.15, 0.0, black);
                                     }
                                 }
                             }
                         }
 
-                        // Right info column: Title + Scan Hint + URL/PIN + Copy URL button
-                        let tx = qr_x + qr_box + 10.0;
-                        let tw = (ac_r.x + ac_r.w - tx - 8.0).max(80.0);
-                        draw_airclip_icon(
-                            r,
-                            tx + 5.0,
-                            ac_r.y + 14.0,
-                            Rgba::u8(52, 211, 153, 0.98),
-                        );
-                        r.draw_text(
-                            "AirClip · Handoff",
-                            tx + 15.0,
-                            ac_r.y + 6.0,
-                            tw - 15.0,
-                            16.0,
-                            family,
-                            10.6 * fscale,
-                            700,
-                            Rgba::u8(167, 243, 208, 1.0),
-                            TextAlign::Left,
-                            crisp,
-                        );
-                        r.draw_text(
-                            tr.airclip_scan_hint,
-                            tx,
-                            ac_r.y + 23.0,
-                            tw,
-                            15.0,
-                            family,
-                            9.6 * fscale,
-                            500,
-                            Rgba::new(1.0, 1.0, 1.0, 0.72),
-                            TextAlign::Left,
-                            crisp,
-                        );
-                        let info_line = format!("{}  •  PIN {}", self.airclip_url, self.airclip_pin);
-                        r.draw_text(
-                            &info_line,
-                            tx,
-                            ac_r.y + 39.0,
-                            tw,
-                            15.0,
-                            family,
-                            9.6 * fscale,
-                            600,
-                            Rgba::new(0.92, 1.0, 0.96, 0.96),
-                            TextAlign::Left,
-                            crisp,
-                        );
+                        let pin_str = format!("PIN {}", self.airclip_pin);
+                        r.fill_rounded_rect(qr_card.x + 40.0, qr_y + qr_box + 5.0, 72.0, 16.0, 8.0, Rgba::u8(19, 15, 30, 0.85));
+                        r.draw_text(&pin_str, qr_card.x + 40.0, qr_y + qr_box + 5.0, 72.0, 16.0, family, 9.0 * fscale, 700, Rgba::u8(253, 164, 175, 1.0), TextAlign::Center, false);
+
+                        let short_host = self.airclip_url.trim_start_matches("http://");
+                        r.draw_text(short_host, qr_card.x + 6.0, qr_y + qr_box + 22.0, qr_card.w - 12.0, 14.0, family, 8.8 * fscale, 500, Rgba::u8(233, 213, 255, 0.76), TextAlign::Center, false);
 
                         let full_url = format!("{}/?pin={}", self.airclip_url, self.airclip_pin);
-                        let is_url_copied = self
-                            .clip_copied_flash
-                            .as_ref()
-                            .map(|(s, _)| s == &full_url)
-                            .unwrap_or(false);
-                        let cu_lbl = if is_url_copied {
-                            tr.clip_copied
-                        } else {
-                            tr.airclip_copy_url
-                        };
-                        let cu_w = (r.measure_text_width(cu_lbl, family, 9.2 * fscale, 600) + 16.0)
-                            .max(66.0);
-                        let cu_r = RectF {
-                            x: tx,
-                            y: ac_r.y + 58.0,
-                            w: cu_w,
-                            h: 20.0,
-                        };
-                        r.fill_rounded_rect(
-                            cu_r.x,
-                            cu_r.y,
-                            cu_r.w,
-                            cu_r.h,
-                            6.0,
-                            Rgba::u8(52, 211, 153, if is_url_copied { 0.38 } else { 0.22 }),
-                        );
-                        r.draw_text(
-                            cu_lbl,
-                            cu_r.x,
-                            cu_r.y,
-                            cu_r.w,
-                            cu_r.h,
-                            family,
-                            9.2 * fscale,
-                            600,
-                            Rgba::u8(167, 243, 208, 1.0),
-                            TextAlign::Center,
-                            crisp,
-                        );
-                        self.widgets.push(HitItem {
-                            rect: cu_r,
-                            action: WidgetAction::ClipboardCopy(full_url),
-                        });
-                        shelf_top += 90.0;
-                    }
-                    if self.shelf.items.is_empty() && self.clipboard.items.is_empty() && !self.color_picker_active {
-                        r.draw_text(
-                            tr.shelf_empty,
-                            cx + pad_x,
-                            shelf_top + 4.0,
-                            row_w,
-                            24.0,
-                            family,
-                            10.5 * fscale,
-                            500,
-                            Rgba::new(1.0, 1.0, 1.0, 0.56),
-                            TextAlign::Center,
-                            crisp,
-                        );
-                    }
-                    let mut list_top = shelf_top;
-                    if !self.shelf.items.is_empty() {
-                        for (idx, item) in self.shelf.items.iter().take(3).enumerate() {
-                            let ry = list_top + idx as f32 * 32.0;
-                            if ry + 28.0 > cy + ch - 4.0 {
-                                break;
+                        let is_url_copied = self.clip_copied_flash.as_ref().map(|(s, _)| s == &full_url).unwrap_or(false);
+                        let cu_lbl = if is_url_copied { tr.clip_copied } else { tr.airclip_copy_url };
+                        let cu_r = RectF { x: qr_card.x + 10.0, y: qr_card.y + qr_card.h - 28.0, w: qr_card.w - 20.0, h: 22.0 };
+                        r.fill_hgradient_rounded_rect(cu_r.x, cu_r.y, cu_r.w, cu_r.h, 11.0, Rgba::u8(251, 113, 133, 0.96), Rgba::u8(192, 132, 252, 0.96));
+                        r.draw_text(cu_lbl, cu_r.x, cu_r.y, cu_r.w, cu_r.h, family, 9.4 * fscale, 700, Rgba::u8(23, 19, 33, 0.98), TextAlign::Center, false);
+                        self.widgets.push(HitItem { rect: cu_r, action: WidgetAction::ClipboardCopy(full_url) });
+
+                        let rx_col = qr_card.x + qr_card.w + 8.0;
+                        let rw_col = (cx + pad_x + row_w - rx_col).max(120.0);
+                        let mut ry_col = body_y;
+
+                        if self.ocr_stage > 0 || self.qr_scan_active {
+                            let ocr_r = RectF { x: rx_col, y: ry_col, w: rw_col, h: 28.0 };
+                            r.fill_rounded_rect(ocr_r.x, ocr_r.y, ocr_r.w, ocr_r.h, 10.0, Rgba::u8(56, 189, 248, 0.18));
+                            r.draw_text(tr.ocr_step1, ocr_r.x + 8.0, ocr_r.y, ocr_r.w - 12.0, ocr_r.h, family, 9.0 * fscale, 600, Rgba::u8(224, 242, 254, 0.98), TextAlign::Left, false);
+                            ry_col += 32.0;
+                        }
+                        if self.custom_qr_matrix.is_some() {
+                            ry_col = self.render_custom_qr_card(
+                                r, rx_col, ry_col, rw_col, style, accent, family, fscale, crisp, tr,
+                            );
+                        }
+                        if self.color_picker_active {
+                            let box_r = RectF { x: rx_col, y: ry_col, w: rw_col, h: 70.0 };
+                            self.render_color_picker_loupe(r, box_r, accent, family, fscale, crisp, lang, tr);
+                            ry_col += 74.0;
+                        }
+                        for (idx, item) in self.shelf.items.iter().take(2).enumerate() {
+                            if ry_col + 40.0 > cy + ch - 4.0 { break; }
+                            let fr = RectF { x: rx_col, y: ry_col, w: rw_col, h: 42.0 };
+                            r.fill_rounded_rect(fr.x, fr.y, fr.w, fr.h, 12.0, Rgba::u8(33, 26, 49, 0.76));
+                            r.draw_rounded_rect(fr.x, fr.y, fr.w, fr.h, 12.0, 1.0, Rgba::new(1.0, 1.0, 1.0, 0.08));
+                            draw_file_icon(r, fr.x + 12.0, fr.y + 13.0, accent);
+                            r.draw_text(&item.name, fr.x + 24.0, fr.y + 4.0, fr.w - 46.0, 15.0, family, 9.8 * fscale, 600, Rgba::new(1.0, 1.0, 1.0, 0.95), TextAlign::Left, false);
+                            let del_r = RectF { x: fr.x + fr.w - 20.0, y: fr.y + 3.0, w: 16.0, h: 16.0 };
+                            draw_close_icon(r, del_r.x + 8.0, del_r.y + 8.0, Rgba::new(1.0, 1.0, 1.0, 0.48));
+                            self.widgets.push(HitItem { rect: del_r, action: WidgetAction::ShelfRemove(idx) });
+
+                            let bw_half = (fr.w - 22.0) * 0.5;
+                            let dr_b = RectF { x: fr.x + 8.0, y: fr.y + 21.0, w: bw_half, h: 17.0 };
+                            let cp_b = RectF { x: fr.x + 14.0 + bw_half, y: fr.y + 21.0, w: bw_half, h: 17.0 };
+                            r.fill_rounded_rect(dr_b.x, dr_b.y, dr_b.w, dr_b.h, 8.5, Rgba::new(1.0, 1.0, 1.0, 0.09));
+                            r.draw_text(tr.shelf_drag, dr_b.x, dr_b.y, dr_b.w, dr_b.h, family, 8.8 * fscale, 600, Rgba::new(1.0, 1.0, 1.0, 0.90), TextAlign::Center, false);
+                            self.widgets.push(HitItem { rect: dr_b, action: WidgetAction::ShelfDragFile(item.path.clone()) });
+
+                            r.fill_rounded_rect(cp_b.x, cp_b.y, cp_b.w, cp_b.h, 8.5, accent.with_alpha(0.24));
+                            r.draw_text(tr.shelf_copy_file, cp_b.x, cp_b.y, cp_b.w, cp_b.h, family, 8.8 * fscale, 600, Rgba::u8(253, 164, 175, 1.0), TextAlign::Center, false);
+                            self.widgets.push(HitItem { rect: cp_b, action: WidgetAction::ShelfCopyFile(item.path.clone()) });
+                            ry_col += 46.0;
+                        }
+
+                        if !self.clipboard.items.is_empty() && ry_col + 44.0 <= cy + ch - 2.0 {
+                            let rem_h = (cy + ch - 8.0 - ry_col).clamp(44.0, 96.0);
+                            let cb = RectF { x: rx_col, y: ry_col, w: rw_col, h: rem_h };
+                            r.fill_rounded_rect(cb.x, cb.y, cb.w, cb.h, 12.0, Rgba::u8(33, 26, 49, 0.76));
+                            r.draw_rounded_rect(cb.x, cb.y, cb.w, cb.h, 12.0, 1.0, Rgba::new(1.0, 1.0, 1.0, 0.08));
+                            r.draw_text("CLIPBOARD", cb.x + 10.0, cb.y + 4.0, cb.w - 20.0, 13.0, family, 8.2 * fscale, 700, Rgba::u8(216, 180, 254, 0.72), TextAlign::Left, false);
+                            for (idx, txt) in self.clipboard.items.iter().take(2).enumerate() {
+                                let cy_i = cb.y + 19.0 + idx as f32 * 24.0;
+                                if cy_i + 20.0 > cb.y + cb.h { break; }
+                                let is_copied = self.clip_copied_flash.as_ref().map(|(s, _)| s == txt).unwrap_or(false);
+                                let cr_i = RectF { x: cb.x + 6.0, y: cy_i, w: cb.w - 12.0, h: 21.0 };
+                                r.fill_rounded_rect(cr_i.x, cr_i.y, cr_i.w, cr_i.h, 7.0, Rgba::u8(19, 15, 30, 0.78));
+                                let cp_lbl = if is_copied { tr.clip_copied } else { tr.clip_copy };
+                                let cp_r = RectF { x: cr_i.x + cr_i.w - 42.0, y: cr_i.y + 2.0, w: 39.0, h: 17.0 };
+                                r.fill_rounded_rect(cp_r.x, cp_r.y, cp_r.w, cp_r.h, 6.0, accent.with_alpha(0.28));
+                                r.draw_text(cp_lbl, cp_r.x, cp_r.y, cp_r.w, cp_r.h, family, 8.5 * fscale, 600, Rgba::u8(253, 164, 175, 1.0), TextAlign::Center, false);
+                                let prev_txt = txt.replace('\n', " ");
+                                r.draw_text(&prev_txt, cr_i.x + 7.0, cr_i.y, (cp_r.x - cr_i.x - 10.0).max(30.0), cr_i.h, family, 9.5 * fscale, 500, Rgba::new(1.0, 1.0, 1.0, 0.90), TextAlign::Left, false);
+                                self.widgets.push(HitItem { rect: cr_i, action: WidgetAction::ClipboardCopy(txt.clone()) });
                             }
-                            let rr = RectF {
-                                x: cx + pad_x,
-                                y: ry,
-                                w: row_w,
-                                h: 28.0,
-                            };
-                            r.fill_rounded_rect(
-                                rr.x,
-                                rr.y,
-                                rr.w,
-                                rr.h,
-                                9.0,
-                                Rgba::new(1.0, 1.0, 1.0, 0.07),
-                            );
-                            draw_file_icon(r, rr.x + 13.0, rr.y + 14.0, accent);
-
-                            let del_r = RectF {
-                                x: rr.x + rr.w - 24.0,
-                                y: rr.y + 4.0,
-                                w: 20.0,
-                                h: 20.0,
-                            };
-                            draw_close_icon(
-                                r,
-                                del_r.x + 10.0,
-                                del_r.y + 10.0,
-                                Rgba::new(1.0, 1.0, 1.0, 0.55),
-                            );
-                            self.widgets.push(HitItem {
-                                rect: del_r,
-                                action: WidgetAction::ShelfRemove(idx),
-                            });
-
-                            let open_w = (r.measure_text_width(tr.shelf_open, family, 9.2 * fscale, 600)
-                                + 12.0)
-                                .max(34.0);
-                            let open_r = RectF {
-                                x: del_r.x - open_w - 4.0,
-                                y: rr.y + 4.0,
-                                w: open_w,
-                                h: 20.0,
-                            };
-                            let ohov = open_r.contains(self.mouse_x, self.mouse_y);
-                            r.fill_rounded_rect(
-                                open_r.x,
-                                open_r.y,
-                                open_r.w,
-                                open_r.h,
-                                7.0,
-                                Rgba::new(1.0, 1.0, 1.0, if ohov { 0.18 } else { 0.10 }),
-                            );
-                            r.draw_text(
-                                tr.shelf_open,
-                                open_r.x,
-                                open_r.y,
-                                open_r.w,
-                                open_r.h,
-                                family,
-                                9.2 * fscale,
-                                600,
-                                Rgba::new(1.0, 1.0, 1.0, 0.90),
-                                TextAlign::Center,
-                                crisp,
-                            );
-                            self.widgets.push(HitItem {
-                                rect: open_r,
-                                action: WidgetAction::ShelfOpenFile(item.path.clone()),
-                            });
-
-                            let cp_w = (r.measure_text_width(
-                                tr.shelf_copy_file,
-                                family,
-                                9.2 * fscale,
-                                600,
-                            ) + 14.0)
-                                .max(54.0);
-                            let cp_r = RectF {
-                                x: open_r.x - cp_w - 4.0,
-                                y: rr.y + 4.0,
-                                w: cp_w,
-                                h: 20.0,
-                            };
-                            let cphov = cp_r.contains(self.mouse_x, self.mouse_y);
-                            r.fill_rounded_rect(
-                                cp_r.x,
-                                cp_r.y,
-                                cp_r.w,
-                                cp_r.h,
-                                7.0,
-                                accent.with_alpha(if cphov { 0.32 } else { 0.20 }),
-                            );
-                            r.draw_text(
-                                tr.shelf_copy_file,
-                                cp_r.x,
-                                cp_r.y,
-                                cp_r.w,
-                                cp_r.h,
-                                family,
-                                9.2 * fscale,
-                                600,
-                                Rgba::new(0.88, 0.96, 1.0, 0.96),
-                                TextAlign::Center,
-                                crisp,
-                            );
-                            self.widgets.push(HitItem {
-                                rect: cp_r,
-                                action: WidgetAction::ShelfCopyFile(item.path.clone()),
-                            });
-
-                            let drag_w = (r.measure_text_width(
-                                tr.shelf_drag,
-                                family,
-                                9.0 * fscale,
-                                600,
-                            ) + 12.0)
-                                .max(34.0);
-                            let drag_r = RectF {
-                                x: cp_r.x - drag_w - 4.0,
-                                y: rr.y + 4.0,
-                                w: drag_w,
-                                h: 20.0,
-                            };
-                            let dhov = drag_r.contains(self.mouse_x, self.mouse_y);
-                            r.fill_rounded_rect(
-                                drag_r.x,
-                                drag_r.y,
-                                drag_r.w,
-                                drag_r.h,
-                                7.0,
-                                Rgba::u8(52, 211, 153, if dhov { 0.32 } else { 0.18 }),
-                            );
-                            r.draw_text(
-                                tr.shelf_drag,
-                                drag_r.x,
-                                drag_r.y,
-                                drag_r.w,
-                                drag_r.h,
-                                family,
-                                9.0 * fscale,
-                                600,
-                                Rgba::u8(167, 243, 208, 0.98),
-                                TextAlign::Center,
-                                crisp,
-                            );
-                            self.widgets.push(HitItem {
-                                rect: drag_r,
-                                action: WidgetAction::ShelfDragFile(item.path.clone()),
-                            });
-
-                            let name_w = (drag_r.x - (rr.x + 26.0) - 6.0).max(40.0);
-                            let label = if item.size_label.is_empty() {
-                                item.name.clone()
+                        } else if self.shelf.items.is_empty() && self.clipboard.items.is_empty() && !self.color_picker_active && self.ocr_stage == 0 {
+                            let emp = RectF { x: rx_col, y: ry_col, w: rw_col, h: 154.0 };
+                            r.fill_rounded_rect(emp.x, emp.y, emp.w, emp.h, 16.0, Rgba::u8(33, 26, 49, 0.56));
+                            r.draw_rounded_rect(emp.x, emp.y, emp.w, emp.h, 16.0, 1.0, Rgba::new(1.0, 1.0, 1.0, 0.08));
+                            r.draw_text(tr.shelf_empty, emp.x + 10.0, emp.y + 62.0, emp.w - 20.0, 30.0, family, 9.8 * fscale, 500, Rgba::u8(216, 180, 254, 0.65), TextAlign::Center, false);
+                        }
+                    } else {
+                        let mut shelf_top = body_y;
+                        if self.airclip_running {
+                            let ac_r = RectF { x: cx + pad_x, y: shelf_top, w: row_w, h: 84.0 };
+                            let prev = r.set_light_adapt(0);
+                            if style == UiStyle::IndustrialTe {
+                                r.fill_rounded_rect(ac_r.x, ac_r.y, ac_r.w, ac_r.h, 4.0, Rgba::u8(252, 250, 245, 0.98));
+                                r.draw_rounded_rect(ac_r.x, ac_r.y, ac_r.w, ac_r.h, 4.0, 1.0, Rgba::u8(21, 22, 25, 0.25));
+                            } else if style == UiStyle::VisionPearl {
+                                r.fill_rounded_rect(ac_r.x, ac_r.y, ac_r.w, ac_r.h, 14.0, Rgba::new(1.0, 1.0, 1.0, 0.92));
+                                r.draw_rounded_rect(ac_r.x, ac_r.y, ac_r.w, ac_r.h, 14.0, 1.0, Rgba::u8(203, 213, 225, 0.75));
                             } else {
-                                format!("{} · {}", item.name, item.size_label)
-                            };
-                            r.draw_text(
-                                &label,
-                                rr.x + 26.0,
-                                rr.y,
-                                name_w,
-                                rr.h,
-                                family,
-                                10.5 * fscale,
-                                600,
-                                Rgba::new(1.0, 1.0, 1.0, 0.94),
-                                TextAlign::Left,
-                                crisp,
-                            );
-                        }
-                        list_top += self.shelf.items.len().min(3) as f32 * 32.0;
-                        if !self.clipboard.items.is_empty() {
-                            r.fill_rounded_rect(
-                                cx + pad_x,
-                                list_top + 3.0,
-                                row_w,
-                                1.0,
-                                0.5,
-                                Rgba::new(1.0, 1.0, 1.0, 0.12),
-                            );
-                            list_top += 8.0;
-                        }
-                    }
+                                r.fill_rounded_rect(ac_r.x, ac_r.y, ac_r.w, ac_r.h, 10.0, Rgba::u8(52, 211, 153, 0.11));
+                                r.draw_rounded_rect(ac_r.x, ac_r.y, ac_r.w, ac_r.h, 10.0, 1.0, Rgba::u8(52, 211, 153, 0.32));
+                            }
 
-                    // Unified Clipboard History + Instant Pixel Color Picker right inside Share tab
-                    if self.color_picker_active {
-                        let box_r = RectF {
-                            x: cx + pad_x,
-                            y: list_top,
-                            w: row_w,
-                            h: 66.0,
-                        };
-                        r.fill_rounded_rect(
-                            box_r.x,
-                            box_r.y,
-                            box_r.w,
-                            box_r.h,
-                            10.0,
-                            Rgba::new(0.0, 0.0, 0.0, 0.30),
-                        );
-                        r.draw_rounded_rect(
-                            box_r.x,
-                            box_r.y,
-                            box_r.w,
-                            box_r.h,
-                            10.0,
-                            1.0,
-                            accent.with_alpha(0.45),
-                        );
-                        // 9x9 Magnified Pixel Loupe (54x54 DIP)
-                        let lx = box_r.x + 6.0;
-                        let ly = box_r.y + 6.0;
-                        let cell = 6.0;
-                        if let Some(ref sample) = self.color_sample {
-                            for gy in 0..9 {
-                                for gx in 0..9 {
-                                    let px = sample.grid[gy * 9 + gx];
-                                    let pr = ((px >> 16) & 0xFF) as u8;
-                                    let pg = ((px >> 8) & 0xFF) as u8;
-                                    let pb = (px & 0xFF) as u8;
-                                    r.fill_rounded_rect(
-                                        lx + gx as f32 * cell,
-                                        ly + gy as f32 * cell,
-                                        cell,
-                                        cell,
-                                        0.0,
-                                        Rgba::u8(pr, pg, pb, 1.0),
-                                    );
+                            let qr_box = 72.0;
+                            let qr_x = (ac_r.x + 6.0).round();
+                            let qr_y = (ac_r.y + 6.0).round();
+                            r.fill_rounded_rect(qr_x, qr_y, qr_box, qr_box, if style == UiStyle::IndustrialTe { 2.0 } else { 6.0 }, Rgba::new(1.0, 1.0, 1.0, 1.0));
+                            if style == UiStyle::IndustrialTe {
+                                let rc = Rgba::u8(21, 22, 25, 0.85);
+                                let rl = 7.0;
+                                r.draw_line(qr_x, qr_y, qr_x + rl, qr_y, 1.3, rc);
+                                r.draw_line(qr_x, qr_y, qr_x, qr_y + rl, 1.3, rc);
+                                r.draw_line(qr_x + qr_box - rl, qr_y, qr_x + qr_box, qr_y, 1.3, rc);
+                                r.draw_line(qr_x + qr_box, qr_y, qr_x + qr_box, qr_y + rl, 1.3, rc);
+                                r.draw_line(qr_x, qr_y + qr_box - rl, qr_x, qr_y + qr_box, 1.3, rc);
+                                r.draw_line(qr_x, qr_y + qr_box, qr_x + rl, qr_y + qr_box, 1.3, rc);
+                                r.draw_line(qr_x + qr_box - rl, qr_y + qr_box, qr_x + qr_box, qr_y + qr_box, 1.3, rc);
+                                r.draw_line(qr_x + qr_box, qr_y + qr_box - rl, qr_x + qr_box, qr_y + qr_box, 1.3, rc);
+                            }
+                            if let Some(ref qr) = self.airclip_qr {
+                                let pad_q = 5.0;
+                                let cell = (qr_box - pad_q * 2.0) / (qr.size as f32);
+                                let black = Rgba::new(0.04, 0.05, 0.07, 1.0);
+                                for row in 0..qr.size {
+                                    for col in 0..qr.size {
+                                        if qr.is_dark(row, col) {
+                                            r.fill_rounded_rect(qr_x + pad_q + col as f32 * cell, qr_y + pad_q + row as f32 * cell, cell + 0.15, cell + 0.15, 0.0, black);
+                                        }
+                                    }
                                 }
                             }
-                            r.draw_rounded_rect(
-                                lx + 4.0 * cell,
-                                ly + 4.0 * cell,
-                                cell,
-                                cell,
-                                1.0,
-                                1.2,
-                                Rgba::new(1.0, 1.0, 1.0, 0.95),
-                            );
-                            let sw_x = lx + 64.0;
-                            r.fill_rounded_rect(
-                                sw_x,
-                                ly + 4.0,
-                                24.0,
-                                24.0,
-                                7.0,
-                                Rgba::u8(sample.r, sample.g, sample.b, 1.0),
-                            );
-                            r.draw_rounded_rect(
-                                sw_x,
-                                ly + 4.0,
-                                24.0,
-                                24.0,
-                                7.0,
-                                1.0,
-                                Rgba::new(1.0, 1.0, 1.0, 0.35),
-                            );
-                            r.draw_text(
-                                &sample.hex,
-                                sw_x + 32.0,
-                                ly + 2.0,
-                                box_r.w - 110.0,
-                                16.0,
-                                family,
-                                12.5 * fscale,
-                                700,
-                                Rgba::new(1.0, 1.0, 1.0, 0.96),
-                                TextAlign::Left,
-                                crisp,
-                            );
-                            r.draw_text(
-                                &sample.rgb,
-                                sw_x + 32.0,
-                                ly + 18.0,
-                                box_r.w - 110.0,
-                                14.0,
-                                family,
-                                10.0 * fscale,
-                                500,
-                                Rgba::new(1.0, 1.0, 1.0, 0.68),
-                                TextAlign::Left,
-                                crisp,
+
+                            let tx = qr_x + qr_box + 12.0;
+                            let tw = (ac_r.x + ac_r.w - tx - 86.0).max(80.0);
+                            let full_url = format!("{}/?pin={}", self.airclip_url, self.airclip_pin);
+                            let is_url_copied = self.clip_copied_flash.as_ref().map(|(s, _)| s == &full_url).unwrap_or(false);
+                            let cu_lbl = if is_url_copied { tr.clip_copied } else { tr.airclip_copy_url };
+
+                            if style == UiStyle::IndustrialTe {
+                                r.draw_text("AIRCLIP // LAN HANDOFF", tx, ac_r.y + 10.0, tw + 70.0, 14.0, "Consolas", 9.0 * fscale, 700, Rgba::u8(100, 100, 105, 0.95), TextAlign::Left, false);
+                                let host_only = self.airclip_url.trim_start_matches("http://");
+                                r.draw_text(host_only, tx, ac_r.y + 26.0, tw + 20.0, 18.0, "Consolas", 12.0 * fscale, 700, Rgba::u8(21, 22, 25, 0.98), TextAlign::Left, false);
+                                let pin_b = format!("PIN {}", self.airclip_pin);
+                                r.fill_rounded_rect(tx, ac_r.y + 49.0, 58.0, 17.0, 2.5, accent);
+                                r.draw_text(&pin_b, tx, ac_r.y + 49.0, 58.0, 17.0, "Consolas", 8.8 * fscale, 700, Rgba::new(1.0, 1.0, 1.0, 0.99), TextAlign::Center, false);
+                                r.draw_text("LOCAL MESH", tx + 65.0, ac_r.y + 49.0, 80.0, 17.0, "Consolas", 8.5 * fscale, 600, Rgba::u8(110, 110, 115, 0.9), TextAlign::Left, false);
+
+                                let cu_r = RectF { x: ac_r.x + ac_r.w - 84.0, y: ac_r.y + 29.0, w: 74.0, h: 26.0 };
+                                r.fill_rounded_rect(cu_r.x, cu_r.y, cu_r.w, cu_r.h, 3.0, Rgba::u8(21, 22, 25, 0.98));
+                                let up_cu = cu_lbl.to_uppercase();
+                                r.draw_text(&up_cu, cu_r.x, cu_r.y, cu_r.w, cu_r.h, "Consolas", 8.8 * fscale, 700, Rgba::new(1.0, 1.0, 1.0, 0.99), TextAlign::Center, false);
+                                self.widgets.push(HitItem { rect: cu_r, action: WidgetAction::ClipboardCopy(full_url) });
+                            } else if style == UiStyle::VisionPearl {
+                                r.draw_text("AirClip · Handoff", tx, ac_r.y + 12.0, tw, 16.0, family, 11.0 * fscale, 700, Rgba::u8(15, 23, 42, 0.98), TextAlign::Left, false);
+                                r.draw_text(tr.airclip_scan_hint, tx, ac_r.y + 30.0, tw + 10.0, 15.0, family, 9.6 * fscale, 500, Rgba::u8(100, 116, 139, 0.95), TextAlign::Left, false);
+                                let info_line = format!("{} · PIN {}", self.airclip_url, self.airclip_pin);
+                                r.draw_text(&info_line, tx, ac_r.y + 48.0, tw + 20.0, 15.0, family, 9.6 * fscale, 700, accent, TextAlign::Left, false);
+
+                                let cu_r = RectF { x: ac_r.x + ac_r.w - 82.0, y: ac_r.y + 29.0, w: 72.0, h: 26.0 };
+                                r.fill_rounded_rect(cu_r.x, cu_r.y, cu_r.w, cu_r.h, 13.0, accent);
+                                r.draw_text(cu_lbl, cu_r.x, cu_r.y, cu_r.w, cu_r.h, family, 9.4 * fscale, 700, Rgba::new(1.0, 1.0, 1.0, 0.99), TextAlign::Center, false);
+                                self.widgets.push(HitItem { rect: cu_r, action: WidgetAction::ClipboardCopy(full_url) });
+                            } else {
+                                draw_airclip_icon(r, tx + 5.0, ac_r.y + 14.0, Rgba::u8(52, 211, 153, 0.98));
+                                r.draw_text("AirClip · Handoff", tx + 15.0, ac_r.y + 6.0, tw + 50.0, 16.0, family, 10.6 * fscale, 700, Rgba::u8(167, 243, 208, 1.0), TextAlign::Left, crisp);
+                                r.draw_text(tr.airclip_scan_hint, tx, ac_r.y + 23.0, tw + 60.0, 15.0, family, 9.6 * fscale, 500, Rgba::new(1.0, 1.0, 1.0, 0.72), TextAlign::Left, crisp);
+                                let info_line = format!("{}  •  PIN {}", self.airclip_url, self.airclip_pin);
+                                r.draw_text(&info_line, tx, ac_r.y + 39.0, tw + 60.0, 15.0, family, 9.6 * fscale, 600, Rgba::new(0.92, 1.0, 0.96, 0.96), TextAlign::Left, crisp);
+                                let cu_w = (r.measure_text_width(cu_lbl, family, 9.2 * fscale, 600) + 16.0).max(66.0);
+                                let cu_r = RectF { x: tx, y: ac_r.y + 58.0, w: cu_w, h: 20.0 };
+                                r.fill_rounded_rect(cu_r.x, cu_r.y, cu_r.w, cu_r.h, 6.0, Rgba::u8(52, 211, 153, if is_url_copied { 0.38 } else { 0.22 }));
+                                r.draw_text(cu_lbl, cu_r.x, cu_r.y, cu_r.w, cu_r.h, family, 9.2 * fscale, 600, Rgba::u8(167, 243, 208, 1.0), TextAlign::Center, crisp);
+                                self.widgets.push(HitItem { rect: cu_r, action: WidgetAction::ClipboardCopy(full_url) });
+                            }
+                            r.set_light_adapt(prev);
+                            shelf_top += 90.0;
+                        }
+
+                        if self.custom_qr_matrix.is_some() {
+                            shelf_top = self.render_custom_qr_card(
+                                r, cx + pad_x, shelf_top, row_w, style, accent, family, fscale, crisp, tr,
                             );
                         }
-                        r.draw_text(
-                            tr.color_pick_hint,
-                            lx + 64.0,
-                            ly + 36.0,
-                            box_r.w - 76.0,
-                            20.0,
-                            family,
-                            9.6 * fscale,
-                            500,
-                            accent.with_alpha(0.92),
-                            TextAlign::Left,
-                            crisp,
-                        );
-                        list_top += 72.0;
-                    }
-                    if !self.clipboard.items.is_empty() {
-                        for (idx, txt) in self.clipboard.items.iter().take(4).enumerate() {
-                            let ry = list_top + idx as f32 * 28.0;
-                            if ry + 24.0 > cy + ch - 4.0 {
-                                break;
+
+                        if self.shelf.items.is_empty()
+                            && self.clipboard.items.is_empty()
+                            && !self.color_picker_active
+                            && self.ocr_stage == 0
+                            && !self.qr_scan_active
+                            && self.custom_qr_matrix.is_none()
+                        {
+                            r.draw_text(tr.shelf_empty, cx + pad_x, shelf_top + 4.0, row_w, 24.0, family, 10.5 * fscale, 500, Rgba::new(1.0, 1.0, 1.0, 0.56), TextAlign::Center, crisp);
+                        }
+
+                        let mut list_top = shelf_top;
+                        if self.ocr_stage > 0 || self.qr_scan_active {
+                            let ocr_r = RectF { x: cx + pad_x, y: list_top, w: row_w, h: 28.0 };
+                            r.fill_rounded_rect(ocr_r.x, ocr_r.y, ocr_r.w, ocr_r.h, 8.0, Rgba::u8(56, 189, 248, 0.16));
+                            r.draw_rounded_rect(ocr_r.x, ocr_r.y, ocr_r.w, ocr_r.h, 8.0, 1.0, Rgba::u8(56, 189, 248, 0.42));
+                            if self.qr_scan_active {
+                                draw_qr_icon(r, ocr_r.x + 14.0, ocr_r.y + ocr_r.h * 0.5, Rgba::u8(56, 189, 248, 1.0));
+                            } else {
+                                draw_ocr_icon(r, ocr_r.x + 14.0, ocr_r.y + ocr_r.h * 0.5, Rgba::u8(56, 189, 248, 1.0));
                             }
-                            let rr = RectF {
-                                x: cx + pad_x,
-                                y: ry,
-                                w: row_w,
-                                h: 24.0,
+                            let msg = if self.qr_scan_active || self.ocr_stage == 1 {
+                                tr.ocr_step1.to_string()
+                            } else if self.ocr_stage == 2 {
+                                format!("{} ({}×{} px)", tr.ocr_step2, self.ocr_cur_size.0, self.ocr_cur_size.1)
+                            } else {
+                                tr.ocr_working.to_string()
                             };
-                            let is_copied = self
-                                .clip_copied_flash
-                                .as_ref()
-                                .map(|(s, _)| s == txt)
-                                .unwrap_or(false);
-                            let hov = rr.contains(self.mouse_x, self.mouse_y);
-                            r.fill_rounded_rect(
-                                rr.x,
-                                rr.y,
-                                rr.w,
-                                rr.h,
-                                8.0,
-                                if is_copied {
-                                    Rgba::u8(52, 211, 153, 0.18)
-                                } else {
-                                    Rgba::new(1.0, 1.0, 1.0, if hov { 0.14 } else { 0.07 })
-                                },
-                            );
-                            let del_r = RectF {
-                                x: rr.x + rr.w - 22.0,
-                                y: rr.y + 2.0,
-                                w: 20.0,
-                                h: 20.0,
-                            };
-                            draw_close_icon(
-                                r,
-                                del_r.x + 10.0,
-                                del_r.y + 10.0,
-                                Rgba::new(1.0, 1.0, 1.0, 0.52),
-                            );
-                            self.widgets.push(HitItem {
-                                rect: del_r,
-                                action: WidgetAction::ClipboardRemove(idx),
-                            });
+                            r.draw_text(&msg, ocr_r.x + 26.0, ocr_r.y, ocr_r.w - 34.0, ocr_r.h, family, 9.8 * fscale, 600, Rgba::new(1.0, 1.0, 1.0, 0.94), TextAlign::Left, crisp);
+                            list_top += 34.0;
+                        }
 
-                            let cp_lbl = if is_copied { tr.clip_copied } else { tr.clip_copy };
-                            let cp_w = (r.measure_text_width(cp_lbl, family, 9.0 * fscale, 600) + 12.0)
-                                .max(42.0);
-                            let cp_r = RectF {
-                                x: del_r.x - cp_w - 4.0,
-                                y: rr.y + 3.0,
-                                w: cp_w,
-                                h: 18.0,
-                            };
-                            r.fill_rounded_rect(
-                                cp_r.x,
-                                cp_r.y,
-                                cp_r.w,
-                                cp_r.h,
-                                6.0,
-                                if is_copied {
-                                    Rgba::u8(52, 211, 153, 0.30)
-                                } else {
-                                    accent.with_alpha(if hov { 0.28 } else { 0.18 })
-                                },
-                            );
-                            r.draw_text(
-                                cp_lbl,
-                                cp_r.x,
-                                cp_r.y,
-                                cp_r.w,
-                                cp_r.h,
-                                family,
-                                9.0 * fscale,
-                                600,
-                                if is_copied {
-                                    Rgba::u8(167, 243, 208, 1.0)
-                                } else {
-                                    Rgba::new(0.88, 0.96, 1.0, 0.96)
-                                },
-                                TextAlign::Center,
-                                crisp,
-                            );
+                        if !self.shelf.items.is_empty() {
+                            let rr_rad = if style == UiStyle::IndustrialTe { 3.5 } else { 9.0 };
+                            for (idx, item) in self.shelf.items.iter().take(3).enumerate() {
+                                let ry = list_top + idx as f32 * 32.0;
+                                if ry + 28.0 > cy + ch - 4.0 { break; }
+                                let rr = RectF { x: cx + pad_x, y: ry, w: row_w, h: 28.0 };
+                                r.fill_rounded_rect(rr.x, rr.y, rr.w, rr.h, rr_rad, Rgba::new(1.0, 1.0, 1.0, 0.07));
+                                r.draw_rounded_rect(rr.x, rr.y, rr.w, rr.h, rr_rad, 1.0, Rgba::new(1.0, 1.0, 1.0, 0.12));
+                                draw_file_icon(r, rr.x + 13.0, rr.y + 14.0, accent);
 
-                            let preview = txt.replace('\n', " ");
-                            r.draw_text(
-                                &preview,
-                                rr.x + 10.0,
-                                rr.y,
-                                (cp_r.x - rr.x - 14.0).max(50.0),
-                                rr.h,
-                                family,
-                                10.4 * fscale,
-                                500,
-                                Rgba::new(1.0, 1.0, 1.0, 0.92),
-                                TextAlign::Left,
-                                crisp,
-                            );
-                            self.widgets.push(HitItem {
-                                rect: RectF {
-                                    x: rr.x,
-                                    y: rr.y,
-                                    w: (del_r.x - rr.x - 2.0).max(40.0),
-                                    h: rr.h,
-                                },
-                                action: WidgetAction::ClipboardCopy(txt.clone()),
-                            });
+                                let del_r = RectF { x: rr.x + rr.w - 24.0, y: rr.y + 4.0, w: 20.0, h: 20.0 };
+                                draw_close_icon(r, del_r.x + 10.0, del_r.y + 10.0, Rgba::new(1.0, 1.0, 1.0, 0.55));
+                                self.widgets.push(HitItem { rect: del_r, action: WidgetAction::ShelfRemove(idx) });
+
+                                let open_w = (r.measure_text_width(tr.shelf_open, family, 9.2 * fscale, 600) + 12.0).max(34.0);
+                                let open_r = RectF { x: del_r.x - open_w - 4.0, y: rr.y + 4.0, w: open_w, h: 20.0 };
+                                let ohov = open_r.contains(self.mouse_x, self.mouse_y);
+                                r.fill_rounded_rect(open_r.x, open_r.y, open_r.w, open_r.h, rr_rad.min(7.0), Rgba::new(1.0, 1.0, 1.0, if ohov { 0.18 } else { 0.10 }));
+                                r.draw_text(tr.shelf_open, open_r.x, open_r.y, open_r.w, open_r.h, family, 9.2 * fscale, 600, Rgba::new(1.0, 1.0, 1.0, 0.90), TextAlign::Center, crisp);
+                                self.widgets.push(HitItem { rect: open_r, action: WidgetAction::ShelfOpenFile(item.path.clone()) });
+
+                                let cp_w = (r.measure_text_width(tr.shelf_copy_file, family, 9.2 * fscale, 600) + 14.0).max(54.0);
+                                let cp_r = RectF { x: open_r.x - cp_w - 4.0, y: rr.y + 4.0, w: cp_w, h: 20.0 };
+                                let cphov = cp_r.contains(self.mouse_x, self.mouse_y);
+                                r.fill_rounded_rect(cp_r.x, cp_r.y, cp_r.w, cp_r.h, rr_rad.min(7.0), accent.with_alpha(if cphov { 0.28 } else { 0.16 }));
+                                r.draw_text(tr.shelf_copy_file, cp_r.x, cp_r.y, cp_r.w, cp_r.h, family, 9.2 * fscale, 600, Rgba::new(1.0, 1.0, 1.0, 0.94), TextAlign::Center, crisp);
+                                self.widgets.push(HitItem { rect: cp_r, action: WidgetAction::ShelfCopyFile(item.path.clone()) });
+
+                                let drag_w = (r.measure_text_width(tr.shelf_drag, family, 9.0 * fscale, 600) + 12.0).max(34.0);
+                                let drag_r = RectF { x: cp_r.x - drag_w - 4.0, y: rr.y + 4.0, w: drag_w, h: 20.0 };
+                                let dhov = drag_r.contains(self.mouse_x, self.mouse_y);
+                                r.fill_rounded_rect(drag_r.x, drag_r.y, drag_r.w, drag_r.h, rr_rad.min(7.0), Rgba::new(1.0, 1.0, 1.0, if dhov { 0.18 } else { 0.10 }));
+                                r.draw_text(tr.shelf_drag, drag_r.x, drag_r.y, drag_r.w, drag_r.h, family, 9.0 * fscale, 600, Rgba::new(1.0, 1.0, 1.0, 0.92), TextAlign::Center, crisp);
+                                self.widgets.push(HitItem { rect: drag_r, action: WidgetAction::ShelfDragFile(item.path.clone()) });
+
+                                let name_w = (drag_r.x - (rr.x + 26.0) - 6.0).max(40.0);
+                                let label = if item.size_label.is_empty() { item.name.clone() } else { format!("{} · {}", item.name, item.size_label) };
+                                r.draw_text(&label, rr.x + 26.0, rr.y, name_w, rr.h, family, 10.5 * fscale, 600, Rgba::new(1.0, 1.0, 1.0, 0.94), TextAlign::Left, crisp);
+                            }
+                            list_top += self.shelf.items.len().min(3) as f32 * 32.0;
+                            if !self.clipboard.items.is_empty() {
+                                r.fill_rounded_rect(cx + pad_x, list_top + 3.0, row_w, 1.0, 0.5, Rgba::new(1.0, 1.0, 1.0, 0.12));
+                                list_top += 8.0;
+                            }
+                        }
+
+                        if self.color_picker_active {
+                            let box_r = RectF { x: cx + pad_x, y: list_top, w: row_w, h: 70.0 };
+                            self.render_color_picker_loupe(r, box_r, accent, family, fscale, crisp, lang, tr);
+                            list_top += 76.0;
+                        }
+
+                        if !self.clipboard.items.is_empty() {
+                            let rr_rad = if style == UiStyle::IndustrialTe { 3.5 } else { 8.0 };
+                            for (idx, txt) in self.clipboard.items.iter().take(4).enumerate() {
+                                let ry = list_top + idx as f32 * 28.0;
+                                if ry + 24.0 > cy + ch - 4.0 { break; }
+                                let rr = RectF { x: cx + pad_x, y: ry, w: row_w, h: 24.0 };
+                                let is_copied = self.clip_copied_flash.as_ref().map(|(s, _)| s == txt).unwrap_or(false);
+                                let hov = rr.contains(self.mouse_x, self.mouse_y);
+                                r.fill_rounded_rect(rr.x, rr.y, rr.w, rr.h, rr_rad, if is_copied { Rgba::u8(52, 211, 153, 0.20) } else { Rgba::new(1.0, 1.0, 1.0, if hov { 0.14 } else { 0.07 }) });
+                                r.draw_rounded_rect(rr.x, rr.y, rr.w, rr.h, rr_rad, 1.0, Rgba::new(1.0, 1.0, 1.0, 0.12));
+                                let del_r = RectF { x: rr.x + rr.w - 22.0, y: rr.y + 2.0, w: 20.0, h: 20.0 };
+                                draw_close_icon(r, del_r.x + 10.0, del_r.y + 10.0, Rgba::new(1.0, 1.0, 1.0, 0.52));
+                                self.widgets.push(HitItem { rect: del_r, action: WidgetAction::ClipboardRemove(idx) });
+
+                                let cp_lbl = if is_copied { tr.clip_copied } else { tr.clip_copy };
+                                let cp_w = (r.measure_text_width(cp_lbl, family, 9.0 * fscale, 600) + 12.0).max(42.0);
+                                let cp_r = RectF { x: del_r.x - cp_w - 4.0, y: rr.y + 3.0, w: cp_w, h: 18.0 };
+                                r.fill_rounded_rect(cp_r.x, cp_r.y, cp_r.w, cp_r.h, rr_rad.min(6.0), if is_copied { Rgba::u8(52, 211, 153, 0.30) } else { accent.with_alpha(if hov { 0.26 } else { 0.16 }) });
+                                r.draw_text(cp_lbl, cp_r.x, cp_r.y, cp_r.w, cp_r.h, family, 9.0 * fscale, 600, Rgba::new(1.0, 1.0, 1.0, 0.95), TextAlign::Center, crisp);
+                                let preview = txt.replace('\n', " ");
+                                r.draw_text(&preview, rr.x + 10.0, rr.y, (cp_r.x - rr.x - 14.0).max(50.0), rr.h, family, 10.4 * fscale, 500, Rgba::new(1.0, 1.0, 1.0, 0.92), TextAlign::Left, crisp);
+                                self.widgets.push(HitItem {
+                                    rect: RectF { x: rr.x, y: rr.y, w: (del_r.x - rr.x - 2.0).max(40.0), h: rr.h },
+                                    action: WidgetAction::ClipboardCopy(txt.clone()),
+                                });
+                            }
                         }
                     }
                 }
@@ -6565,6 +7754,22 @@ impl UiState {
                         }
                     }
                 }
+                4 => {
+                    self.render_lunar_calendar_drawer(
+                        r,
+                        cx + pad_x,
+                        body_y,
+                        row_w,
+                        (cy + ch - 8.0 - body_y).max(120.0),
+                        style,
+                        accent,
+                        family,
+                        fscale,
+                        crisp,
+                        lang,
+                        tr,
+                    );
+                }
                 _ => {
                     // Tab 0: Quick Launch Apps & Links
                     let gap = 6.0;
@@ -6593,8 +7798,12 @@ impl UiState {
                             11.0,
                             Rgba::new(1.0, 1.0, 1.0, if hov { 0.16 } else { 0.08 }),
                         );
-                        let ic_col = Rgba::from_hex(&app.color, 0.96);
-                        draw_quick_item_icon(r, &app.icon, tr_rect.x + 15.0, tr_rect.y + 19.0, ic_col);
+                        if let Some(Some(ref icon_art)) = self.app_icon_gpu.get(&app.target) {
+                            r.draw_art_cover(icon_art, tr_rect.x + 6.0, tr_rect.y + 10.0, 18.0, 18.0, 4.5);
+                        } else {
+                            let ic_col = Rgba::from_hex(&app.color, 0.96);
+                            draw_quick_item_icon(r, &app.icon, tr_rect.x + 15.0, tr_rect.y + 19.0, ic_col);
+                        }
                         r.draw_text(
                             &app.name,
                             tr_rect.x + 28.0,
@@ -6895,7 +8104,12 @@ impl UiState {
         }
 
         // Floating Liquid Glass hover tooltip rendered cleanly on top of Expanded Island
-        if let Some((tip_text, anchor)) = hover_tip {
+        let resolved_tip: Option<(&str, RectF)> = hover_tip_owned
+            .as_ref()
+            .map(|(s, rc)| (s.as_str(), *rc))
+            .or(hover_tip);
+        if let Some((tip_text, anchor)) = resolved_tip {
+            let prev_tip = r.set_light_adapt(0);
             let tip_h = 20.0;
             let tip_w = (r.measure_text_width(tip_text, family, 9.4 * fscale, 600) + 14.0)
                 .clamp(48.0, cw - 16.0);
@@ -6933,8 +8147,629 @@ impl UiState {
                 600,
                 Rgba::new(0.96, 0.98, 1.0, 0.98),
                 TextAlign::Center,
+                false,
+            );
+            r.set_light_adapt(prev_tip);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_quick_command_bar(
+        &mut self,
+        r: &mut NativeRenderer,
+        x: f32,
+        y: f32,
+        w: f32,
+        accent: Rgba,
+        family: &str,
+        fscale: f32,
+        crisp: bool,
+        lang: Lang,
+        tr: &i18n::Strings,
+    ) {
+        use crate::services::power_suite::{parse_quick_command, QuickCommandIntent};
+        let style = self.ui_style();
+        let rad: f32 = if style == UiStyle::IndustrialTe { 4.0 } else { 10.0 };
+        r.fill_rounded_rect(x, y, w, 1.0, 0.5, accent.with_alpha(0.25));
+
+        let top_y = y + 6.0;
+        let close_r = RectF {
+            x: x + w - 24.0,
+            y: top_y + 2.0,
+            w: 22.0,
+            h: 22.0,
+        };
+        let run_r = RectF {
+            x: close_r.x - 56.0,
+            y: top_y + 1.0,
+            w: 52.0,
+            h: 24.0,
+        };
+        let inp_r = RectF {
+            x,
+            y: top_y,
+            w: (run_r.x - x - 6.0).max(120.0),
+            h: 26.0,
+        };
+        let foc = self.focused_field == Some(FieldId::QuickCommandInput);
+        r.fill_rounded_rect(
+            inp_r.x,
+            inp_r.y,
+            inp_r.w,
+            inp_r.h,
+            rad,
+            Rgba::new(0.0, 0.0, 0.0, if foc { 0.38 } else { 0.22 }),
+        );
+        r.draw_rounded_rect(
+            inp_r.x,
+            inp_r.y,
+            inp_r.w,
+            inp_r.h,
+            rad,
+            1.1,
+            if foc { accent.with_alpha(0.85) } else { Rgba::new(1.0, 1.0, 1.0, 0.16) },
+        );
+        draw_command_icon(r, inp_r.x + 13.0, inp_r.y + 13.0, accent);
+
+        let cur_query = if foc {
+            format!("{}{}", self.edit_buffer, self.ime_comp)
+        } else {
+            self.quick_cmd_draft.clone()
+        };
+        let disp_txt = if foc {
+            format!("{cur_query}|")
+        } else if cur_query.is_empty() {
+            tr.qcmd_ph.to_string()
+        } else {
+            cur_query.clone()
+        };
+        r.draw_text(
+            &disp_txt,
+            inp_r.x + 25.0,
+            inp_r.y,
+            inp_r.w - 32.0,
+            inp_r.h,
+            family,
+            10.5 * fscale,
+            if !foc && cur_query.is_empty() { 500 } else { 600 },
+            if !foc && cur_query.is_empty() {
+                Rgba::new(1.0, 1.0, 1.0, 0.44)
+            } else {
+                Rgba::new(1.0, 1.0, 1.0, 0.96)
+            },
+            TextAlign::Left,
+            crisp,
+        );
+        self.widgets.push(HitItem {
+            rect: inp_r,
+            action: WidgetAction::FocusField(FieldId::QuickCommandInput),
+        });
+
+        let rhov = run_r.contains(self.mouse_x, self.mouse_y);
+        r.fill_rounded_rect(run_r.x, run_r.y, run_r.w, run_r.h, rad.min(8.0), accent.with_alpha(if rhov { 0.36 } else { 0.22 }));
+        r.draw_text("Enter", run_r.x, run_r.y, run_r.w, run_r.h, family, 9.5 * fscale, 700, Rgba::new(1.0, 1.0, 1.0, 0.96), TextAlign::Center, crisp);
+        self.widgets.push(HitItem {
+            rect: run_r,
+            action: WidgetAction::ExecQuickCommand,
+        });
+
+        let chov = close_r.contains(self.mouse_x, self.mouse_y);
+        r.fill_rounded_rect(close_r.x, close_r.y, close_r.w, close_r.h, rad.min(8.0), Rgba::new(1.0, 1.0, 1.0, if chov { 0.18 } else { 0.08 }));
+        draw_close_icon(r, close_r.x + 11.0, close_r.y + 11.0, Rgba::new(1.0, 1.0, 1.0, 0.80));
+        self.widgets.push(HitItem {
+            rect: close_r,
+            action: WidgetAction::ToggleQuickCommand,
+        });
+
+        // Live preview card below input
+        let res_r = RectF {
+            x,
+            y: top_y + 30.0,
+            w,
+            h: 26.0,
+        };
+        r.fill_rounded_rect(res_r.x, res_r.y, res_r.w, res_r.h, rad.min(8.0), Rgba::new(1.0, 1.0, 1.0, 0.07));
+        let app_pairs: Vec<(String, String)> = self
+            .config
+            .quick_apps
+            .iter()
+            .map(|a| (a.name.clone(), a.target.clone()))
+            .collect();
+        let intent = parse_quick_command(&cur_query, &app_pairs);
+        let (preview_txt, action_badge, is_active) = match intent {
+            QuickCommandIntent::Empty => (tr.qcmd_hint_idle.to_string(), "", false),
+            QuickCommandIntent::MathResult { formatted, .. } => {
+                (format!("=  {formatted}"), tr.qcmd_enter_copy, true)
+            }
+            QuickCommandIntent::StartTimer { mins } => {
+                let lbl = match lang {
+                    Lang::Vi => format!("Pomodoro · Bắt đầu {mins} phút"),
+                    Lang::Zh => format!("番茄钟 · 开始 {mins} 分钟"),
+                    Lang::En => format!("Pomodoro · Start {mins} min"),
+                };
+                (lbl, tr.qcmd_enter_run, true)
+            }
+            QuickCommandIntent::AddNote { text } => {
+                (format!("Note · {text}"), tr.qcmd_enter_run, true)
+            }
+            QuickCommandIntent::MakeQr { text } => {
+                (format!("QR · {text}"), tr.qcmd_enter_run, true)
+            }
+            QuickCommandIntent::SetBrightness { level } => {
+                let lbl = match lang {
+                    Lang::Vi => format!("Độ sáng màn hình · {level}%"),
+                    Lang::Zh => format!("屏幕亮度 · {level}%"),
+                    Lang::En => format!("Monitor Brightness · {level}%"),
+                };
+                (lbl, tr.qcmd_enter_run, true)
+            }
+            QuickCommandIntent::FlushDnsAndPing => {
+                (tr.flush_dns_btn.to_string(), tr.qcmd_enter_run, true)
+            }
+            QuickCommandIntent::OpenStudio => {
+                (tr.studio_title.to_string(), tr.qcmd_enter_run, true)
+            }
+            QuickCommandIntent::RunBoost => {
+                (tr.cleaner_sub_boost.to_string(), tr.qcmd_enter_run, true)
+            }
+            QuickCommandIntent::ToggleCaffeine => {
+                (tr.caffeine_label.to_string(), tr.qcmd_enter_run, true)
+            }
+            QuickCommandIntent::LaunchApp { name, target } => {
+                (format!("{name}  ·  {target}"), tr.qcmd_enter_run, true)
+            }
+        };
+
+        let badge_w = if !action_badge.is_empty() {
+            (r.measure_text_width(action_badge, family, 8.8 * fscale, 700) + 14.0).max(66.0)
+        } else {
+            0.0
+        };
+        r.draw_text(
+            &preview_txt,
+            res_r.x + 10.0,
+            res_r.y,
+            (res_r.w - badge_w - 20.0).max(80.0),
+            res_r.h,
+            family,
+            if is_active { 11.4 } else { 9.5 } * fscale,
+            if is_active { 700 } else { 500 },
+            if is_active { accent } else { Rgba::new(1.0, 1.0, 1.0, 0.56) },
+            TextAlign::Left,
+            crisp,
+        );
+        if badge_w > 0.0 {
+            let br = RectF {
+                x: res_r.x + res_r.w - badge_w - 6.0,
+                y: res_r.y + 4.0,
+                w: badge_w,
+                h: 18.0,
+            };
+            r.fill_rounded_rect(br.x, br.y, br.w, br.h, 6.0, accent.with_alpha(0.22));
+            r.draw_text(action_badge, br.x, br.y, br.w, br.h, family, 8.8 * fscale, 700, Rgba::new(1.0, 1.0, 1.0, 0.95), TextAlign::Center, crisp);
+            self.widgets.push(HitItem {
+                rect: res_r,
+                action: WidgetAction::ExecQuickCommand,
+            });
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_custom_qr_generator_bar(
+        &mut self,
+        r: &mut NativeRenderer,
+        x: f32,
+        y: f32,
+        w: f32,
+        style: UiStyle,
+        accent: Rgba,
+        family: &str,
+        fscale: f32,
+        crisp: bool,
+        tr: &i18n::Strings,
+    ) -> f32 {
+        let rad: f32 = if style == UiStyle::IndustrialTe { 3.5 } else { 8.0 };
+        let clip_w = if !self.clipboard.items.is_empty() {
+            (r.measure_text_width(tr.qr_from_clip, family, 8.8 * fscale, 600) + 12.0).max(52.0)
+        } else {
+            0.0
+        };
+        let gen_w = (r.measure_text_width(tr.qr_gen_btn, family, 9.0 * fscale, 700) + 14.0).max(54.0);
+        let right_btns = gen_w + if clip_w > 0.0 { clip_w + 4.0 } else { 0.0 };
+        let inp_r = RectF {
+            x,
+            y,
+            w: (w - right_btns - 5.0).max(100.0),
+            h: 24.0,
+        };
+        let foc = self.focused_field == Some(FieldId::CustomQrInput);
+        r.fill_rounded_rect(
+            inp_r.x,
+            inp_r.y,
+            inp_r.w,
+            inp_r.h,
+            rad,
+            Rgba::new(0.0, 0.0, 0.0, if foc { 0.36 } else { 0.20 }),
+        );
+        r.draw_rounded_rect(
+            inp_r.x,
+            inp_r.y,
+            inp_r.w,
+            inp_r.h,
+            rad,
+            1.0,
+            if foc { accent.with_alpha(0.80) } else { Rgba::new(1.0, 1.0, 1.0, 0.14) },
+        );
+        draw_qr_icon(r, inp_r.x + 11.0, inp_r.y + 12.0, accent.with_alpha(0.90));
+        let txt = if foc {
+            format!("{}{}|", self.edit_buffer, self.ime_comp)
+        } else if self.custom_qr_draft.is_empty() {
+            tr.qr_gen_ph.to_string()
+        } else {
+            self.custom_qr_draft.clone()
+        };
+        r.draw_text(
+            &txt,
+            inp_r.x + 21.0,
+            inp_r.y,
+            inp_r.w - 26.0,
+            inp_r.h,
+            family,
+            9.5 * fscale,
+            500,
+            if !foc && self.custom_qr_draft.is_empty() {
+                Rgba::new(1.0, 1.0, 1.0, 0.42)
+            } else {
+                Rgba::new(1.0, 1.0, 1.0, 0.94)
+            },
+            TextAlign::Left,
+            crisp,
+        );
+        self.widgets.push(HitItem {
+            rect: inp_r,
+            action: WidgetAction::FocusField(FieldId::CustomQrInput),
+        });
+
+        let mut bx = inp_r.x + inp_r.w + 5.0;
+        let gen_r = RectF { x: bx, y, w: gen_w, h: 24.0 };
+        let ghov = gen_r.contains(self.mouse_x, self.mouse_y);
+        r.fill_rounded_rect(gen_r.x, gen_r.y, gen_r.w, gen_r.h, rad, accent.with_alpha(if ghov { 0.34 } else { 0.22 }));
+        r.draw_text(tr.qr_gen_btn, gen_r.x, gen_r.y, gen_r.w, gen_r.h, family, 9.0 * fscale, 700, Rgba::new(1.0, 1.0, 1.0, 0.96), TextAlign::Center, crisp);
+        self.widgets.push(HitItem {
+            rect: gen_r,
+            action: WidgetAction::GenerateCustomQr,
+        });
+        bx += gen_w + 4.0;
+
+        if clip_w > 0.0 {
+            let cl_r = RectF { x: bx, y, w: clip_w, h: 24.0 };
+            let chov = cl_r.contains(self.mouse_x, self.mouse_y);
+            r.fill_rounded_rect(cl_r.x, cl_r.y, cl_r.w, cl_r.h, rad, Rgba::new(1.0, 1.0, 1.0, if chov { 0.18 } else { 0.09 }));
+            r.draw_text(tr.qr_from_clip, cl_r.x, cl_r.y, cl_r.w, cl_r.h, family, 8.8 * fscale, 600, Rgba::new(1.0, 1.0, 1.0, 0.88), TextAlign::Center, crisp);
+            self.widgets.push(HitItem {
+                rect: cl_r,
+                action: WidgetAction::GenerateQrFromClipboard,
+            });
+        }
+        y + 30.0
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_custom_qr_card(
+        &mut self,
+        r: &mut NativeRenderer,
+        x: f32,
+        y: f32,
+        w: f32,
+        style: UiStyle,
+        accent: Rgba,
+        family: &str,
+        fscale: f32,
+        crisp: bool,
+        tr: &i18n::Strings,
+    ) -> f32 {
+        let Some(ref qr) = self.custom_qr_matrix else {
+            return y;
+        };
+        let card_h = 82.0;
+        let rad: f32 = if style == UiStyle::IndustrialTe { 4.0 } else { 11.0 };
+        r.fill_rounded_rect(x, y, w, card_h, rad, accent.with_alpha(0.11));
+        r.draw_rounded_rect(x, y, w, card_h, rad, 1.0, accent.with_alpha(0.35));
+
+        let prev = r.set_light_adapt(0);
+        let qr_box = 70.0;
+        let qr_x = (x + 6.0).round();
+        let qr_y = (y + 6.0).round();
+        r.fill_rounded_rect(qr_x, qr_y, qr_box, qr_box, 5.0, Rgba::new(1.0, 1.0, 1.0, 1.0));
+        let pad_q = 4.5;
+        let cell = (qr_box - pad_q * 2.0) / (qr.size as f32);
+        let dark_col = Rgba::u8(15, 23, 42, 1.0);
+        for row in 0..qr.size {
+            for col in 0..qr.size {
+                if qr.is_dark(row, col) {
+                    r.fill_rounded_rect(
+                        qr_x + pad_q + col as f32 * cell,
+                        qr_y + pad_q + row as f32 * cell,
+                        cell + 0.15,
+                        cell + 0.15,
+                        0.0,
+                        dark_col,
+                    );
+                }
+            }
+        }
+        r.set_light_adapt(prev);
+
+        let tx = qr_x + qr_box + 10.0;
+        let close_r = RectF {
+            x: x + w - 24.0,
+            y: y + 5.0,
+            w: 19.0,
+            h: 19.0,
+        };
+        draw_close_icon(r, close_r.x + 9.5, close_r.y + 9.5, Rgba::new(1.0, 1.0, 1.0, 0.68));
+        self.widgets.push(HitItem {
+            rect: close_r,
+            action: WidgetAction::ClearCustomQr,
+        });
+
+        let tw = (close_r.x - tx - 6.0).max(60.0);
+        r.draw_text(tr.qr_custom_title, tx, y + 7.0, tw, 15.0, family, 10.2 * fscale, 700, accent, TextAlign::Left, crisp);
+        let clean_txt = self.custom_qr_text.replace('\n', " ");
+        r.draw_text(&clean_txt, tx, y + 25.0, tw + 18.0, 16.0, family, 9.6 * fscale, 500, Rgba::new(1.0, 1.0, 1.0, 0.90), TextAlign::Left, crisp);
+
+        let is_copied = self.clip_copied_flash.as_ref().map(|(s, _)| s == &self.custom_qr_text).unwrap_or(false);
+        let cp_lbl = if is_copied { tr.clip_copied } else { tr.clip_copy };
+        let cp_r = RectF { x: tx, y: y + 52.0, w: 66.0, h: 20.0 };
+        r.fill_rounded_rect(cp_r.x, cp_r.y, cp_r.w, cp_r.h, 6.0, accent.with_alpha(0.24));
+        r.draw_text(cp_lbl, cp_r.x, cp_r.y, cp_r.w, cp_r.h, family, 9.0 * fscale, 600, Rgba::new(1.0, 1.0, 1.0, 0.95), TextAlign::Center, crisp);
+        self.widgets.push(HitItem {
+            rect: cp_r,
+            action: WidgetAction::ClipboardCopy(self.custom_qr_text.clone()),
+        });
+
+        y + card_h + 6.0
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_lunar_calendar_drawer(
+        &mut self,
+        r: &mut NativeRenderer,
+        x: f32,
+        y: f32,
+        w: f32,
+        _h: f32,
+        style: UiStyle,
+        accent: Rgba,
+        family: &str,
+        fscale: f32,
+        crisp: bool,
+        lang: Lang,
+        tr: &i18n::Strings,
+    ) {
+        use crate::services::power_suite::{
+            build_month_grid, jd_from_date, solar_to_lunar_vn, vietnamese_can_chi_year,
+        };
+        let (ty, tm, td) = local_today_ymd();
+        let vy = if self.cal_view_year > 0 { self.cal_view_year } else { ty };
+        let vm = if (1..=12).contains(&self.cal_view_month) { self.cal_view_month } else { tm };
+        let rad: f32 = if style == UiStyle::IndustrialTe { 3.5 } else { 10.0 };
+
+        // Left 58%: Month Solar + Vietnamese Lunar Grid; Right 40%: D-Day Countdown Manager
+        let left_w = (w * 0.58).round();
+        let right_x = x + left_w + 8.0;
+        let right_w = (w - left_w - 8.0).max(110.0);
+
+        // Header bar above calendar grid: `<` `MM / YYYY` `>` `[Today]`
+        let prev_b = RectF { x, y, w: 20.0, h: 19.0 };
+        let next_b = RectF { x: x + 94.0, y, w: 20.0, h: 19.0 };
+        r.fill_rounded_rect(prev_b.x, prev_b.y, prev_b.w, prev_b.h, 5.5, Rgba::new(1.0, 1.0, 1.0, 0.10));
+        r.draw_text("<", prev_b.x, prev_b.y, prev_b.w, prev_b.h, family, 10.0 * fscale, 700, Rgba::new(1.0, 1.0, 1.0, 0.90), TextAlign::Center, crisp);
+        self.widgets.push(HitItem { rect: prev_b, action: WidgetAction::CalPrevMonth });
+
+        let ym_lbl = match lang {
+            Lang::Vi => format!("T{vm:02} / {vy}"),
+            Lang::Zh => format!("{vy}年{vm:02}月"),
+            Lang::En => format!("{vm:02} / {vy}"),
+        };
+        r.draw_text(&ym_lbl, x + 21.0, y, 72.0, 19.0, family, 10.2 * fscale, 700, Rgba::new(1.0, 1.0, 1.0, 0.96), TextAlign::Center, crisp);
+
+        r.fill_rounded_rect(next_b.x, next_b.y, next_b.w, next_b.h, 5.5, Rgba::new(1.0, 1.0, 1.0, 0.10));
+        r.draw_text(">", next_b.x, next_b.y, next_b.w, next_b.h, family, 10.0 * fscale, 700, Rgba::new(1.0, 1.0, 1.0, 0.90), TextAlign::Center, crisp);
+        self.widgets.push(HitItem { rect: next_b, action: WidgetAction::CalNextMonth });
+
+        let tod_w = (left_w - 118.0).clamp(44.0, 68.0);
+        let tod_b = RectF { x: x + left_w - tod_w, y, w: tod_w, h: 19.0 };
+        r.fill_rounded_rect(tod_b.x, tod_b.y, tod_b.w, tod_b.h, 5.5, accent.with_alpha(0.20));
+        r.draw_text(tr.cal_today_btn, tod_b.x, tod_b.y, tod_b.w, tod_b.h, family, 8.6 * fscale, 600, accent, TextAlign::Center, crisp);
+        self.widgets.push(HitItem { rect: tod_b, action: WidgetAction::CalToday });
+
+        // Today's Vietnamese Lunar readout badge on right column header
+        let lun_today = solar_to_lunar_vn(td, tm, ty);
+        let can_chi = vietnamese_can_chi_year(lun_today.year);
+        let lun_hdr = format!(
+            "{}: {:02}/{:02}{} · {}",
+            tr.cal_lunar_prefix,
+            lun_today.day,
+            lun_today.month,
+            if lun_today.leap { "+" } else { "" },
+            can_chi
+        );
+        r.draw_text(&lun_hdr, right_x, y, right_w, 19.0, family, 9.2 * fscale, 700, accent, TextAlign::Left, crisp);
+
+        // Weekday header + 6x7 grid
+        let wdays: [&str; 7] = match lang {
+            Lang::Vi => ["T2", "T3", "T4", "T5", "T6", "T7", "CN"],
+            Lang::Zh => ["一", "二", "三", "四", "五", "六", "日"],
+            Lang::En => ["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"],
+        };
+        let gy = y + 22.0;
+        let cw_cell = left_w / 7.0;
+        for (i, wd) in wdays.iter().enumerate() {
+            let is_sun = i == 6;
+            r.draw_text(
+                wd,
+                x + i as f32 * cw_cell,
+                gy,
+                cw_cell,
+                13.0,
+                family,
+                8.2 * fscale,
+                700,
+                if is_sun { Rgba::u8(251, 113, 133, 0.90) } else { Rgba::new(1.0, 1.0, 1.0, 0.52) },
+                TextAlign::Center,
                 crisp,
             );
+        }
+
+        let grid = build_month_grid(vy, vm, ty, tm, td, &self.config.dday_events);
+        let rows_needed = if grid[35].solar_day > 0 { 6 } else { 5 };
+        let ch_cell = if rows_needed == 6 { 20.0 } else { 23.5 };
+        let cells_top = gy + 14.0;
+        for idx in 0..(rows_needed * 7) {
+            let cell = grid[idx];
+            if cell.solar_day == 0 {
+                continue;
+            }
+            let col = (idx % 7) as f32;
+            let row = (idx / 7) as f32;
+            let cr = RectF {
+                x: x + col * cw_cell + 1.0,
+                y: cells_top + row * ch_cell + 0.5,
+                w: cw_cell - 2.0,
+                h: ch_cell - 1.0,
+            };
+            if cell.is_today {
+                r.fill_rounded_rect(cr.x, cr.y, cr.w, cr.h, 5.0, accent.with_alpha(0.30));
+                r.draw_rounded_rect(cr.x, cr.y, cr.w, cr.h, 5.0, 1.0, accent.with_alpha(0.90));
+            } else if cell.is_dday {
+                r.fill_rounded_rect(cr.x, cr.y, cr.w, cr.h, 5.0, Rgba::u8(251, 191, 36, 0.20));
+            }
+            let s_txt = format!("{}", cell.solar_day);
+            r.draw_text(
+                &s_txt,
+                cr.x + 2.5,
+                cr.y + 0.5,
+                cr.w - 4.0,
+                11.0,
+                family,
+                8.8 * fscale,
+                if cell.is_today { 700 } else { 600 },
+                if idx % 7 == 6 && !cell.is_today {
+                    Rgba::u8(251, 113, 133, 0.95)
+                } else {
+                    Rgba::new(1.0, 1.0, 1.0, 0.94)
+                },
+                TextAlign::Left,
+                crisp,
+            );
+            let is_special_lunar = cell.lunar_day == 1 || cell.lunar_day == 15;
+            let l_txt = if cell.lunar_day == 1 || cell.solar_day == 1 {
+                format!("{}/{}", cell.lunar_day, cell.lunar_month)
+            } else {
+                format!("{}", cell.lunar_day)
+            };
+            r.draw_text(
+                &l_txt,
+                cr.x + 1.0,
+                cr.y + cr.h - 9.5,
+                cr.w - 2.5,
+                9.0,
+                family,
+                6.9 * fscale,
+                if is_special_lunar { 700 } else { 500 },
+                if cell.lunar_day == 1 {
+                    accent
+                } else if cell.lunar_day == 15 {
+                    Rgba::u8(251, 191, 36, 0.92)
+                } else {
+                    Rgba::new(1.0, 1.0, 1.0, 0.48)
+                },
+                TextAlign::Right,
+                false,
+            );
+        }
+
+        // Right column: D-Day Quick Creator + Countdown Cards
+        let add_b = RectF {
+            x: right_x + right_w - 24.0,
+            y: gy,
+            w: 24.0,
+            h: 22.0,
+        };
+        let inp_r = RectF {
+            x: right_x,
+            y: gy,
+            w: (right_w - 28.0).max(60.0),
+            h: 22.0,
+        };
+        let foc = self.focused_field == Some(FieldId::DDayInput);
+        r.fill_rounded_rect(inp_r.x, inp_r.y, inp_r.w, inp_r.h, rad.min(7.0), Rgba::new(0.0, 0.0, 0.0, if foc { 0.36 } else { 0.22 }));
+        r.draw_rounded_rect(inp_r.x, inp_r.y, inp_r.w, inp_r.h, rad.min(7.0), 1.0, if foc { accent.with_alpha(0.80) } else { Rgba::new(1.0, 1.0, 1.0, 0.14) });
+        let d_txt = if foc {
+            format!("{}{}|", self.edit_buffer, self.ime_comp)
+        } else if self.dday_draft.is_empty() {
+            tr.cal_dday_ph.to_string()
+        } else {
+            self.dday_draft.clone()
+        };
+        r.draw_text(
+            &d_txt,
+            inp_r.x + 6.0,
+            inp_r.y,
+            inp_r.w - 10.0,
+            inp_r.h,
+            family,
+            8.4 * fscale,
+            500,
+            if !foc && self.dday_draft.is_empty() {
+                Rgba::new(1.0, 1.0, 1.0, 0.42)
+            } else {
+                Rgba::new(1.0, 1.0, 1.0, 0.94)
+            },
+            TextAlign::Left,
+            crisp,
+        );
+        self.widgets.push(HitItem {
+            rect: inp_r,
+            action: WidgetAction::FocusField(FieldId::DDayInput),
+        });
+
+        let ahov = add_b.contains(self.mouse_x, self.mouse_y);
+        r.fill_rounded_rect(add_b.x, add_b.y, add_b.w, add_b.h, rad.min(7.0), accent.with_alpha(if ahov { 0.36 } else { 0.24 }));
+        r.draw_text("+", add_b.x, add_b.y, add_b.w, add_b.h, family, 11.5 * fscale, 700, Rgba::new(1.0, 1.0, 1.0, 0.96), TextAlign::Center, crisp);
+        self.widgets.push(HitItem { rect: add_b, action: WidgetAction::DDayAdd });
+
+        let list_y = gy + 26.0;
+        let today_jd = jd_from_date(td, tm, ty);
+        if self.config.dday_events.is_empty() {
+            r.fill_rounded_rect(right_x, list_y, right_w, 96.0, rad, Rgba::new(1.0, 1.0, 1.0, 0.05));
+            r.draw_text(tr.cal_dday_empty, right_x + 8.0, list_y + 34.0, right_w - 16.0, 28.0, family, 8.8 * fscale, 500, Rgba::new(1.0, 1.0, 1.0, 0.48), TextAlign::Center, crisp);
+        } else {
+            for (idx, ev) in self.config.dday_events.iter().take(4).enumerate() {
+                let ry = list_y + idx as f32 * 26.0;
+                let er = RectF { x: right_x, y: ry, w: right_w, h: 23.0 };
+                r.fill_rounded_rect(er.x, er.y, er.w, er.h, rad.min(7.0), Rgba::new(1.0, 1.0, 1.0, 0.07));
+                let diff = jd_from_date(ev.day, ev.month, ev.year) - today_jd;
+                let badge = if diff == 0 {
+                    "D-Day".to_string()
+                } else if diff > 0 {
+                    format!("D-{diff}")
+                } else {
+                    format!("D+{}", -diff)
+                };
+                let del_r = RectF { x: er.x + er.w - 19.0, y: er.y + 2.0, w: 17.0, h: 19.0 };
+                draw_close_icon(r, del_r.x + 8.5, del_r.y + 9.5, Rgba::new(1.0, 1.0, 1.0, 0.50));
+                self.widgets.push(HitItem { rect: del_r, action: WidgetAction::DDayRemove(idx) });
+
+                let bw = (r.measure_text_width(&badge, family, 8.2 * fscale, 700) + 10.0).max(34.0);
+                let br = RectF { x: del_r.x - bw - 2.0, y: er.y + 3.0, w: bw, h: 17.0 };
+                r.fill_rounded_rect(br.x, br.y, br.w, br.h, 5.5, accent.with_alpha(0.22));
+                r.draw_text(&badge, br.x, br.y, br.w, br.h, family, 8.2 * fscale, 700, accent, TextAlign::Center, crisp);
+
+                let ev_lbl = format!("{:02}/{:02} {}", ev.day, ev.month, ev.title);
+                r.draw_text(&ev_lbl, er.x + 6.0, er.y, (br.x - er.x - 8.0).max(30.0), er.h, family, 8.8 * fscale, 600, Rgba::new(1.0, 1.0, 1.0, 0.92), TextAlign::Left, crisp);
+            }
         }
     }
 
@@ -6952,195 +8787,607 @@ impl UiState {
         base_w: u16,
         crisp: bool,
     ) {
-        let pad = 16.0;
-        let inner_x = cx + pad;
-        let inner_w = cw - pad * 2.0;
+        let style = self.ui_style();
         let lang = Lang::from_code(&self.config.language);
         let tr = i18n::tr(lang);
-
-        // Top Row: Back + Title + [EN | VI | 中文] + Close X
-        let back_rect = RectF {
-            x: inner_x,
-            y: cy + 14.0,
-            w: 28.0,
-            h: 28.0,
-        };
-        r.fill_circle(
-            back_rect.x + 14.0,
-            back_rect.y + 14.0,
-            14.0,
-            Rgba::new(
-                1.0,
-                1.0,
-                1.0,
-                if back_rect.contains(self.mouse_x, self.mouse_y) {
-                    0.24
-                } else {
-                    0.12
-                },
-            ),
-        );
-        draw_back_icon(r, back_rect.x + 14.0, back_rect.y + 14.0, Rgba::new(1.0, 1.0, 1.0, 0.94));
-        self.widgets.push(HitItem {
-            rect: back_rect,
-            action: WidgetAction::CloseStudio,
-        });
-
-        r.draw_text(
-            tr.studio_title,
-            inner_x + 36.0,
-            cy + 14.0,
-            inner_w - 190.0,
-            28.0,
-            family,
-            13.5 * fscale,
-            700,
-            Rgba::new(1.0, 1.0, 1.0, 0.96),
-            TextAlign::Left,
-            crisp,
-        );
-
-        // Compact 1-click language switcher (EN | VI | 中文) in Studio header
-        let lang_box_w = 114.0;
-        let lang_box_h = 24.0;
-        let lang_box_x = inner_x + inner_w - 28.0 - 8.0 - lang_box_w;
-        let lang_box_y = cy + 16.0;
-        r.fill_rounded_rect(
-            lang_box_x,
-            lang_box_y,
-            lang_box_w,
-            lang_box_h,
-            12.0,
-            Rgba::new(1.0, 1.0, 1.0, 0.10),
-        );
-        let lang_items = [("EN", "en", Lang::En), ("VI", "vi", Lang::Vi), ("中文", "zh", Lang::Zh)];
-        let seg_w = (lang_box_w - 4.0) / 3.0;
-        for (i, (lbl, code, l)) in lang_items.iter().enumerate() {
-            let lr = RectF {
-                x: lang_box_x + 2.0 + i as f32 * seg_w,
-                y: lang_box_y + 2.0,
-                w: seg_w,
-                h: lang_box_h - 4.0,
-            };
-            let active = lang == *l;
-            let hov = lr.contains(self.mouse_x, self.mouse_y);
-            if active || hov {
-                r.fill_rounded_rect(
-                    lr.x,
-                    lr.y,
-                    lr.w,
-                    lr.h,
-                    10.0,
-                    if active {
-                        accent.with_alpha(0.38)
-                    } else {
-                        Rgba::new(1.0, 1.0, 1.0, 0.14)
-                    },
-                );
-            }
-            r.draw_text(
-                lbl,
-                lr.x,
-                lr.y,
-                lr.w,
-                lr.h,
-                family,
-                10.5 * fscale,
-                if active { 700 } else { 600 },
-                Rgba::new(1.0, 1.0, 1.0, if active { 1.0 } else { 0.78 }),
-                TextAlign::Center,
-                crisp,
-            );
-            self.widgets.push(HitItem {
-                rect: lr,
-                action: WidgetAction::SetLanguage(code),
-            });
-        }
-
-        let close_rect = RectF {
-            x: inner_x + inner_w - 28.0,
-            y: cy + 14.0,
-            w: 28.0,
-            h: 28.0,
-        };
-        r.fill_circle(
-            close_rect.x + 14.0,
-            close_rect.y + 14.0,
-            14.0,
-            Rgba::new(
-                1.0,
-                1.0,
-                1.0,
-                if close_rect.contains(self.mouse_x, self.mouse_y) {
-                    0.24
-                } else {
-                    0.12
-                },
-            ),
-        );
-        draw_close_icon(
-            r,
-            close_rect.x + 14.0,
-            close_rect.y + 14.0,
-            Rgba::new(1.0, 1.0, 1.0, 0.94),
-        );
-        self.widgets.push(HitItem {
-            rect: close_rect,
-            action: WidgetAction::CollapseAll,
-        });
-
-        // Row 2: 4 Clean Tabs (Engine / Glass / Island / Cleaner)
-        let nav_y = cy + 50.0;
-        let nav_h = 30.0;
-        r.fill_rounded_rect(inner_x, nav_y, inner_w, nav_h, 15.0, Rgba::new(1.0, 1.0, 1.0, 0.08));
         let tabs = [
             (StudioTab::Engine, tr.tab_engine),
             (StudioTab::Glass, tr.tab_glass),
             (StudioTab::Island, tr.tab_island),
             (StudioTab::Cleaner, tr.tab_cleaner),
         ];
-        let tab_w = (inner_w - 8.0) / 4.0;
-        for (i, (tab, label)) in tabs.iter().enumerate() {
-            let tr = RectF {
-                x: inner_x + 4.0 + i as f32 * tab_w,
-                y: nav_y + 3.0,
-                w: tab_w - 2.0,
-                h: nav_h - 6.0,
-            };
-            let active = self.studio_tab == *tab;
-            let hov = tr.contains(self.mouse_x, self.mouse_y);
-            if active || hov {
-                r.fill_rounded_rect(
-                    tr.x,
-                    tr.y,
-                    tr.w,
-                    tr.h,
-                    12.0,
-                    Rgba::new(1.0, 1.0, 1.0, if active { 0.24 } else { 0.10 }),
-                );
-            }
+        let lang_items = [("EN", "en", Lang::En), ("VI", "vi", Lang::Vi), ("中文", "zh", Lang::Zh)];
+
+        let (inner_x, inner_w, view_y, view_h) = if style == UiStyle::AuroraVelvet {
+            // STYLE C: Nordic Aurora Velvet — Compact 118px Left Sidebar Navigation Rail
+            let sb_x = cx + 10.0;
+            let sb_w = 118.0;
+            r.fill_rounded_rect(
+                sb_x - 2.0,
+                cy + 10.0,
+                sb_w + 4.0,
+                ch - 20.0,
+                18.0,
+                Rgba::u8(16, 12, 24, 0.52),
+            );
+            r.draw_line(
+                sb_x + sb_w + 8.0,
+                cy + 16.0,
+                sb_x + sb_w + 8.0,
+                cy + ch - 16.0,
+                1.0,
+                Rgba::u8(244, 114, 182, 0.16),
+            );
+
+            // Top-left Title + Back circle button
             r.draw_text(
-                label,
-                tr.x,
-                tr.y,
-                tr.w,
-                tr.h,
+                "Quanamic",
+                sb_x + 8.0,
+                cy + 18.0,
+                sb_w - 36.0,
+                24.0,
                 family,
-                12.0 * fscale,
-                600,
-                Rgba::new(1.0, 1.0, 1.0, if active { 1.0 } else { 0.76 }),
-                TextAlign::Center,
+                13.8 * fscale,
+                700,
+                Rgba::u8(250, 245, 255, 0.98),
+                TextAlign::Left,
                 crisp,
             );
+            let back_rect = RectF {
+                x: sb_x + sb_w - 26.0,
+                y: cy + 18.0,
+                w: 24.0,
+                h: 24.0,
+            };
+            let back_hov = back_rect.contains(self.mouse_x, self.mouse_y);
+            r.draw_glass_circle_btn(
+                back_rect.x + 12.0,
+                back_rect.y + 12.0,
+                12.0,
+                back_hov,
+                false,
+                false,
+                accent,
+            );
+            draw_back_icon(r, back_rect.x + 12.0, back_rect.y + 12.0, Rgba::new(1.0, 1.0, 1.0, 0.92));
             self.widgets.push(HitItem {
-                rect: tr,
-                action: WidgetAction::SelectTab(*tab),
+                rect: back_rect,
+                action: WidgetAction::CloseStudio,
             });
+
+            // Vertical Navigation Stack with Geometric Icons + Rose->Lavender Gradient Active Pill
+            let mut ny = cy + 58.0;
+            for (tab, label) in tabs.iter() {
+                let nav_r = RectF {
+                    x: sb_x + 4.0,
+                    y: ny,
+                    w: sb_w - 8.0,
+                    h: 32.0,
+                };
+                let active = self.studio_tab == *tab;
+                let hov = nav_r.contains(self.mouse_x, self.mouse_y);
+                if active {
+                    r.fill_hgradient_rounded_rect(
+                        nav_r.x,
+                        nav_r.y,
+                        nav_r.w,
+                        nav_r.h,
+                        16.0,
+                        Rgba::u8(251, 113, 133, 0.94),
+                        Rgba::u8(192, 132, 252, 0.94),
+                    );
+                } else if hov {
+                    r.fill_rounded_rect(
+                        nav_r.x,
+                        nav_r.y,
+                        nav_r.w,
+                        nav_r.h,
+                        16.0,
+                        Rgba::new(1.0, 1.0, 1.0, 0.08),
+                    );
+                }
+                let ic_col = if active {
+                    Rgba::u8(23, 19, 33, 0.98)
+                } else {
+                    Rgba::u8(233, 213, 255, 0.78)
+                };
+                let ic_x = nav_r.x + 13.0;
+                let ic_y = nav_r.y + 16.0;
+                match tab {
+                    StudioTab::Engine => draw_boost_icon(r, ic_x, ic_y, ic_col),
+                    StudioTab::Glass => draw_prism_glass_icon(r, ic_x, ic_y, ic_col),
+                    StudioTab::Island => draw_island_pill_icon(r, ic_x, ic_y, ic_col),
+                    StudioTab::Cleaner => draw_trash_icon(r, ic_x, ic_y, ic_col),
+                }
+                r.draw_text(
+                    label,
+                    nav_r.x + 25.0,
+                    nav_r.y,
+                    nav_r.w - 28.0,
+                    nav_r.h,
+                    family,
+                    11.0 * fscale,
+                    if active { 700 } else { 600 },
+                    if active {
+                        Rgba::u8(23, 19, 33, 0.98)
+                    } else {
+                        Rgba::u8(245, 240, 255, 0.80)
+                    },
+                    TextAlign::Left,
+                    false,
+                );
+                self.widgets.push(HitItem {
+                    rect: nav_r,
+                    action: WidgetAction::SelectTab(*tab),
+                });
+                ny += 38.0;
+            }
+
+            // Bottom-left Language Switcher [EN | VI | 中文] inside Sidebar
+            let lb_x = sb_x + 4.0;
+            let lb_y = cy + ch - 42.0;
+            let lb_w = sb_w - 8.0;
+            let lb_h = 24.0;
+            r.fill_rounded_rect(lb_x, lb_y, lb_w, lb_h, 12.0, Rgba::u8(10, 8, 16, 0.65));
+            r.draw_rounded_rect(lb_x, lb_y, lb_w, lb_h, 12.0, 1.0, Rgba::new(1.0, 1.0, 1.0, 0.12));
+            let seg_w = (lb_w - 4.0) / 3.0;
+            for (i, (lbl, code, l)) in lang_items.iter().enumerate() {
+                let lr = RectF {
+                    x: lb_x + 2.0 + i as f32 * seg_w,
+                    y: lb_y + 2.0,
+                    w: seg_w,
+                    h: lb_h - 4.0,
+                };
+                let active = lang == *l;
+                let hov = lr.contains(self.mouse_x, self.mouse_y);
+                if active {
+                    r.fill_rounded_rect(lr.x, lr.y, lr.w, lr.h, 10.0, accent.with_alpha(0.36));
+                } else if hov {
+                    r.fill_rounded_rect(lr.x, lr.y, lr.w, lr.h, 10.0, Rgba::new(1.0, 1.0, 1.0, 0.10));
+                }
+                r.draw_text(
+                    lbl,
+                    lr.x,
+                    lr.y,
+                    lr.w,
+                    lr.h,
+                    family,
+                    9.8 * fscale,
+                    if active { 700 } else { 600 },
+                    Rgba::new(1.0, 1.0, 1.0, if active { 0.98 } else { 0.68 }),
+                    TextAlign::Center,
+                    false,
+                );
+                self.widgets.push(HitItem {
+                    rect: lr,
+                    action: WidgetAction::SetLanguage(code),
+                });
+            }
+
+            // Top-right Close X button
+            let close_rect = RectF {
+                x: cx + cw - 38.0,
+                y: cy + 12.0,
+                w: 24.0,
+                h: 24.0,
+            };
+            let close_hov = close_rect.contains(self.mouse_x, self.mouse_y);
+            r.draw_glass_circle_btn(
+                close_rect.x + 12.0,
+                close_rect.y + 12.0,
+                12.0,
+                close_hov,
+                false,
+                false,
+                Rgba::u8(248, 113, 113, 1.0),
+            );
+            draw_close_icon(r, close_rect.x + 12.0, close_rect.y + 12.0, Rgba::new(1.0, 1.0, 1.0, 0.92));
+            self.widgets.push(HitItem {
+                rect: close_rect,
+                action: WidgetAction::CollapseAll,
+            });
+
+            let vx = sb_x + sb_w + 18.0;
+            let vw = (cx + cw - vx - 14.0).max(200.0);
+            let vy = cy + 42.0;
+            let vh = (cy + ch - vy - 12.0).max(60.0);
+            (vx, vw, vy, vh)
+        } else {
+            // STYLE A (visionOS Pearl), STYLE B (Teenage Engineering Console), or CLASSIC
+            let pad = 16.0;
+            let ix = cx + pad;
+            let iw = cw - pad * 2.0;
+            let is_te = style == UiStyle::IndustrialTe;
+            let is_pearl = style == UiStyle::VisionPearl;
+
+            let back_rect = RectF {
+                x: ix,
+                y: cy + 14.0,
+                w: 28.0,
+                h: 28.0,
+            };
+            let back_hov = back_rect.contains(self.mouse_x, self.mouse_y);
+            if is_te {
+                let prev = r.set_light_adapt(0);
+                r.fill_rounded_rect(
+                    back_rect.x,
+                    back_rect.y,
+                    28.0,
+                    28.0,
+                    4.0,
+                    Rgba::u8(253, 251, 247, if back_hov { 1.0 } else { 0.92 }),
+                );
+                r.draw_rounded_rect(back_rect.x, back_rect.y, 28.0, 28.0, 4.0, 1.0, Rgba::u8(21, 22, 25, 0.28));
+                draw_back_icon(r, back_rect.x + 14.0, back_rect.y + 14.0, Rgba::u8(21, 22, 25, 0.95));
+                r.set_light_adapt(prev);
+            } else {
+                r.draw_glass_circle_btn(
+                    back_rect.x + 14.0,
+                    back_rect.y + 14.0,
+                    14.0,
+                    back_hov,
+                    false,
+                    false,
+                    accent,
+                );
+                draw_back_icon(r, back_rect.x + 14.0, back_rect.y + 14.0, Rgba::new(1.0, 1.0, 1.0, 0.94));
+            }
+            self.widgets.push(HitItem {
+                rect: back_rect,
+                action: WidgetAction::CloseStudio,
+            });
+
+            if is_te {
+                let prev = r.set_light_adapt(0);
+                r.draw_text(
+                    "QUANAMIC STUDIO // SYS.CFG",
+                    ix + 38.0,
+                    cy + 14.0,
+                    iw - 195.0,
+                    28.0,
+                    "Consolas",
+                    12.2 * fscale,
+                    700,
+                    Rgba::u8(21, 22, 25, 0.96),
+                    TextAlign::Left,
+                    false,
+                );
+                r.set_light_adapt(prev);
+            } else {
+                if !is_pearl {
+                    r.fill_circle(ix + 41.0, cy + 28.0, 4.5, accent.with_alpha(0.28));
+                    r.fill_circle(ix + 41.0, cy + 28.0, 2.3, accent);
+                }
+                r.draw_text(
+                    tr.studio_title,
+                    ix + if is_pearl { 38.0 } else { 51.0 },
+                    cy + 14.0,
+                    iw - 205.0,
+                    28.0,
+                    family,
+                    13.8 * fscale,
+                    700,
+                    Rgba::new(0.96, 0.99, 1.0, 0.98),
+                    TextAlign::Left,
+                    crisp,
+                );
+            }
+
+            // Language switcher (EN | VI | 中文)
+            let lang_box_w = 114.0;
+            let lang_box_h = 24.0;
+            let lang_box_x = ix + iw - 28.0 - 8.0 - lang_box_w;
+            let lang_box_y = cy + 16.0;
+            let prev_la = r.set_light_adapt(0);
+            let lb_rad = if is_te { 4.0 } else { 12.0 };
+            r.fill_rounded_rect(
+                lang_box_x,
+                lang_box_y,
+                lang_box_w,
+                lang_box_h,
+                lb_rad,
+                if is_te {
+                    Rgba::u8(253, 251, 247, 0.95)
+                } else if is_pearl {
+                    Rgba::u8(226, 232, 240, 0.88)
+                } else {
+                    Rgba::u8(6, 10, 18, 0.62)
+                },
+            );
+            r.draw_rounded_rect(
+                lang_box_x,
+                lang_box_y,
+                lang_box_w,
+                lang_box_h,
+                lb_rad,
+                1.0,
+                if is_te {
+                    Rgba::u8(21, 22, 25, 0.26)
+                } else if is_pearl {
+                    Rgba::u8(148, 163, 184, 0.30)
+                } else {
+                    Rgba::new(1.0, 1.0, 1.0, 0.12)
+                },
+            );
+            let seg_w = (lang_box_w - 4.0) / 3.0;
+            for (i, (lbl, code, l)) in lang_items.iter().enumerate() {
+                let lr = RectF {
+                    x: lang_box_x + 2.0 + i as f32 * seg_w,
+                    y: lang_box_y + 2.0,
+                    w: seg_w,
+                    h: lang_box_h - 4.0,
+                };
+                let active = lang == *l;
+                let hov = lr.contains(self.mouse_x, self.mouse_y);
+                let sr = if is_te { 3.0 } else { 10.0 };
+                if active {
+                    r.fill_rounded_rect(
+                        lr.x,
+                        lr.y,
+                        lr.w,
+                        lr.h,
+                        sr,
+                        if is_te || is_pearl { accent } else { accent.with_alpha(0.26) },
+                    );
+                } else if hov {
+                    r.fill_rounded_rect(
+                        lr.x,
+                        lr.y,
+                        lr.w,
+                        lr.h,
+                        sr,
+                        if is_te || is_pearl {
+                            Rgba::u8(15, 23, 42, 0.08)
+                        } else {
+                            Rgba::new(1.0, 1.0, 1.0, 0.10)
+                        },
+                    );
+                }
+                let txt_col = if active && (is_te || is_pearl) {
+                    Rgba::new(1.0, 1.0, 1.0, 0.99)
+                } else if is_te || is_pearl {
+                    Rgba::u8(30, 41, 59, 0.78)
+                } else {
+                    Rgba::new(1.0, 1.0, 1.0, if active { 1.0 } else { 0.72 })
+                };
+                r.draw_text(
+                    lbl,
+                    lr.x,
+                    lr.y,
+                    lr.w,
+                    lr.h,
+                    family,
+                    10.2 * fscale,
+                    if active { 700 } else { 600 },
+                    txt_col,
+                    TextAlign::Center,
+                    false,
+                );
+                self.widgets.push(HitItem {
+                    rect: lr,
+                    action: WidgetAction::SetLanguage(code),
+                });
+            }
+
+            let close_rect = RectF {
+                x: ix + iw - 28.0,
+                y: cy + 14.0,
+                w: 28.0,
+                h: 28.0,
+            };
+            let close_hov = close_rect.contains(self.mouse_x, self.mouse_y);
+            if is_te {
+                r.fill_rounded_rect(
+                    close_rect.x,
+                    close_rect.y,
+                    28.0,
+                    28.0,
+                    4.0,
+                    if close_hov {
+                        Rgba::u8(255, 77, 0, 0.16)
+                    } else {
+                        Rgba::u8(253, 251, 247, 0.92)
+                    },
+                );
+                r.draw_rounded_rect(close_rect.x, close_rect.y, 28.0, 28.0, 4.0, 1.0, Rgba::u8(21, 22, 25, 0.28));
+                draw_close_icon(r, close_rect.x + 14.0, close_rect.y + 14.0, Rgba::u8(21, 22, 25, 0.95));
+            } else {
+                r.set_light_adapt(prev_la);
+                r.draw_glass_circle_btn(
+                    close_rect.x + 14.0,
+                    close_rect.y + 14.0,
+                    14.0,
+                    close_hov,
+                    false,
+                    false,
+                    Rgba::u8(248, 113, 113, 1.0),
+                );
+                draw_close_icon(r, close_rect.x + 14.0, close_rect.y + 14.0, Rgba::new(1.0, 1.0, 1.0, 0.94));
+            }
+            self.widgets.push(HitItem {
+                rect: close_rect,
+                action: WidgetAction::CollapseAll,
+            });
+
+            // Row 2: 4 Tabs (Engine / Glass / Island / Cleaner)
+            let nav_y = cy + 50.0;
+            let nav_h = 30.0;
+            r.set_light_adapt(0);
+            let nav_rad = if is_te { 5.0 } else { 15.0 };
+            r.fill_rounded_rect(
+                ix,
+                nav_y,
+                iw,
+                nav_h,
+                nav_rad,
+                if is_te {
+                    Rgba::u8(235, 231, 221, 0.95)
+                } else if is_pearl {
+                    Rgba::u8(226, 232, 240, 0.85)
+                } else {
+                    Rgba::u8(6, 10, 18, 0.60)
+                },
+            );
+            r.draw_rounded_rect(
+                ix,
+                nav_y,
+                iw,
+                nav_h,
+                nav_rad,
+                1.0,
+                if is_te {
+                    Rgba::u8(21, 22, 25, 0.22)
+                } else if is_pearl {
+                    Rgba::u8(148, 163, 184, 0.25)
+                } else {
+                    Rgba::new(1.0, 1.0, 1.0, 0.11)
+                },
+            );
+            let tab_w = (iw - 8.0) / 4.0;
+            for (i, (tab, label)) in tabs.iter().enumerate() {
+                let tab_r = RectF {
+                    x: ix + 4.0 + i as f32 * tab_w,
+                    y: nav_y + 3.0,
+                    w: tab_w - 2.0,
+                    h: nav_h - 6.0,
+                };
+                let active = self.studio_tab == *tab;
+                let hov = tab_r.contains(self.mouse_x, self.mouse_y);
+                let tr_rad = if is_te { 4.0 } else { 12.0 };
+                if active {
+                    r.fill_rounded_rect(
+                        tab_r.x,
+                        tab_r.y,
+                        tab_r.w,
+                        tab_r.h,
+                        tr_rad,
+                        if is_te {
+                            Rgba::u8(21, 22, 25, 0.98)
+                        } else if is_pearl {
+                            accent
+                        } else {
+                            accent.with_alpha(0.24)
+                        },
+                    );
+                } else if hov {
+                    r.fill_rounded_rect(
+                        tab_r.x,
+                        tab_r.y,
+                        tab_r.w,
+                        tab_r.h,
+                        tr_rad,
+                        if is_te || is_pearl {
+                            Rgba::u8(15, 23, 42, 0.08)
+                        } else {
+                            Rgba::new(1.0, 1.0, 1.0, 0.08)
+                        },
+                    );
+                }
+                if active && is_te {
+                    r.fill_circle(tab_r.x + 14.0, tab_r.y + tab_r.h * 0.5, 2.6, accent);
+                } else if active && !is_pearl {
+                    r.draw_rounded_rect(tab_r.x, tab_r.y, tab_r.w, tab_r.h, tr_rad, 1.0, accent.with_alpha(0.78));
+                }
+                let tab_txt = if is_te {
+                    label.to_uppercase()
+                } else {
+                    (*label).to_string()
+                };
+                let fg = if active {
+                    Rgba::new(1.0, 1.0, 1.0, 0.99)
+                } else if is_te || is_pearl {
+                    Rgba::u8(51, 65, 85, 0.82)
+                } else {
+                    Rgba::new(1.0, 1.0, 1.0, 0.72)
+                };
+                r.draw_text(
+                    &tab_txt,
+                    tab_r.x + if active && is_te { 8.0 } else { 0.0 },
+                    tab_r.y,
+                    tab_r.w - if active && is_te { 8.0 } else { 0.0 },
+                    tab_r.h,
+                    family,
+                    if is_te { 10.6 } else { 11.8 } * fscale,
+                    if active { 700 } else { 600 },
+                    fg,
+                    TextAlign::Center,
+                    false,
+                );
+                self.widgets.push(HitItem {
+                    rect: tab_r,
+                    action: WidgetAction::SelectTab(*tab),
+                });
+            }
+            r.set_light_adapt(prev_la);
+
+            let vy = nav_y + nav_h + 10.0;
+            let vh = (cy + ch - vy - 12.0).max(60.0);
+            (ix, iw, vy, vh)
+        };
+
+        // Always-accessible 1-click compact Style Switcher Pill in Studio top-right (when in Velvet Sidebar mode)
+        let dyn_col = Rgba::from_hex(&self.config.accent_color, 1.0);
+        if style == UiStyle::AuroraVelvet {
+            let st_items: [(&str, &str, Rgba); 4] = [
+                ("vision", tr.style_vision, Rgba::u8(79, 70, 229, 1.0)),
+                ("industrial", tr.style_industrial, Rgba::u8(255, 77, 0, 1.0)),
+                ("velvet", tr.style_velvet, Rgba::u8(251, 113, 133, 1.0)),
+                ("dynamic", tr.style_classic, dyn_col),
+            ];
+            let bar_w = (inner_w - 30.0).min(344.0);
+            let seg = bar_w / 4.0;
+            for (idx, (sid, slbl, scol)) in st_items.iter().enumerate() {
+                let sr = RectF {
+                    x: inner_x + idx as f32 * seg,
+                    y: cy + 13.0,
+                    w: seg - 4.0,
+                    h: 22.0,
+                };
+                let act = self.is_style_id_active(sid);
+                let hov = sr.contains(self.mouse_x, self.mouse_y);
+                r.fill_rounded_rect(
+                    sr.x,
+                    sr.y,
+                    sr.w,
+                    sr.h,
+                    11.0,
+                    if act {
+                        scol.with_alpha(0.32)
+                    } else {
+                        Rgba::new(1.0, 1.0, 1.0, if hov { 0.14 } else { 0.06 })
+                    },
+                );
+                if act {
+                    r.draw_rounded_rect(sr.x, sr.y, sr.w, sr.h, 11.0, 1.0, scol.with_alpha(0.85));
+                }
+                r.fill_circle(sr.x + 7.5, sr.y + 11.0, 2.5, *scol);
+                let avail_s = (sr.w - 14.0).max(28.0);
+                let mut sz_s = 9.2 * fscale;
+                let w_s = r.measure_text_width(slbl, family, sz_s, 700);
+                if w_s > avail_s {
+                    sz_s = (sz_s * (avail_s / w_s)).max(7.8);
+                }
+                r.draw_text(
+                    slbl,
+                    sr.x + 12.0,
+                    sr.y,
+                    avail_s,
+                    sr.h,
+                    family,
+                    sz_s,
+                    if act { 700 } else { 600 },
+                    Rgba::new(1.0, 1.0, 1.0, if act { 0.98 } else { 0.74 }),
+                    TextAlign::Center,
+                    false,
+                );
+                self.widgets.push(HitItem {
+                    rect: sr,
+                    action: WidgetAction::SetUiStyle(sid),
+                });
+            }
         }
 
         // Scrollable content viewport
-        let view_y = nav_y + nav_h + 10.0;
-        let view_h = (cy + ch - view_y - 12.0).max(60.0);
         r.push_rect_clip(inner_x, view_y, inner_w, view_h);
 
         let mut y = view_y - self.scroll_y;
@@ -7163,10 +9410,78 @@ impl UiState {
                 tr,
             );
         } else {
+        if style != UiStyle::AuroraVelvet
+            && matches!(self.studio_tab, StudioTab::Engine | StudioTab::Cleaner)
+        {
+            let st_quick: [(&str, &str, Rgba); 4] = [
+                ("vision", tr.style_vision, Rgba::u8(79, 70, 229, 1.0)),
+                ("industrial", tr.style_industrial, Rgba::u8(255, 77, 0, 1.0)),
+                ("velvet", tr.style_velvet, Rgba::u8(251, 113, 133, 1.0)),
+                ("dynamic", tr.style_classic, dyn_col),
+            ];
+            let qw = (row_w - 18.0) / 4.0;
+            let qrad = if style == UiStyle::IndustrialTe { 4.0 } else { 10.0 };
+            for (i, (sid, slbl, scol)) in st_quick.iter().enumerate() {
+                let qr = RectF {
+                    x: inner_x + i as f32 * (qw + 6.0),
+                    y,
+                    w: qw,
+                    h: 26.0,
+                };
+                let act = self.is_style_id_active(sid);
+                let hov = qr.contains(self.mouse_x, self.mouse_y);
+                r.fill_rounded_rect(
+                    qr.x,
+                    qr.y,
+                    qr.w,
+                    qr.h,
+                    qrad,
+                    if act {
+                        scol.with_alpha(0.24)
+                    } else {
+                        Rgba::new(1.0, 1.0, 1.0, if hov { 0.14 } else { 0.07 })
+                    },
+                );
+                r.draw_rounded_rect(
+                    qr.x,
+                    qr.y,
+                    qr.w,
+                    qr.h,
+                    qrad,
+                    1.0,
+                    if act {
+                        scol.with_alpha(0.88)
+                    } else {
+                        Rgba::new(1.0, 1.0, 1.0, 0.14)
+                    },
+                );
+                r.fill_circle(qr.x + 10.0, qr.y + 13.0, 2.8, *scol);
+                r.draw_text(
+                    slbl,
+                    qr.x + 15.0,
+                    qr.y,
+                    qr.w - 17.0,
+                    qr.h,
+                    family,
+                    9.8 * fscale,
+                    if act { 700 } else { 600 },
+                    Rgba::new(1.0, 1.0, 1.0, 0.95),
+                    TextAlign::Center,
+                    crisp,
+                );
+                if qr.y + qr.h > view_y && qr.y < view_y + view_h {
+                    self.widgets.push(HitItem {
+                        rect: qr,
+                        action: WidgetAction::SetUiStyle(sid),
+                    });
+                }
+            }
+            y += 33.0;
+        }
         match self.studio_tab {
             StudioTab::Engine => {
-                // Hardware Telemetry Strip (TRUE Total RAM!)
-                let strip_h = 36.0;
+                // Hardware Telemetry Strip (auto-fits width cleanly in both 380px Sidebar and 504px Console!)
+                let strip_h = 38.0;
                 r.fill_rounded_rect(inner_x, y, row_w, strip_h, 12.0, accent.with_alpha(0.14));
                 r.draw_rounded_rect(inner_x, y, row_w, strip_h, 12.0, 1.0, accent.with_alpha(0.32));
                 let fps_label = if self.live_fps > 0 {
@@ -7186,14 +9501,20 @@ impl UiState {
                     self.hardware.cpu_cores,
                     self.hardware.total_ram_gb,
                 );
+                let hw_avail = (row_w - 96.0).max(120.0);
+                let mut hw_sz = 11.2 * fscale;
+                let hw_w = r.measure_text_width(&hw_txt, family, hw_sz, 600);
+                if hw_w > hw_avail {
+                    hw_sz = (hw_sz * (hw_avail / hw_w)).max(9.0);
+                }
                 r.draw_text(
                     &hw_txt,
                     inner_x + 12.0,
                     y,
-                    row_w - 94.0,
+                    hw_avail + 4.0,
                     strip_h,
                     family,
-                    11.5 * fscale,
+                    hw_sz,
                     600,
                     Rgba::new(1.0, 1.0, 1.0, 0.95),
                     TextAlign::Left,
@@ -7242,7 +9563,46 @@ impl UiState {
                         action: WidgetAction::TrimRam,
                     });
                 }
-                y += strip_h + 8.0;
+                y += strip_h + 6.0;
+
+                // Quick Network Flush DNS + Ping & Quick Command (Alt+Space) Action Bar
+                let half_btn_w = (row_w - 8.0) * 0.5;
+                let dns_btn = RectF {
+                    x: inner_x,
+                    y,
+                    w: half_btn_w,
+                    h: 28.0,
+                };
+                let qcmd_b = RectF {
+                    x: inner_x + half_btn_w + 8.0,
+                    y,
+                    w: half_btn_w,
+                    h: 28.0,
+                };
+                let dhov = dns_btn.contains(self.mouse_x, self.mouse_y);
+                r.fill_rounded_rect(dns_btn.x, dns_btn.y, dns_btn.w, dns_btn.h, 10.0, Rgba::new(1.0, 1.0, 1.0, if dhov { 0.14 } else { 0.08 }));
+                r.draw_rounded_rect(dns_btn.x, dns_btn.y, dns_btn.w, dns_btn.h, 10.0, 1.0, accent.with_alpha(0.32));
+                draw_net_pulse_icon(r, dns_btn.x + 15.0, dns_btn.y + 14.0, accent);
+                r.draw_text(tr.flush_dns_btn, dns_btn.x + 26.0, dns_btn.y, dns_btn.w - 32.0, dns_btn.h, family, 10.2 * fscale, 600, Rgba::new(1.0, 1.0, 1.0, 0.94), TextAlign::Left, crisp);
+                if dns_btn.y + dns_btn.h > view_y && dns_btn.y < view_y + view_h {
+                    self.widgets.push(HitItem {
+                        rect: dns_btn,
+                        action: WidgetAction::FlushDnsAndPing,
+                    });
+                }
+
+                let qhov = qcmd_b.contains(self.mouse_x, self.mouse_y);
+                r.fill_rounded_rect(qcmd_b.x, qcmd_b.y, qcmd_b.w, qcmd_b.h, 10.0, Rgba::new(1.0, 1.0, 1.0, if qhov { 0.14 } else { 0.08 }));
+                r.draw_rounded_rect(qcmd_b.x, qcmd_b.y, qcmd_b.w, qcmd_b.h, 10.0, 1.0, Rgba::new(1.0, 1.0, 1.0, 0.16));
+                draw_command_icon(r, qcmd_b.x + 15.0, qcmd_b.y + 14.0, accent);
+                r.draw_text(tr.hotkey_qcmd_title, qcmd_b.x + 26.0, qcmd_b.y, qcmd_b.w - 32.0, qcmd_b.h, family, 10.0 * fscale, 600, Rgba::new(1.0, 1.0, 1.0, 0.92), TextAlign::Left, crisp);
+                if qcmd_b.y + qcmd_b.h > view_y && qcmd_b.y < view_y + view_h {
+                    self.widgets.push(HitItem {
+                        rect: qcmd_b,
+                        action: WidgetAction::ToggleQuickCommand,
+                    });
+                }
+                y += 36.0;
 
                 // RAM Mode (1 clean row!)
                 let mem_mode = self.config.memory_mode.clone();
@@ -7285,39 +9645,6 @@ impl UiState {
                     2.0,
                     FieldId::AnimSpeed,
                     "x",
-                    accent,
-                    family,
-                    fscale,
-                    base_w,
-                    crisp,
-                );
-
-                // VSync & Motion pills
-                let uncap = self.config.uncap_fps;
-                let red = self.config.reduce_motion;
-                let show_fps = self.config.show_fps_overlay;
-                y = self.draw_pills_row(
-                    r,
-                    inner_x,
-                    y,
-                    row_w,
-                    view_y,
-                    view_h,
-                    tr.vsync_title,
-                    tr.vsync_sub,
-                    &[
-                        (
-                            if uncap { tr.pill_uncap } else { tr.pill_vsync },
-                            uncap,
-                            WidgetAction::ToggleUncap,
-                        ),
-                        (
-                            if red { tr.pill_no_anim } else { tr.pill_smooth },
-                            red,
-                            WidgetAction::ToggleReduceMotion,
-                        ),
-                        (tr.pill_fps, show_fps, WidgetAction::ToggleShowFps),
-                    ],
                     accent,
                     family,
                     fscale,
@@ -7419,117 +9746,608 @@ impl UiState {
             }
 
             StudioTab::Glass => {
-                // 4 Glass Preset Cards
-                let presets = [
-                    ("liquid", tr.preset_liquid),
-                    ("crystal", tr.preset_crystal),
-                    ("frosted", tr.preset_frosted),
-                    ("smoked", tr.preset_smoked),
+                // Featured 4-Style Design Architecture Switcher (Style A / Style B / Style C / Classic)
+                r.draw_text(
+                    tr.ui_style_title,
+                    inner_x + 2.0,
+                    y,
+                    row_w,
+                    17.0,
+                    family,
+                    11.8 * fscale,
+                    700,
+                    accent,
+                    TextAlign::Left,
+                    crisp,
+                );
+                r.draw_text(
+                    tr.ui_style_sub,
+                    inner_x + 2.0,
+                    y + 17.0,
+                    row_w,
+                    15.0,
+                    family,
+                    10.2 * fscale,
+                    500,
+                    Rgba::new(1.0, 1.0, 1.0, 0.64),
+                    TextAlign::Left,
+                    crisp,
+                );
+                y += 36.0;
+
+                let style_cards: [(&str, &str, Rgba); 4] = [
+                    ("vision", tr.style_vision, Rgba::u8(79, 70, 229, 1.0)),
+                    ("industrial", tr.style_industrial, Rgba::u8(255, 77, 0, 1.0)),
+                    ("velvet", tr.style_velvet, Rgba::u8(251, 113, 133, 1.0)),
+                    ("dynamic", tr.style_classic, dyn_col),
                 ];
-                let pw = (row_w - 18.0) / 4.0;
-                for (i, (id, lbl)) in presets.iter().enumerate() {
-                    let pr = RectF {
-                        x: inner_x + i as f32 * (pw + 6.0),
+                let sc_w = (row_w - 18.0) / 4.0;
+                for (i, (sid, slbl, scol)) in style_cards.iter().enumerate() {
+                    let sr = RectF {
+                        x: inner_x + i as f32 * (sc_w + 6.0),
                         y,
-                        w: pw,
-                        h: 34.0,
+                        w: sc_w,
+                        h: 38.0,
                     };
-                    let active = self.config.glass_preset == *id;
-                    let hov = pr.contains(self.mouse_x, self.mouse_y);
+                    let act = self.is_style_id_active(sid);
+                    let hov = sr.contains(self.mouse_x, self.mouse_y);
+                    let crad = if style == UiStyle::IndustrialTe { 5.0 } else { 12.0 };
                     r.fill_rounded_rect(
-                        pr.x,
-                        pr.y,
-                        pr.w,
-                        pr.h,
-                        12.0,
-                        if active {
-                            accent.with_alpha(0.28)
+                        sr.x,
+                        sr.y,
+                        sr.w,
+                        sr.h,
+                        crad,
+                        if act {
+                            scol.with_alpha(0.24)
                         } else {
                             Rgba::new(1.0, 1.0, 1.0, if hov { 0.16 } else { 0.08 })
                         },
                     );
                     r.draw_rounded_rect(
-                        pr.x,
-                        pr.y,
-                        pr.w,
-                        pr.h,
-                        12.0,
-                        1.0,
-                        if active {
-                            accent.with_alpha(0.85)
+                        sr.x,
+                        sr.y,
+                        sr.w,
+                        sr.h,
+                        crad,
+                        if act { 1.4 } else { 1.0 },
+                        if act {
+                            scol.with_alpha(0.92)
                         } else {
                             Rgba::new(1.0, 1.0, 1.0, 0.16)
                         },
                     );
+                    r.fill_circle(sr.x + 9.0, sr.y + 19.0, 3.0, *scol);
+                    let sc_avail = (sr.w - 16.0).max(28.0);
+                    let mut sc_sz = 10.4 * fscale;
+                    let sc_tw = r.measure_text_width(slbl, family, sc_sz, 700);
+                    if sc_tw > sc_avail {
+                        sc_sz = (sc_sz * (sc_avail / sc_tw)).max(8.2);
+                    }
                     r.draw_text(
-                        lbl,
-                        pr.x,
-                        pr.y,
-                        pr.w,
-                        pr.h,
+                        slbl,
+                        sr.x + 14.0,
+                        sr.y,
+                        sc_avail,
+                        sr.h,
                         family,
-                        12.0 * fscale,
-                        600,
+                        sc_sz,
+                        if act { 700 } else { 600 },
                         Rgba::new(1.0, 1.0, 1.0, 0.96),
                         TextAlign::Center,
                         crisp,
                     );
-                    if pr.y + pr.h > view_y && pr.y < view_y + view_h {
+                    if sr.y + sr.h > view_y && sr.y < view_y + view_h {
                         self.widgets.push(HitItem {
-                            rect: pr,
-                            action: WidgetAction::SetGlassPreset(id),
+                            rect: sr,
+                            action: WidgetAction::SetUiStyle(sid),
                         });
                     }
                 }
-                y += 42.0;
+                y += 46.0;
 
-                let op_pct = (self.config.glass_opacity * 100.0).round();
-                let op_sub = i18n::glass_opacity_sub(lang, op_pct);
-                y = self.draw_slider_num_row(
-                    r,
-                    inner_x,
-                    y,
-                    row_w,
-                    view_y,
-                    view_h,
-                    tr.glass_opacity_title,
-                    &op_sub,
-                    SliderId::GlassOpacity,
-                    op_pct,
-                    20.0,
-                    88.0,
-                    FieldId::GlassOpacity,
-                    "%",
-                    accent,
-                    family,
-                    fscale,
-                    base_w,
-                    crisp,
-                );
+                // Color, Preset & Theme controls apply exclusively to Dynamic (UiStyle::ClassicLiquid)
+                if style == UiStyle::ClassicLiquid {
+                    // 4 Glass Preset Cards
+                    let presets = [
+                        ("liquid", tr.preset_liquid),
+                        ("crystal", tr.preset_crystal),
+                        ("frosted", tr.preset_frosted),
+                        ("smoked", tr.preset_smoked),
+                    ];
+                    let pw = (row_w - 18.0) / 4.0;
+                    for (i, (id, lbl)) in presets.iter().enumerate() {
+                        let pr = RectF {
+                            x: inner_x + i as f32 * (pw + 6.0),
+                            y,
+                            w: pw,
+                            h: 34.0,
+                        };
+                        let active = self.config.glass_preset == *id;
+                        let hov = pr.contains(self.mouse_x, self.mouse_y);
+                        r.fill_rounded_rect(
+                            pr.x,
+                            pr.y,
+                            pr.w,
+                            pr.h,
+                            12.0,
+                            if active {
+                                accent.with_alpha(0.28)
+                            } else {
+                                Rgba::new(1.0, 1.0, 1.0, if hov { 0.16 } else { 0.08 })
+                            },
+                        );
+                        r.draw_rounded_rect(
+                            pr.x,
+                            pr.y,
+                            pr.w,
+                            pr.h,
+                            12.0,
+                            1.0,
+                            if active {
+                                accent.with_alpha(0.85)
+                            } else {
+                                Rgba::new(1.0, 1.0, 1.0, 0.16)
+                            },
+                        );
+                        r.draw_text(
+                            lbl,
+                            pr.x,
+                            pr.y,
+                            pr.w,
+                            pr.h,
+                            family,
+                            12.0 * fscale,
+                            600,
+                            Rgba::new(1.0, 1.0, 1.0, 0.96),
+                            TextAlign::Center,
+                            crisp,
+                        );
+                        if pr.y + pr.h > view_y && pr.y < view_y + view_h {
+                            self.widgets.push(HitItem {
+                                rect: pr,
+                                action: WidgetAction::SetGlassPreset(id),
+                            });
+                        }
+                    }
+                    y += 42.0;
 
-                let sp_pct = (self.config.specular_intensity * 100.0).round();
-                let sp_sub = i18n::specular_sub(lang, sp_pct);
-                y = self.draw_slider_num_row(
-                    r,
-                    inner_x,
-                    y,
-                    row_w,
-                    view_y,
-                    view_h,
-                    tr.specular_title,
-                    &sp_sub,
-                    SliderId::Specular,
-                    sp_pct,
-                    0.0,
-                    100.0,
-                    FieldId::Specular,
-                    "%",
-                    accent,
-                    family,
-                    fscale,
-                    base_w,
-                    crisp,
-                );
+                    // Accent Color Row (shown exclusively for Dynamic style!)
+                    let dots_w = ACCENT_PALETTE.len() as f32 * 25.0;
+                    let stack_acc = row_w - dots_w - 24.0 < 150.0;
+                    let rh = if stack_acc { 68.0 } else { 48.0 };
+                    r.fill_rounded_rect(inner_x, y, row_w, rh, 14.0, Rgba::new(1.0, 1.0, 1.0, 0.08));
+                    let acc_lbl_w = if stack_acc {
+                        row_w - 24.0
+                    } else {
+                        (row_w - dots_w - 28.0).max(110.0)
+                    };
+                    r.draw_text(
+                        tr.accent_title,
+                        inner_x + 12.0,
+                        y + 7.0,
+                        acc_lbl_w,
+                        17.0,
+                        family,
+                        12.0 * fscale,
+                        600,
+                        Rgba::new(1.0, 1.0, 1.0, 0.96),
+                        TextAlign::Left,
+                        crisp,
+                    );
+                    r.draw_text(
+                        tr.accent_sub,
+                        inner_x + 12.0,
+                        y + 23.0,
+                        acc_lbl_w,
+                        16.0,
+                        family,
+                        10.6 * fscale,
+                        base_w,
+                        Rgba::new(1.0, 1.0, 1.0, 0.65),
+                        TextAlign::Left,
+                        crisp,
+                    );
+                    let dots_start = if stack_acc {
+                        inner_x + 12.0
+                    } else {
+                        inner_x + row_w - dots_w - 8.0
+                    };
+                    let dots_y = if stack_acc { y + 43.0 } else { y + 14.0 };
+                    for (i, hex) in ACCENT_PALETTE.iter().enumerate() {
+                        let dr = RectF {
+                            x: dots_start + i as f32 * 25.0,
+                            y: dots_y,
+                            w: 20.0,
+                            h: 20.0,
+                        };
+                        let col = Rgba::from_hex(hex, 1.0);
+                        let active = self.config.accent_color.eq_ignore_ascii_case(hex);
+                        r.fill_circle(dr.x + 10.0, dr.y + 10.0, if active { 10.0 } else { 8.5 }, col);
+                        if active {
+                            r.draw_circle(
+                                dr.x + 10.0,
+                                dr.y + 10.0,
+                                10.0,
+                                2.0,
+                                Rgba::new(1.0, 1.0, 1.0, 0.95),
+                            );
+                        }
+                        if dr.y + dr.h > view_y && dr.y < view_y + view_h {
+                            self.widgets.push(HitItem {
+                                rect: dr,
+                                action: WidgetAction::SetAccent(hex),
+                            });
+                        }
+                    }
+                    y += rh + 8.0;
+
+                    // Glass Mode (Dark | Light | Auto Windows Theme)
+                    r.draw_text(
+                        tr.glass_theme_title,
+                        inner_x,
+                        y,
+                        row_w,
+                        18.0,
+                        family,
+                        11.5 * fscale,
+                        600,
+                        Rgba::new(1.0, 1.0, 1.0, 0.88),
+                        TextAlign::Left,
+                        crisp,
+                    );
+                    y += 22.0;
+                    let themes = [
+                        ("dark", tr.glass_theme_dark),
+                        ("light", tr.glass_theme_light),
+                        ("auto", tr.glass_theme_auto),
+                    ];
+                    let th_w = (row_w - 16.0) / 3.0;
+                    for (i, (tid, tlbl)) in themes.iter().enumerate() {
+                        let tr_r = RectF {
+                            x: inner_x + i as f32 * (th_w + 8.0),
+                            y,
+                            w: th_w,
+                            h: 28.0,
+                        };
+                        let active = self.config.glass_theme == *tid;
+                        let hov = tr_r.contains(self.mouse_x, self.mouse_y);
+                        r.fill_rounded_rect(
+                            tr_r.x,
+                            tr_r.y,
+                            tr_r.w,
+                            tr_r.h,
+                            10.0,
+                            if active {
+                                accent.with_alpha(0.28)
+                            } else {
+                                Rgba::new(1.0, 1.0, 1.0, if hov { 0.14 } else { 0.06 })
+                            },
+                        );
+                        r.draw_rounded_rect(
+                            tr_r.x,
+                            tr_r.y,
+                            tr_r.w,
+                            tr_r.h,
+                            10.0,
+                            1.0,
+                            if active {
+                                accent.with_alpha(0.85)
+                            } else {
+                                Rgba::new(1.0, 1.0, 1.0, 0.14)
+                            },
+                        );
+                        r.draw_text(
+                            tlbl,
+                            tr_r.x,
+                            tr_r.y,
+                            tr_r.w,
+                            tr_r.h,
+                            family,
+                            11.2 * fscale,
+                            600,
+                            Rgba::new(1.0, 1.0, 1.0, 0.96),
+                            TextAlign::Center,
+                            crisp,
+                        );
+                        if tr_r.y + tr_r.h > view_y && tr_r.y < view_y + view_h {
+                            self.widgets.push(HitItem {
+                                rect: tr_r,
+                                action: WidgetAction::SetGlassTheme(tid),
+                            });
+                        }
+                    }
+                    y += 38.0;
+
+                    // Glass Tint Mode (Clear | Album | Ice | Violet | Warm) + Tint Strength
+                    r.draw_text(
+                        tr.glass_tint_title,
+                        inner_x,
+                        y,
+                        row_w,
+                        18.0,
+                        family,
+                        11.5 * fscale,
+                        600,
+                        Rgba::new(1.0, 1.0, 1.0, 0.88),
+                        TextAlign::Left,
+                        crisp,
+                    );
+                    y += 22.0;
+                    let tints = [
+                        ("clear", tr.glass_tint_clear),
+                        ("album", tr.glass_tint_album),
+                        ("ice", tr.glass_tint_ice),
+                        ("violet", tr.glass_tint_violet),
+                        ("warm", tr.glass_tint_warm),
+                    ];
+                    let tm_w = (row_w - 24.0) / 5.0;
+                    for (i, (mid, mlbl)) in tints.iter().enumerate() {
+                        let mr = RectF {
+                            x: inner_x + i as f32 * (tm_w + 6.0),
+                            y,
+                            w: tm_w,
+                            h: 26.0,
+                        };
+                        let active = self.config.glass_tint_mode == *mid;
+                        let hov = mr.contains(self.mouse_x, self.mouse_y);
+                        r.fill_rounded_rect(
+                            mr.x,
+                            mr.y,
+                            mr.w,
+                            mr.h,
+                            9.0,
+                            if active {
+                                accent.with_alpha(0.28)
+                            } else {
+                                Rgba::new(1.0, 1.0, 1.0, if hov { 0.14 } else { 0.06 })
+                            },
+                        );
+                        r.draw_rounded_rect(
+                            mr.x,
+                            mr.y,
+                            mr.w,
+                            mr.h,
+                            9.0,
+                            1.0,
+                            if active {
+                                accent.with_alpha(0.85)
+                            } else {
+                                Rgba::new(1.0, 1.0, 1.0, 0.14)
+                            },
+                        );
+                        r.draw_text(
+                            mlbl,
+                            mr.x,
+                            mr.y,
+                            mr.w,
+                            mr.h,
+                            family,
+                            10.2 * fscale,
+                            600,
+                            Rgba::new(1.0, 1.0, 1.0, 0.96),
+                            TextAlign::Center,
+                            crisp,
+                        );
+                        if mr.y + mr.h > view_y && mr.y < view_y + view_h {
+                            self.widgets.push(HitItem {
+                                rect: mr,
+                                action: WidgetAction::SetGlassTintMode(mid),
+                            });
+                        }
+                    }
+                    y += 36.0;
+
+                    let ts_pct = (self.config.glass_tint_strength * 100.0).round();
+                    y = self.draw_slider_num_row(
+                        r,
+                        inner_x,
+                        y,
+                        row_w,
+                        view_y,
+                        view_h,
+                        tr.glass_tint_str_title,
+                        tr.glass_tint_str_sub,
+                        SliderId::GlassTintStrength,
+                        ts_pct,
+                        0.0,
+                        100.0,
+                        FieldId::GlassTintStrength,
+                        "%",
+                        accent,
+                        family,
+                        fscale,
+                        base_w,
+                        crisp,
+                    );
+
+                    let amb = self.config.ambient_glow;
+                    y = self.draw_toggle_row(
+                        r,
+                        inner_x,
+                        y,
+                        row_w,
+                        view_y,
+                        view_h,
+                        tr.ambient_title,
+                        tr.ambient_sub,
+                        amb,
+                        WidgetAction::ToggleAmbientGlow,
+                        accent,
+                        family,
+                        fscale,
+                        base_w,
+                        crisp,
+                    );
+                }
+
+                // Physical Glass Controls (applicable to translucent glass styles; omitted on opaque TE console)
+                if style != UiStyle::IndustrialTe {
+                    let op_pct = (self.config.glass_opacity * 100.0).round();
+                    let op_sub = i18n::glass_opacity_sub(lang, op_pct);
+                    y = self.draw_slider_num_row(
+                        r,
+                        inner_x,
+                        y,
+                        row_w,
+                        view_y,
+                        view_h,
+                        tr.glass_opacity_title,
+                        &op_sub,
+                        SliderId::GlassOpacity,
+                        op_pct,
+                        20.0,
+                        88.0,
+                        FieldId::GlassOpacity,
+                        "%",
+                        accent,
+                        family,
+                        fscale,
+                        base_w,
+                        crisp,
+                    );
+
+                    let sp_pct = (self.config.specular_intensity * 100.0).round();
+                    let sp_sub = i18n::specular_sub(lang, sp_pct);
+                    y = self.draw_slider_num_row(
+                        r,
+                        inner_x,
+                        y,
+                        row_w,
+                        view_y,
+                        view_h,
+                        tr.specular_title,
+                        &sp_sub,
+                        SliderId::Specular,
+                        sp_pct,
+                        0.0,
+                        100.0,
+                        FieldId::Specular,
+                        "%",
+                        accent,
+                        family,
+                        fscale,
+                        base_w,
+                        crisp,
+                    );
+
+                    // Backdrop Blur Radius (0..36 px)
+                    let blur_v = self.config.glass_blur.round();
+                    y = self.draw_slider_num_row(
+                        r,
+                        inner_x,
+                        y,
+                        row_w,
+                        view_y,
+                        view_h,
+                        tr.glass_blur_title,
+                        tr.glass_blur_sub,
+                        SliderId::GlassBlur,
+                        blur_v,
+                        0.0,
+                        36.0,
+                        FieldId::GlassBlur,
+                        "px",
+                        accent,
+                        family,
+                        fscale,
+                        base_w,
+                        crisp,
+                    );
+
+                    if matches!(style, UiStyle::ClassicLiquid | UiStyle::AuroraVelvet) {
+                        // Prismatic Chromatic Rim (0..100%)
+                        let pr_pct = (self.config.glass_prismatic * 100.0).round();
+                        y = self.draw_slider_num_row(
+                            r,
+                            inner_x,
+                            y,
+                            row_w,
+                            view_y,
+                            view_h,
+                            tr.glass_prismatic_title,
+                            tr.glass_prismatic_sub,
+                            SliderId::GlassPrismatic,
+                            pr_pct,
+                            0.0,
+                            100.0,
+                            FieldId::GlassPrismatic,
+                            "%",
+                            accent,
+                            family,
+                            fscale,
+                            base_w,
+                            crisp,
+                        );
+                    }
+
+                    // Interactive Cursor Liquid Sheen toggle
+                    let cs_on = self.config.glass_cursor_sheen;
+                    y = self.draw_toggle_row(
+                        r,
+                        inner_x,
+                        y,
+                        row_w,
+                        view_y,
+                        view_h,
+                        tr.glass_cursor_sheen_title,
+                        tr.glass_cursor_sheen_sub,
+                        cs_on,
+                        WidgetAction::ToggleCursorSheen,
+                        accent,
+                        family,
+                        fscale,
+                        base_w,
+                        crisp,
+                    );
+
+                    // Border Weight (0.5..2.2 px) & Corner Softness (50..135%)
+                    let bw_v = self.config.glass_border_width;
+                    y = self.draw_slider_num_row(
+                        r,
+                        inner_x,
+                        y,
+                        row_w,
+                        view_y,
+                        view_h,
+                        tr.glass_border_title,
+                        tr.glass_border_sub,
+                        SliderId::GlassBorderWidth,
+                        bw_v,
+                        0.5,
+                        2.2,
+                        FieldId::GlassBorderWidth,
+                        "px",
+                        accent,
+                        family,
+                        fscale,
+                        base_w,
+                        crisp,
+                    );
+
+                    let cs_pct = (self.config.glass_corner_softness * 100.0).round();
+                    y = self.draw_slider_num_row(
+                        r,
+                        inner_x,
+                        y,
+                        row_w,
+                        view_y,
+                        view_h,
+                        tr.glass_corner_title,
+                        tr.glass_corner_sub,
+                        SliderId::GlassCornerSoftness,
+                        cs_pct,
+                        50.0,
+                        135.0,
+                        FieldId::GlassCornerSoftness,
+                        "%",
+                        accent,
+                        family,
+                        fscale,
+                        base_w,
+                        crisp,
+                    );
+                }
 
                 let sh_pct = (self.config.shadow_intensity * 100.0).round();
                 let sh_sub = i18n::shadow_sub(lang, sh_pct);
@@ -7554,380 +10372,214 @@ impl UiState {
                     base_w,
                     crisp,
                 );
+            }
 
-                let amb = self.config.ambient_glow;
-                y = self.draw_toggle_row(
-                    r,
-                    inner_x,
-                    y,
-                    row_w,
-                    view_y,
-                    view_h,
-                    tr.ambient_title,
-                    tr.ambient_sub,
-                    amb,
-                    WidgetAction::ToggleAmbientGlow,
-                    accent,
-                    family,
-                    fscale,
-                    base_w,
-                    crisp,
-                );
-
-                // 1. Glass Mode (Dark | Light | Auto Windows Theme)
-                r.draw_text(
-                    tr.glass_theme_title,
-                    inner_x,
-                    y,
-                    row_w,
-                    18.0,
-                    family,
-                    11.5 * fscale,
-                    600,
-                    Rgba::new(1.0, 1.0, 1.0, 0.88),
-                    TextAlign::Left,
-                    crisp,
-                );
-                y += 22.0;
-                let themes = [
-                    ("dark", tr.glass_theme_dark),
-                    ("light", tr.glass_theme_light),
-                    ("auto", tr.glass_theme_auto),
+            StudioTab::Island => {
+                // Quick Style Switcher strip right inside Island tab too for effortless 1-click testing!
+                let st_quick: [(&str, &str, Rgba); 4] = [
+                    ("vision", tr.style_vision, Rgba::u8(79, 70, 229, 1.0)),
+                    ("industrial", tr.style_industrial, Rgba::u8(255, 77, 0, 1.0)),
+                    ("velvet", tr.style_velvet, Rgba::u8(251, 113, 133, 1.0)),
+                    ("dynamic", tr.style_classic, dyn_col),
                 ];
-                let th_w = (row_w - 16.0) / 3.0;
-                for (i, (tid, tlbl)) in themes.iter().enumerate() {
-                    let tr_r = RectF {
-                        x: inner_x + i as f32 * (th_w + 8.0),
+                let qw = (row_w - 18.0) / 4.0;
+                for (i, (sid, slbl, scol)) in st_quick.iter().enumerate() {
+                    let qr = RectF {
+                        x: inner_x + i as f32 * (qw + 6.0),
                         y,
-                        w: th_w,
+                        w: qw,
                         h: 28.0,
                     };
-                    let active = self.config.glass_theme == *tid;
-                    let hov = tr_r.contains(self.mouse_x, self.mouse_y);
+                    let act = self.is_style_id_active(sid);
+                    let hov = qr.contains(self.mouse_x, self.mouse_y);
+                    let qrad = if style == UiStyle::IndustrialTe { 4.0 } else { 10.0 };
                     r.fill_rounded_rect(
-                        tr_r.x,
-                        tr_r.y,
-                        tr_r.w,
-                        tr_r.h,
-                        10.0,
-                        if active {
-                            accent.with_alpha(0.28)
+                        qr.x,
+                        qr.y,
+                        qr.w,
+                        qr.h,
+                        qrad,
+                        if act {
+                            scol.with_alpha(0.24)
                         } else {
-                            Rgba::new(1.0, 1.0, 1.0, if hov { 0.14 } else { 0.06 })
+                            Rgba::new(1.0, 1.0, 1.0, if hov { 0.14 } else { 0.07 })
                         },
                     );
                     r.draw_rounded_rect(
-                        tr_r.x,
-                        tr_r.y,
-                        tr_r.w,
-                        tr_r.h,
-                        10.0,
+                        qr.x,
+                        qr.y,
+                        qr.w,
+                        qr.h,
+                        qrad,
                         1.0,
-                        if active {
-                            accent.with_alpha(0.85)
+                        if act {
+                            scol.with_alpha(0.88)
                         } else {
                             Rgba::new(1.0, 1.0, 1.0, 0.14)
                         },
                     );
-                    r.draw_text(
-                        tlbl,
-                        tr_r.x,
-                        tr_r.y,
-                        tr_r.w,
-                        tr_r.h,
-                        family,
-                        11.2 * fscale,
-                        600,
-                        Rgba::new(1.0, 1.0, 1.0, 0.96),
-                        TextAlign::Center,
-                        crisp,
-                    );
-                    if tr_r.y + tr_r.h > view_y && tr_r.y < view_y + view_h {
-                        self.widgets.push(HitItem {
-                            rect: tr_r,
-                            action: WidgetAction::SetGlassTheme(tid),
-                        });
+                    r.fill_circle(qr.x + 8.0, qr.y + 14.0, 2.8, *scol);
+                    let q_avail = (qr.w - 14.0).max(28.0);
+                    let mut q_sz = 9.8 * fscale;
+                    let q_tw = r.measure_text_width(slbl, family, q_sz, 700);
+                    if q_tw > q_avail {
+                        q_sz = (q_sz * (q_avail / q_tw)).max(8.0);
                     }
-                }
-                y += 38.0;
-
-                // 2. Backdrop Blur Radius (0..36 px)
-                let blur_v = self.config.glass_blur.round();
-                y = self.draw_slider_num_row(
-                    r,
-                    inner_x,
-                    y,
-                    row_w,
-                    view_y,
-                    view_h,
-                    tr.glass_blur_title,
-                    tr.glass_blur_sub,
-                    SliderId::GlassBlur,
-                    blur_v,
-                    0.0,
-                    36.0,
-                    FieldId::GlassBlur,
-                    "px",
-                    accent,
-                    family,
-                    fscale,
-                    base_w,
-                    crisp,
-                );
-
-                // 3. Prismatic Chromatic Rim (0..100%)
-                let pr_pct = (self.config.glass_prismatic * 100.0).round();
-                y = self.draw_slider_num_row(
-                    r,
-                    inner_x,
-                    y,
-                    row_w,
-                    view_y,
-                    view_h,
-                    tr.glass_prismatic_title,
-                    tr.glass_prismatic_sub,
-                    SliderId::GlassPrismatic,
-                    pr_pct,
-                    0.0,
-                    100.0,
-                    FieldId::GlassPrismatic,
-                    "%",
-                    accent,
-                    family,
-                    fscale,
-                    base_w,
-                    crisp,
-                );
-
-                // 4. Interactive Cursor Liquid Sheen toggle
-                let cs_on = self.config.glass_cursor_sheen;
-                y = self.draw_toggle_row(
-                    r,
-                    inner_x,
-                    y,
-                    row_w,
-                    view_y,
-                    view_h,
-                    tr.glass_cursor_sheen_title,
-                    tr.glass_cursor_sheen_sub,
-                    cs_on,
-                    WidgetAction::ToggleCursorSheen,
-                    accent,
-                    family,
-                    fscale,
-                    base_w,
-                    crisp,
-                );
-
-                // 5. Glass Tint Mode (Clear | Album | Ice | Violet | Warm) + Strength
-                r.draw_text(
-                    tr.glass_tint_title,
-                    inner_x,
-                    y,
-                    row_w,
-                    18.0,
-                    family,
-                    11.5 * fscale,
-                    600,
-                    Rgba::new(1.0, 1.0, 1.0, 0.88),
-                    TextAlign::Left,
-                    crisp,
-                );
-                y += 22.0;
-                let tints = [
-                    ("clear", tr.glass_tint_clear),
-                    ("album", tr.glass_tint_album),
-                    ("ice", tr.glass_tint_ice),
-                    ("violet", tr.glass_tint_violet),
-                    ("warm", tr.glass_tint_warm),
-                ];
-                let tm_w = (row_w - 24.0) / 5.0;
-                for (i, (mid, mlbl)) in tints.iter().enumerate() {
-                    let mr = RectF {
-                        x: inner_x + i as f32 * (tm_w + 6.0),
-                        y,
-                        w: tm_w,
-                        h: 26.0,
-                    };
-                    let active = self.config.glass_tint_mode == *mid;
-                    let hov = mr.contains(self.mouse_x, self.mouse_y);
-                    r.fill_rounded_rect(
-                        mr.x,
-                        mr.y,
-                        mr.w,
-                        mr.h,
-                        9.0,
-                        if active {
-                            accent.with_alpha(0.28)
-                        } else {
-                            Rgba::new(1.0, 1.0, 1.0, if hov { 0.14 } else { 0.06 })
-                        },
-                    );
-                    r.draw_rounded_rect(
-                        mr.x,
-                        mr.y,
-                        mr.w,
-                        mr.h,
-                        9.0,
-                        1.0,
-                        if active {
-                            accent.with_alpha(0.85)
-                        } else {
-                            Rgba::new(1.0, 1.0, 1.0, 0.14)
-                        },
-                    );
                     r.draw_text(
-                        mlbl,
-                        mr.x,
-                        mr.y,
-                        mr.w,
-                        mr.h,
+                        slbl,
+                        qr.x + 12.5,
+                        qr.y,
+                        q_avail,
+                        qr.h,
                         family,
-                        10.2 * fscale,
-                        600,
-                        Rgba::new(1.0, 1.0, 1.0, 0.96),
+                        q_sz,
+                        if act { 700 } else { 600 },
+                        Rgba::new(1.0, 1.0, 1.0, 0.95),
                         TextAlign::Center,
                         crisp,
                     );
-                    if mr.y + mr.h > view_y && mr.y < view_y + view_h {
+                    if qr.y + qr.h > view_y && qr.y < view_y + view_h {
                         self.widgets.push(HitItem {
-                            rect: mr,
-                            action: WidgetAction::SetGlassTintMode(mid),
+                            rect: qr,
+                            action: WidgetAction::SetUiStyle(sid),
                         });
                     }
                 }
                 y += 36.0;
 
-                let ts_pct = (self.config.glass_tint_strength * 100.0).round();
-                y = self.draw_slider_num_row(
-                    r,
-                    inner_x,
-                    y,
-                    row_w,
-                    view_y,
-                    view_h,
-                    tr.glass_tint_str_title,
-                    tr.glass_tint_str_sub,
-                    SliderId::GlassTintStrength,
-                    ts_pct,
-                    0.0,
-                    100.0,
-                    FieldId::GlassTintStrength,
-                    "%",
-                    accent,
-                    family,
-                    fscale,
-                    base_w,
-                    crisp,
-                );
-
-                // 6. Border Weight (0.5..2.2 px) & Corner Softness (50..135%)
-                let bw_v = self.config.glass_border_width;
-                y = self.draw_slider_num_row(
-                    r,
-                    inner_x,
-                    y,
-                    row_w,
-                    view_y,
-                    view_h,
-                    tr.glass_border_title,
-                    tr.glass_border_sub,
-                    SliderId::GlassBorderWidth,
-                    bw_v,
-                    0.5,
-                    2.2,
-                    FieldId::GlassBorderWidth,
-                    "px",
-                    accent,
-                    family,
-                    fscale,
-                    base_w,
-                    crisp,
-                );
-
-                let cs_pct = (self.config.glass_corner_softness * 100.0).round();
-                y = self.draw_slider_num_row(
-                    r,
-                    inner_x,
-                    y,
-                    row_w,
-                    view_y,
-                    view_h,
-                    tr.glass_corner_title,
-                    tr.glass_corner_sub,
-                    SliderId::GlassCornerSoftness,
-                    cs_pct,
-                    50.0,
-                    135.0,
-                    FieldId::GlassCornerSoftness,
-                    "%",
-                    accent,
-                    family,
-                    fscale,
-                    base_w,
-                    crisp,
-                );
-
-                // Accent Color Row
-                let rh = 48.0;
-                r.fill_rounded_rect(inner_x, y, row_w, rh, 14.0, Rgba::new(1.0, 1.0, 1.0, 0.08));
+                // 2-Column Bento Toggle Grid for all 7 Action Buttons (clean Bento cards with real Toggle Switches!)
                 r.draw_text(
-                    tr.accent_title,
-                    inner_x + 12.0,
-                    y + 7.0,
-                    180.0,
-                    17.0,
+                    tr.top_btns_title,
+                    inner_x + 2.0,
+                    y,
+                    row_w,
+                    18.0,
                     family,
-                    12.0 * fscale,
-                    600,
-                    Rgba::new(1.0, 1.0, 1.0, 0.96),
+                    11.5 * fscale,
+                    700,
+                    accent.with_alpha(0.95),
                     TextAlign::Left,
                     crisp,
                 );
-                r.draw_text(
-                    tr.accent_sub,
-                    inner_x + 12.0,
-                    y + 24.0,
-                    200.0,
-                    16.0,
-                    family,
-                    11.0 * fscale,
-                    base_w,
-                    Rgba::new(1.0, 1.0, 1.0, 0.65),
-                    TextAlign::Left,
-                    crisp,
-                );
-                let dots_start = inner_x + row_w - (ACCENT_PALETTE.len() as f32 * 26.0) - 8.0;
-                for (i, hex) in ACCENT_PALETTE.iter().enumerate() {
-                    let dr = RectF {
-                        x: dots_start + i as f32 * 26.0,
-                        y: y + 14.0,
-                        w: 20.0,
-                        h: 20.0,
+                y += 22.0;
+
+                let top_toggles: [(&str, bool, u8); 10] = [
+                    ("Caffeine", self.config.show_btn_caffeine, 0),
+                    ("AirClip · LAN", self.config.show_btn_airclip, 1),
+                    ("Screen OCR", self.config.show_btn_ocr, 5),
+                    ("QR Scanner", self.config.show_btn_qr_scan, 7),
+                    ("Color Picker", self.config.show_btn_color_picker, 6),
+                    (tr.tab_calendar, self.config.show_btn_calendar, 8),
+                    ("Alt+Space Cmd", self.config.show_btn_quick_cmd, 9),
+                    ("Drawer (Apps)", self.config.show_btn_drawer, 2),
+                    ("PC Boost", self.config.show_btn_boost, 3),
+                    ("Audio Mixer", self.config.show_btn_audio, 4),
+                ];
+                let col_w = (row_w - 8.0) * 0.5;
+                let card_r = if style == UiStyle::IndustrialTe { 5.0 } else { 12.0 };
+                for (idx, (short_lbl, val, tid)) in top_toggles.iter().enumerate() {
+                    let col = idx % 2;
+                    let row = idx / 2;
+                    let cx_t = inner_x + col as f32 * (col_w + 8.0);
+                    let cy_t = y + row as f32 * 40.0;
+                    let bw = col_w;
+                    let br = RectF {
+                        x: cx_t,
+                        y: cy_t,
+                        w: bw,
+                        h: 34.0,
                     };
-                    let col = Rgba::from_hex(hex, 1.0);
-                    let active = self.config.accent_color.eq_ignore_ascii_case(hex);
-                    r.fill_circle(dr.x + 10.0, dr.y + 10.0, if active { 10.0 } else { 8.5 }, col);
-                    if active {
-                        r.draw_circle(
-                            dr.x + 10.0,
-                            dr.y + 10.0,
-                            10.0,
-                            2.0,
-                            Rgba::new(1.0, 1.0, 1.0, 0.95),
-                        );
+                    let hov = br.contains(self.mouse_x, self.mouse_y);
+                    r.fill_rounded_rect(
+                        br.x,
+                        br.y,
+                        br.w,
+                        br.h,
+                        card_r,
+                        if hov {
+                            Rgba::u8(18, 26, 42, 0.72)
+                        } else {
+                            Rgba::u8(13, 20, 34, 0.56)
+                        },
+                    );
+                    r.draw_rounded_rect(
+                        br.x,
+                        br.y,
+                        br.w,
+                        br.h,
+                        card_r,
+                        1.0,
+                        if *val {
+                            accent.with_alpha(0.45)
+                        } else {
+                            Rgba::new(1.0, 1.0, 1.0, 0.11)
+                        },
+                    );
+                    let ic_col = if *val {
+                        accent
+                    } else {
+                        Rgba::new(1.0, 1.0, 1.0, 0.65)
+                    };
+                    match *tid {
+                        0 => draw_caffeine_icon(r, br.x + 15.0, br.y + 17.0, ic_col),
+                        1 => draw_airclip_icon(r, br.x + 15.0, br.y + 17.0, ic_col),
+                        5 => draw_ocr_icon(r, br.x + 15.0, br.y + 17.0, ic_col),
+                        6 => draw_eyedropper_icon(r, br.x + 15.0, br.y + 17.0, ic_col),
+                        7 => draw_qr_icon(r, br.x + 15.0, br.y + 17.0, ic_col),
+                        8 => draw_calendar_icon(r, br.x + 15.0, br.y + 17.0, ic_col),
+                        9 => draw_command_icon(r, br.x + 15.0, br.y + 17.0, ic_col),
+                        2 => draw_apps_icon(r, br.x + 15.0, br.y + 17.0, ic_col),
+                        3 => draw_boost_icon(r, br.x + 15.0, br.y + 17.0, ic_col),
+                        _ => draw_speaker_output_icon(r, br.x + 15.0, br.y + 17.0, ic_col),
                     }
-                    if dr.y + dr.h > view_y && dr.y < view_y + view_h {
+                    r.draw_text(
+                        short_lbl,
+                        br.x + 28.0,
+                        br.y,
+                        br.w - 72.0,
+                        br.h,
+                        family,
+                        11.2 * fscale,
+                        600,
+                        Rgba::new(1.0, 1.0, 1.0, 0.95),
+                        TextAlign::Left,
+                        crisp,
+                    );
+                    // Native Toggle Switch on right of Bento Tile
+                    let sw = RectF {
+                        x: br.x + br.w - 42.0,
+                        y: br.y + 8.0,
+                        w: 32.0,
+                        h: 18.0,
+                    };
+                    let prev = r.set_light_adapt(0);
+                    r.fill_rounded_rect(
+                        sw.x,
+                        sw.y,
+                        sw.w,
+                        sw.h,
+                        9.0,
+                        if *val {
+                            accent.with_alpha(0.92)
+                        } else if style == UiStyle::VisionPearl || style == UiStyle::IndustrialTe {
+                            Rgba::u8(203, 213, 225, 0.95)
+                        } else {
+                            Rgba::u8(6, 10, 18, 0.72)
+                        },
+                    );
+                    let kx = if *val { sw.x + 23.0 } else { sw.x + 9.0 };
+                    r.fill_circle(kx, sw.y + 9.0, 6.8, Rgba::new(1.0, 1.0, 1.0, 0.99));
+                    r.set_light_adapt(prev);
+
+                    if br.y + br.h > view_y && br.y < view_y + view_h {
                         self.widgets.push(HitItem {
-                            rect: dr,
-                            action: WidgetAction::SetAccent(hex),
+                            rect: br,
+                            action: WidgetAction::ToggleTopBtn(*tid),
                         });
                     }
                 }
-                y += rh + 8.0;
-            }
+                y += 5.0 * 40.0 + 4.0;
 
-            StudioTab::Island => {
                 let pos = self.config.dock_position.clone();
                 y = self.draw_pills_row(
                     r,
@@ -8365,6 +11017,63 @@ impl UiState {
                     crisp,
                 );
 
+                let net_on = self.config.show_net_speed;
+                y = self.draw_toggle_row(
+                    r,
+                    inner_x,
+                    y,
+                    row_w,
+                    view_y,
+                    view_h,
+                    tr.net_speed_title,
+                    tr.net_speed_sub,
+                    net_on,
+                    WidgetAction::ToggleNetSpeed,
+                    accent,
+                    family,
+                    fscale,
+                    base_w,
+                    crisp,
+                );
+
+                let dday_on = self.config.show_dday_badge;
+                y = self.draw_toggle_row(
+                    r,
+                    inner_x,
+                    y,
+                    row_w,
+                    view_y,
+                    view_h,
+                    tr.dday_badge_title,
+                    tr.dday_badge_sub,
+                    dday_on,
+                    WidgetAction::ToggleDDayBadge,
+                    accent,
+                    family,
+                    fscale,
+                    base_w,
+                    crisp,
+                );
+
+                let qcmd_hk_on = self.config.enable_quick_cmd_hotkey;
+                y = self.draw_toggle_row(
+                    r,
+                    inner_x,
+                    y,
+                    row_w,
+                    view_y,
+                    view_h,
+                    tr.hotkey_qcmd_title,
+                    tr.hotkey_qcmd_sub,
+                    qcmd_hk_on,
+                    WidgetAction::ToggleQuickCmdHotkey,
+                    accent,
+                    family,
+                    fscale,
+                    base_w,
+                    crisp,
+                );
+
                 let bat_on = self.config.show_battery;
                 y = self.draw_toggle_row(
                     r,
@@ -8507,12 +11216,13 @@ impl UiState {
 
                 // Reset row
                 let rrow_h = 46.0;
+                let rst_txt_w = (row_w - 94.0).max(120.0);
                 r.fill_rounded_rect(inner_x, y, row_w, rrow_h, 14.0, Rgba::new(1.0, 1.0, 1.0, 0.08));
                 r.draw_text(
                     tr.reset_title,
                     inner_x + 12.0,
                     y + 7.0,
-                    240.0,
+                    rst_txt_w,
                     17.0,
                     family,
                     12.0 * fscale,
@@ -8525,10 +11235,10 @@ impl UiState {
                     tr.reset_sub,
                     inner_x + 12.0,
                     y + 23.0,
-                    280.0,
+                    rst_txt_w,
                     16.0,
                     family,
-                    11.0 * fscale,
+                    10.6 * fscale,
                     base_w,
                     Rgba::new(1.0, 1.0, 1.0, 0.65),
                     TextAlign::Left,
@@ -8631,10 +11341,10 @@ impl UiState {
         *y += 30.0;
 
         // 3-pill mode switcher: Pick Installed App | My Pinned | + Web Link
-        let (lbl_pick, lbl_mine, lbl_link, pin_lbl, pinned_lbl) = match lang {
-            Lang::Vi => ("Chọn App trên máy", "Đã ghim", "+ Thêm Link", "+ Ghim", "Đã ghim"),
-            Lang::Zh => ("选择已装应用", "已固定", "+ 添加网址", "+ 固定", "已固定"),
-            Lang::En => ("Installed Apps", "Pinned", "+ Web Link", "+ Pin", "Pinned"),
+        let (lbl_pick, lbl_mine, lbl_link, pin_lbl) = match lang {
+            Lang::Vi => ("Chọn App trên máy", "Đã ghim", "+ Thêm Link", "+ Ghim"),
+            Lang::Zh => ("选择已装应用", "已固定", "+ 添加网址", "+ 固定"),
+            Lang::En => ("Installed Apps", "Pinned", "+ Web Link", "+ Pin"),
         };
         let sub_h = 26.0;
         r.fill_rounded_rect(x, *y, w, sub_h, 11.0, Rgba::new(1.0, 1.0, 1.0, 0.06));
@@ -8657,7 +11367,17 @@ impl UiState {
         }
         *y += sub_h + 8.0;
 
-        // TAB 1: INSTALLED APPS PICKER (1-click Pin!)
+        // TAB 1: INSTALLED APPS PICKER (1-click Pin directly onto Quick Bar / Velvet Dock Rail!)
+        let on_bar_lbl = match lang {
+            Lang::Vi => "Trên thanh",
+            Lang::Zh => "在快捷栏",
+            Lang::En => "On Bar",
+        };
+        let pin_bar_lbl = match lang {
+            Lang::Vi => "+ Lên thanh",
+            Lang::Zh => "+ 上快捷栏",
+            Lang::En => "+ Pin Bar",
+        };
         if self.quick_editor_tab == 1 {
             let installed = self.cleaner.snapshot.installed_apps.clone();
             if installed.is_empty() {
@@ -8667,39 +11387,48 @@ impl UiState {
             } else {
                 for (idx, app) in installed.iter().enumerate() {
                     let rh = 38.0;
-                    let is_pinned = self
+                    let existing = self
                         .config
                         .quick_apps
                         .iter()
-                        .any(|q| q.target.eq_ignore_ascii_case(&app.target));
+                        .find(|q| q.target.eq_ignore_ascii_case(&app.target));
+                    let is_pinned = existing.is_some();
+                    let is_on_bar = existing.map(|q| q.show_on_bar).unwrap_or(false);
                     r.fill_rounded_rect(x, *y, w, rh, 11.0, Rgba::new(1.0, 1.0, 1.0, 0.07));
                     draw_quick_item_icon(r, &app.icon, x + 18.0, *y + 19.0, Rgba::from_hex(&app.color, 0.96));
-                    r.draw_text(&app.name, x + 34.0, *y + 10.0, w - 114.0, 18.0, family, 11.4 * fscale, 600, Rgba::new(1.0, 1.0, 1.0, 0.95), TextAlign::Left, crisp);
+                    r.draw_text(&app.name, x + 34.0, *y + 10.0, w - 122.0, 18.0, family, 11.4 * fscale, 600, Rgba::new(1.0, 1.0, 1.0, 0.95), TextAlign::Left, crisp);
 
-                    let pbtn = RectF { x: x + w - 72.0, y: *y + 8.0, w: 62.0, h: 22.0 };
-                    let phov = pbtn.contains(self.mouse_x, self.mouse_y) && !is_pinned;
+                    let pbtn = RectF { x: x + w - 82.0, y: *y + 8.0, w: 72.0, h: 22.0 };
+                    let phov = pbtn.contains(self.mouse_x, self.mouse_y);
+                    let btn_txt = if !is_pinned {
+                        pin_lbl
+                    } else if is_on_bar {
+                        on_bar_lbl
+                    } else {
+                        pin_bar_lbl
+                    };
                     r.fill_rounded_rect(
                         pbtn.x,
                         pbtn.y,
                         pbtn.w,
                         pbtn.h,
                         8.5,
-                        if is_pinned {
-                            Rgba::u8(52, 211, 153, 0.22)
+                        if is_on_bar {
+                            Rgba::u8(52, 211, 153, if phov { 0.34 } else { 0.24 })
                         } else {
                             accent.with_alpha(if phov { 0.94 } else { 0.78 })
                         },
                     );
                     r.draw_text(
-                        if is_pinned { pinned_lbl } else { pin_lbl },
+                        btn_txt,
                         pbtn.x,
                         pbtn.y,
                         pbtn.w,
                         pbtn.h,
                         family,
-                        10.0 * fscale,
+                        9.6 * fscale,
                         700,
-                        if is_pinned {
+                        if is_on_bar {
                             Rgba::u8(167, 243, 208, 0.98)
                         } else {
                             Rgba::u8(15, 23, 42, 1.0)
@@ -8707,9 +11436,7 @@ impl UiState {
                         TextAlign::Center,
                         crisp,
                     );
-                    if !is_pinned {
-                        push_hit(&mut self.widgets, pbtn, WidgetAction::QuickPinInstalled(idx));
-                    }
+                    push_hit(&mut self.widgets, pbtn, WidgetAction::QuickPinInstalled(idx));
                     *y += rh + 4.0;
                 }
             }
@@ -8728,8 +11455,9 @@ impl UiState {
             Lang::En => ("Name (e.g. GitHub, YouTube)", "URL (e.g. https://github.com)", "+ Add"),
         };
 
-        // Field 1: Name
-        let f1 = RectF { x: x + 10.0, y: *y + 10.0, w: 164.0, h: 26.0 };
+        // Field 1: Name + Field 2: Target / URL (proportional widths so they fit narrow Sidebar too!)
+        let f1_w = ((w - 26.0) * 0.40).max(110.0);
+        let f1 = RectF { x: x + 10.0, y: *y + 10.0, w: f1_w, h: 26.0 };
         let f1_foc = self.focused_field == Some(FieldId::QuickAppName);
         r.fill_rounded_rect(f1.x, f1.y, f1.w, f1.h, 8.0, Rgba::new(0.0, 0.0, 0.0, if f1_foc { 0.42 } else { 0.28 }));
         r.draw_rounded_rect(f1.x, f1.y, f1.w, f1.h, 8.0, 1.0, if f1_foc { accent } else { Rgba::new(1.0, 1.0, 1.0, 0.16) });
@@ -8741,11 +11469,12 @@ impl UiState {
             self.qa_draft_name.clone()
         };
         let f1_dim = !f1_foc && self.qa_draft_name.is_empty();
-        r.draw_text(&f1_val, f1.x + 8.0, f1.y, f1.w - 16.0, f1.h, family, 10.6 * fscale, 500, Rgba::new(1.0, 1.0, 1.0, if f1_dim { 0.42 } else { 0.96 }), TextAlign::Left, crisp);
+        r.draw_text(&f1_val, f1.x + 8.0, f1.y, f1.w - 16.0, f1.h, family, 10.2 * fscale, 500, Rgba::new(1.0, 1.0, 1.0, if f1_dim { 0.42 } else { 0.96 }), TextAlign::Left, crisp);
         push_hit(&mut self.widgets, f1, WidgetAction::FocusField(FieldId::QuickAppName));
 
         // Field 2: Target / URL
-        let f2 = RectF { x: x + 180.0, y: *y + 10.0, w: w - 190.0, h: 26.0 };
+        let f2_x = f1.x + f1.w + 6.0;
+        let f2 = RectF { x: f2_x, y: *y + 10.0, w: (x + w - 10.0 - f2_x).max(110.0), h: 26.0 };
         let f2_foc = self.focused_field == Some(FieldId::QuickAppTarget);
         r.fill_rounded_rect(f2.x, f2.y, f2.w, f2.h, 8.0, Rgba::new(0.0, 0.0, 0.0, if f2_foc { 0.42 } else { 0.28 }));
         r.draw_rounded_rect(f2.x, f2.y, f2.w, f2.h, 8.0, 1.0, if f2_foc { accent } else { Rgba::new(1.0, 1.0, 1.0, 0.16) });
@@ -8802,14 +11531,50 @@ impl UiState {
         return;
         }
 
-        // TAB 0: MY PINNED APPS & LINKS (Launch + Remove)
+        // TAB 0: MY PINNED APPS & LINKS (On-Bar Toggle + Launch + Remove)
         let apps = self.config.quick_apps.clone();
         for (idx, app) in apps.iter().enumerate() {
             let rh = 40.0;
             r.fill_rounded_rect(x, *y, w, rh, 12.0, Rgba::new(1.0, 1.0, 1.0, 0.07));
-            draw_quick_item_icon(r, &app.icon, x + 18.0, *y + 20.0, Rgba::from_hex(&app.color, 0.96));
-            r.draw_text(&app.name, x + 34.0, *y + 4.0, w - 126.0, 16.0, family, 11.4 * fscale, 600, Rgba::new(1.0, 1.0, 1.0, 0.95), TextAlign::Left, crisp);
-            r.draw_text(&app.target, x + 34.0, *y + 21.0, w - 126.0, 14.0, family, 9.6 * fscale, 400, Rgba::new(1.0, 1.0, 1.0, 0.52), TextAlign::Left, crisp);
+            if let Some(Some(ref icon_art)) = self.app_icon_gpu.get(&app.target) {
+                r.draw_art_cover(icon_art, x + 9.0, *y + 11.0, 18.0, 18.0, 4.5);
+            } else {
+                draw_quick_item_icon(r, &app.icon, x + 18.0, *y + 20.0, Rgba::from_hex(&app.color, 0.96));
+            }
+            r.draw_text(&app.name, x + 34.0, *y + 4.0, (w - 202.0).max(70.0), 16.0, family, 11.4 * fscale, 600, Rgba::new(1.0, 1.0, 1.0, 0.95), TextAlign::Left, crisp);
+            r.draw_text(&app.target, x + 34.0, *y + 21.0, (w - 202.0).max(70.0), 14.0, family, 9.4 * fscale, 400, Rgba::new(1.0, 1.0, 1.0, 0.52), TextAlign::Left, crisp);
+
+            let bar_btn = RectF { x: x + w - 156.0, y: *y + 9.0, w: 68.0, h: 22.0 };
+            let bhov = bar_btn.contains(self.mouse_x, self.mouse_y);
+            r.fill_rounded_rect(
+                bar_btn.x,
+                bar_btn.y,
+                bar_btn.w,
+                bar_btn.h,
+                8.0,
+                if app.show_on_bar {
+                    accent.with_alpha(if bhov { 0.36 } else { 0.24 })
+                } else {
+                    Rgba::new(1.0, 1.0, 1.0, if bhov { 0.16 } else { 0.07 })
+                },
+            );
+            if app.show_on_bar {
+                r.draw_rounded_rect(bar_btn.x, bar_btn.y, bar_btn.w, bar_btn.h, 8.0, 1.0, accent.with_alpha(0.75));
+            }
+            r.draw_text(
+                if app.show_on_bar { on_bar_lbl } else { pin_bar_lbl },
+                bar_btn.x,
+                bar_btn.y,
+                bar_btn.w,
+                bar_btn.h,
+                family,
+                9.2 * fscale,
+                if app.show_on_bar { 700 } else { 600 },
+                if app.show_on_bar { accent } else { Rgba::new(1.0, 1.0, 1.0, 0.72) },
+                TextAlign::Center,
+                crisp,
+            );
+            push_hit(&mut self.widgets, bar_btn, WidgetAction::QuickToggleOnBar(idx));
 
             let open_btn = RectF { x: x + w - 84.0, y: *y + 9.0, w: 48.0, h: 22.0 };
             let ohov = open_btn.contains(self.mouse_x, self.mouse_y);
@@ -9120,7 +11885,7 @@ impl UiState {
             return;
         }
 
-        // SUB-TAB 3: PROCESSES (Top RAM consumers + per-process Trim RAM)
+        // SUB-TAB 3: PROCESSES (Local Dev Ports + Top RAM consumers + Trim/End Task)
         if self.cleaner.sub_tab == CleanerSubTab::Processes {
             let hdr_h = 26.0;
             let ref_btn = RectF { x: x + w - 76.0, y: *y, w: 76.0, h: 22.0 };
@@ -9128,6 +11893,39 @@ impl UiState {
             r.fill_rounded_rect(ref_btn.x, ref_btn.y, ref_btn.w, ref_btn.h, 9.0, Rgba::new(1.0, 1.0, 1.0, if rhov { 0.20 } else { 0.11 }));
             r.draw_text(tr.cleaner_refresh, ref_btn.x, ref_btn.y, ref_btn.w, ref_btn.h, family, 10.3 * fscale, 600, Rgba::new(1.0, 1.0, 1.0, 0.92), TextAlign::Center, crisp);
             push_hit(&mut self.widgets, ref_btn, WidgetAction::CleanerRefreshProcs);
+
+            // Local Dev Ports section (localhost listening ports -> Open or Safe Kill)
+            let dptitle = format!("{} ({})", tr.dev_ports_title, self.dev_ports.len());
+            r.draw_text(&dptitle, x + 2.0, *y, w - 84.0, 22.0, family, 11.4 * fscale, 700, Rgba::u8(125, 211, 252, 0.96), TextAlign::Left, crisp);
+            *y += hdr_h;
+
+            if self.dev_ports.is_empty() {
+                r.draw_text(tr.dev_ports_empty, x + 6.0, *y, w - 12.0, 20.0, family, 10.2 * fscale, 500, Rgba::new(1.0, 1.0, 1.0, 0.48), TextAlign::Left, crisp);
+                *y += 24.0;
+            } else {
+                let ports = self.dev_ports.clone();
+                for dp in ports.iter().take(6) {
+                    let pr = RectF { x, y: *y, w, h: 30.0 };
+                    r.fill_rounded_rect(pr.x, pr.y, pr.w, pr.h, 10.0, Rgba::u8(56, 189, 248, 0.08));
+                    let lbl = format!(":{}  ·  {}  (PID {})", dp.port, dp.process_name, dp.pid);
+                    r.draw_text(&lbl, pr.x + 10.0, pr.y, pr.w - 134.0, pr.h, family, 10.5 * fscale, 600, Rgba::new(1.0, 1.0, 1.0, 0.92), TextAlign::Left, crisp);
+
+                    let open_r = RectF { x: pr.x + pr.w - 120.0, y: pr.y + 4.0, w: 52.0, h: 22.0 };
+                    let ohov = open_r.contains(self.mouse_x, self.mouse_y);
+                    r.fill_rounded_rect(open_r.x, open_r.y, open_r.w, open_r.h, 7.0, Rgba::u8(52, 211, 153, if ohov { 0.34 } else { 0.20 }));
+                    r.draw_text(tr.dev_ports_open, open_r.x, open_r.y, open_r.w, open_r.h, family, 9.6 * fscale, 600, Rgba::u8(167, 243, 208, 1.0), TextAlign::Center, crisp);
+                    push_hit(&mut self.widgets, open_r, WidgetAction::LaunchQuickApp(format!("http://localhost:{}", dp.port)));
+
+                    let confirming = self.cleaner.confirm_end_pid == Some(dp.pid);
+                    let kill_r = RectF { x: pr.x + pr.w - 62.0, y: pr.y + 4.0, w: 56.0, h: 22.0 };
+                    let khov = kill_r.contains(self.mouse_x, self.mouse_y);
+                    r.fill_rounded_rect(kill_r.x, kill_r.y, kill_r.w, kill_r.h, 7.0, Rgba::u8(248, 113, 113, if confirming { 0.44 } else if khov { 0.30 } else { 0.16 }));
+                    r.draw_text(if confirming { tr.end_task_confirm } else { tr.end_task }, kill_r.x, kill_r.y, kill_r.w, kill_r.h, family, 9.4 * fscale, 600, Rgba::u8(254, 202, 202, 1.0), TextAlign::Center, crisp);
+                    push_hit(&mut self.widgets, kill_r, WidgetAction::CleanerEndProcess(dp.pid, dp.process_name.clone()));
+                    *y += 34.0;
+                }
+                *y += 6.0;
+            }
 
             let ptitle = format!("{} ({})", tr.cleaner_sub_procs, snap.processes.len());
             r.draw_text(&ptitle, x + 4.0, *y, w - 84.0, 22.0, family, 11.5 * fscale, 600, Rgba::new(1.0, 1.0, 1.0, 0.88), TextAlign::Left, crisp);
@@ -9429,14 +12227,20 @@ impl UiState {
         } else {
             tr.cleaner_storage.to_string()
         };
+        let st_avail = (w - 172.0).max(110.0);
+        let mut st_sz = 11.4 * fscale;
+        let st_tw = r.measure_text_width(&storage_line, family, st_sz, 700);
+        if st_tw > st_avail {
+            st_sz = (st_sz * (st_avail / st_tw)).max(9.0);
+        }
         r.draw_text(
             &storage_line,
             x + 12.0,
             *y + 7.0,
-            w - 178.0,
+            st_avail + 4.0,
             18.0,
             family,
-            11.8 * fscale,
+            st_sz,
             700,
             Rgba::new(1.0, 1.0, 1.0, 0.96),
             TextAlign::Left,
@@ -9911,12 +12715,13 @@ impl UiState {
             return;
         }
 
-        // View B — Selection Toolbar
+        // View B — Selection Toolbar (responsive to narrow Sidebar width!)
         let tb_h = 26.0;
+        let narrow_tb = w < 420.0;
         let pills = [
-            (tr.cleaner_select_safe, WidgetAction::CleanerSelectSafe, 70.0),
-            (tr.cleaner_select_all, WidgetAction::CleanerSelectAll, 70.0),
-            (tr.cleaner_deselect, WidgetAction::CleanerDeselectAll, 60.0),
+            (tr.cleaner_select_safe, WidgetAction::CleanerSelectSafe, if narrow_tb { 58.0 } else { 70.0 }),
+            (tr.cleaner_select_all, WidgetAction::CleanerSelectAll, if narrow_tb { 56.0 } else { 70.0 }),
+            (tr.cleaner_deselect, WidgetAction::CleanerDeselectAll, if narrow_tb { 50.0 } else { 60.0 }),
         ];
         let mut px = x;
         for (label, act, pw) in pills {
@@ -9942,14 +12747,14 @@ impl UiState {
                 rect.w,
                 rect.h,
                 family,
-                10.5 * fscale,
+                if narrow_tb { 9.6 } else { 10.5 } * fscale,
                 600,
                 Rgba::new(1.0, 1.0, 1.0, 0.88),
                 TextAlign::Center,
                 crisp,
             );
             push_hit(&mut self.widgets, rect, act);
-            px += pw + 5.0;
+            px += pw + 4.0;
         }
 
         let can_clean = !selected_ids.is_empty();
@@ -9958,10 +12763,11 @@ impl UiState {
         } else {
             tr.cleaner_clean_btn.to_string()
         };
+        let clean_w = if narrow_tb { 124.0 } else { 140.0 };
         let clean_btn = RectF {
-            x: x + w - 140.0,
+            x: x + w - clean_w,
             y: *y,
-            w: 140.0,
+            w: clean_w,
             h: tb_h - 2.0,
         };
         let cl_hov = clean_btn.contains(self.mouse_x, self.mouse_y) && can_clean;
@@ -10052,16 +12858,19 @@ impl UiState {
                 }
             }
 
-            // Category Name
+            // Category Name + Size + Buttons strictly non-overlapping even at 370px width!
+            let has_files = !item.files.is_empty();
+            let size_x = x + w - if has_files { 172.0 } else { 122.0 };
             let name = i18n::cleaner_cat_name(lang, item.category_id);
+            let name_max_w = (size_x - (x + 36.0) - 4.0).max(80.0);
             r.draw_text(
                 name,
                 x + 36.0,
                 *y + 7.0,
-                220.0,
+                name_max_w,
                 16.0,
                 family,
-                11.6 * fscale,
+                11.3 * fscale,
                 600,
                 Rgba::new(1.0, 1.0, 1.0, 0.95),
                 TextAlign::Left,
@@ -10086,7 +12895,7 @@ impl UiState {
                     Rgba::u8(254, 205, 211, 0.96),
                 ),
             };
-            let badge_w = 58.0;
+            let badge_w = 54.0;
             r.fill_rounded_rect(x + 36.0, *y + 25.0, badge_w, 15.0, 5.0, risk_bg);
             r.draw_text(
                 risk_lbl,
@@ -10095,74 +12904,76 @@ impl UiState {
                 badge_w,
                 15.0,
                 family,
-                9.5 * fscale,
+                9.2 * fscale,
                 700,
                 risk_fg,
                 TextAlign::Center,
                 crisp,
             );
 
-            let mut sub_x = x + 36.0 + badge_w + 6.0;
+            let mut sub_x = x + 36.0 + badge_w + 5.0;
             if item.handoff_only {
-                r.fill_rounded_rect(sub_x, *y + 25.0, 56.0, 15.0, 5.0, Rgba::u8(99, 102, 241, 0.24));
+                r.fill_rounded_rect(sub_x, *y + 25.0, 52.0, 15.0, 5.0, Rgba::u8(99, 102, 241, 0.24));
                 r.draw_text(
                     tr.cleaner_handoff_badge,
                     sub_x,
                     *y + 25.0,
-                    56.0,
+                    52.0,
                     15.0,
                     family,
-                    9.5 * fscale,
+                    9.2 * fscale,
                     700,
                     Rgba::u8(199, 210, 254, 0.95),
                     TextAlign::Center,
                     crisp,
                 );
-                sub_x += 62.0;
+                sub_x += 57.0;
             } else if item.requires_admin {
-                r.fill_rounded_rect(sub_x, *y + 25.0, 46.0, 15.0, 5.0, Rgba::new(1.0, 1.0, 1.0, 0.12));
+                r.fill_rounded_rect(sub_x, *y + 25.0, 44.0, 15.0, 5.0, Rgba::new(1.0, 1.0, 1.0, 0.12));
                 r.draw_text(
                     tr.cleaner_admin_badge,
                     sub_x,
                     *y + 25.0,
-                    46.0,
+                    44.0,
                     15.0,
                     family,
-                    9.5 * fscale,
+                    9.2 * fscale,
                     600,
                     Rgba::new(1.0, 1.0, 1.0, if snap.is_elevated { 0.90 } else { 0.55 }),
                     TextAlign::Center,
                     crisp,
                 );
-                sub_x += 52.0;
+                sub_x += 49.0;
             }
 
-            let count_txt = format!("{} files", item.file_count);
-            r.draw_text(
-                &count_txt,
-                sub_x,
-                *y + 25.0,
-                140.0,
-                15.0,
-                family,
-                10.0 * fscale,
-                400,
-                Rgba::new(1.0, 1.0, 1.0, 0.58),
-                TextAlign::Left,
-                crisp,
-            );
+            let count_avail = (size_x - sub_x - 2.0).max(0.0);
+            if count_avail >= 26.0 {
+                let count_txt = format!("{} files", item.file_count);
+                r.draw_text(
+                    &count_txt,
+                    sub_x,
+                    *y + 25.0,
+                    count_avail,
+                    15.0,
+                    family,
+                    9.6 * fscale,
+                    400,
+                    Rgba::new(1.0, 1.0, 1.0, 0.58),
+                    TextAlign::Left,
+                    crisp,
+                );
+            }
 
             // Size readout
             let size_txt = format_bytes(item.reclaimable_bytes);
-            let has_files = !item.files.is_empty();
             r.draw_text(
                 &size_txt,
-                x + w - if has_files { 184.0 } else { 134.0 },
+                size_x,
                 *y + 14.0,
-                72.0,
+                62.0,
                 18.0,
                 family,
-                11.4 * fscale,
+                11.0 * fscale,
                 700,
                 Rgba::new(1.0, 1.0, 1.0, if item.reclaimable_bytes > 0 { 0.95 } else { 0.45 }),
                 TextAlign::Right,
@@ -10320,20 +13131,30 @@ impl UiState {
         base_w: u16,
         crisp: bool,
     ) -> f32 {
-        let h = 48.0;
-        r.fill_rounded_rect(x, y, w, h, 14.0, Rgba::new(1.0, 1.0, 1.0, 0.08));
-
-        // Measure total pills width first so they NEVER wrap!
         let mut widths: Vec<f32> = Vec::with_capacity(pills.len());
         let mut total_pw = 0.0f32;
         for (lbl, _, _) in pills {
-            let pw = (r.measure_text_width(lbl, family, 11.0 * fscale, 600) + 18.0).max(40.0);
+            let pw = (r.measure_text_width(lbl, family, 10.6 * fscale, 600) + 16.0).max(38.0);
             widths.push(pw);
             total_pw += pw;
         }
-        total_pw += (pills.len().saturating_sub(1) as f32) * 5.0;
+        let gap = 5.0f32;
+        total_pw += (pills.len().saturating_sub(1) as f32) * gap;
 
-        let label_w = (w - total_pw - 26.0).max(110.0);
+        let title_need = r.measure_text_width(title, family, 12.0 * fscale, 600);
+        let sub_need = r.measure_text_width(sub, family, 10.6 * fscale, base_w);
+        let avail_side = w - total_pw - 28.0;
+        let stack = avail_side < 155.0 || title_need > avail_side + 4.0 || sub_need > avail_side + 12.0;
+
+        let h = if stack { 74.0 } else { 48.0 };
+        r.fill_rounded_rect(x, y, w, h, 13.0, Rgba::u8(13, 20, 34, 0.56));
+        r.draw_rounded_rect(x, y, w, h, 13.0, 1.0, Rgba::new(1.0, 1.0, 1.0, 0.11));
+
+        let label_w = if stack {
+            (w - 24.0).max(80.0)
+        } else {
+            avail_side.max(60.0)
+        };
         r.draw_text(
             title,
             x + 12.0,
@@ -10350,70 +13171,115 @@ impl UiState {
         r.draw_text(
             sub,
             x + 12.0,
-            y + 24.0,
+            y + 23.5,
             label_w,
             16.0,
             family,
-            11.0 * fscale,
+            10.6 * fscale,
             base_w,
             Rgba::new(1.0, 1.0, 1.0, 0.65),
             TextAlign::Left,
             crisp,
         );
 
-        let mut px = x + w - 10.0 - total_pw;
-        for (i, (lbl, active, act)) in pills.iter().enumerate() {
-            let pw = widths[i];
-            let pr = RectF {
-                x: px,
-                y: y + 12.0,
-                w: pw,
-                h: 24.0,
-            };
-            let hov = pr.contains(self.mouse_x, self.mouse_y);
-            r.fill_rounded_rect(
-                pr.x,
-                pr.y,
-                pr.w,
-                pr.h,
-                12.0,
+        let pill_y = if stack { y + 43.5 } else { y + 12.0 };
+        if stack && !pills.is_empty() {
+            // Equal/proportional full-width Bento pills across bottom row — ZERO overflow!
+            let inner_avail = (w - 24.0 - gap * (pills.len().saturating_sub(1) as f32)).max(60.0);
+            let raw_sum: f32 = widths.iter().sum::<f32>().max(1.0);
+            let mut px = x + 12.0;
+            for (i, (lbl, active, act)) in pills.iter().enumerate() {
+                let pw = (inner_avail * (widths[i] / raw_sum)).max(32.0);
+                let pr = RectF {
+                    x: px,
+                    y: pill_y,
+                    w: pw,
+                    h: 23.0,
+                };
+                let hov = pr.contains(self.mouse_x, self.mouse_y);
+                r.fill_rounded_rect(
+                    pr.x,
+                    pr.y,
+                    pr.w,
+                    pr.h,
+                    11.5,
+                    if *active {
+                        accent.with_alpha(0.32)
+                    } else {
+                        Rgba::new(1.0, 1.0, 1.0, if hov { 0.18 } else { 0.10 })
+                    },
+                );
                 if *active {
-                    accent.with_alpha(0.32)
-                } else {
-                    Rgba::new(1.0, 1.0, 1.0, if hov { 0.18 } else { 0.10 })
-                },
-            );
-            if *active {
-                r.draw_rounded_rect(
+                    r.draw_rounded_rect(pr.x, pr.y, pr.w, pr.h, 11.5, 1.0, accent.with_alpha(0.65));
+                }
+                r.draw_text(
+                    lbl,
+                    pr.x + 2.0,
+                    pr.y,
+                    (pr.w - 4.0).max(16.0),
+                    pr.h,
+                    family,
+                    10.4 * fscale,
+                    if *active { 700 } else { 600 },
+                    Rgba::new(1.0, 1.0, 1.0, if *active { 1.0 } else { 0.82 }),
+                    TextAlign::Center,
+                    crisp,
+                );
+                if pr.y + pr.h > view_y && pr.y < view_y + view_h {
+                    self.widgets.push(HitItem {
+                        rect: pr,
+                        action: act.clone(),
+                    });
+                }
+                px += pw + gap;
+            }
+        } else {
+            let mut px = x + w - 10.0 - total_pw;
+            for (i, (lbl, active, act)) in pills.iter().enumerate() {
+                let pw = widths[i];
+                let pr = RectF {
+                    x: px,
+                    y: pill_y,
+                    w: pw,
+                    h: 24.0,
+                };
+                let hov = pr.contains(self.mouse_x, self.mouse_y);
+                r.fill_rounded_rect(
                     pr.x,
                     pr.y,
                     pr.w,
                     pr.h,
                     12.0,
-                    1.0,
-                    accent.with_alpha(0.6),
+                    if *active {
+                        accent.with_alpha(0.32)
+                    } else {
+                        Rgba::new(1.0, 1.0, 1.0, if hov { 0.18 } else { 0.10 })
+                    },
                 );
+                if *active {
+                    r.draw_rounded_rect(pr.x, pr.y, pr.w, pr.h, 12.0, 1.0, accent.with_alpha(0.65));
+                }
+                r.draw_text(
+                    lbl,
+                    pr.x,
+                    pr.y,
+                    pr.w,
+                    pr.h,
+                    family,
+                    10.6 * fscale,
+                    if *active { 700 } else { 600 },
+                    Rgba::new(1.0, 1.0, 1.0, if *active { 1.0 } else { 0.82 }),
+                    TextAlign::Center,
+                    crisp,
+                );
+                if pr.y + pr.h > view_y && pr.y < view_y + view_h {
+                    self.widgets.push(HitItem {
+                        rect: pr,
+                        action: act.clone(),
+                    });
+                }
+                px += pw + gap;
             }
-            r.draw_text(
-                lbl,
-                pr.x,
-                pr.y,
-                pr.w,
-                pr.h,
-                family,
-                11.0 * fscale,
-                600,
-                Rgba::new(1.0, 1.0, 1.0, if *active { 1.0 } else { 0.82 }),
-                TextAlign::Center,
-                crisp,
-            );
-            if pr.y + pr.h > view_y && pr.y < view_y + view_h {
-                self.widgets.push(HitItem {
-                    rect: pr,
-                    action: act.clone(),
-                });
-            }
-            px += pw + 5.0;
         }
         y + h + 8.0
     }
@@ -11063,13 +13929,25 @@ impl UiState {
         base_w: u16,
         crisp: bool,
     ) -> f32 {
-        let h = 48.0;
-        r.fill_rounded_rect(x, y, w, h, 14.0, Rgba::new(1.0, 1.0, 1.0, 0.08));
+        let sub_need = r.measure_text_width(sub, family, 10.6 * fscale, base_w);
+        let title_need = r.measure_text_width(title, family, 12.0 * fscale, 600);
+        let side_avail = w - 208.0;
+        let stack = w < 435.0 || sub_need > side_avail + 6.0 || title_need > side_avail + 4.0;
+        let h = if stack { 66.0 } else { 48.0 };
+
+        r.fill_rounded_rect(x, y, w, h, 13.0, Rgba::u8(13, 20, 34, 0.56));
+        r.draw_rounded_rect(x, y, w, h, 13.0, 1.0, Rgba::new(1.0, 1.0, 1.0, 0.11));
+
+        let txt_w = if stack {
+            (w - 96.0).max(120.0)
+        } else {
+            side_avail.max(100.0)
+        };
         r.draw_text(
             title,
             x + 12.0,
             y + 7.0,
-            w - 208.0,
+            txt_w,
             17.0,
             family,
             12.0 * fscale,
@@ -11081,22 +13959,31 @@ impl UiState {
         r.draw_text(
             sub,
             x + 12.0,
-            y + 24.0,
-            w - 208.0,
+            y + 23.5,
+            txt_w,
             16.0,
             family,
-            11.0 * fscale,
+            10.5 * fscale,
             base_w,
             Rgba::new(1.0, 1.0, 1.0, 0.65),
             TextAlign::Left,
             crisp,
         );
 
-        let track = RectF {
-            x: x + w - 194.0,
-            y: y + 14.0,
-            w: 106.0,
-            h: 20.0,
+        let track = if stack {
+            RectF {
+                x: x + 12.0,
+                y: y + 42.0,
+                w: (w - 24.0).max(80.0),
+                h: 18.0,
+            }
+        } else {
+            RectF {
+                x: x + w - 194.0,
+                y: y + 14.0,
+                w: 106.0,
+                h: 20.0,
+            }
         };
         let ratio = ((val - min) / (max - min).max(0.001)).clamp(0.0, 1.0);
         draw_slider(r, track, ratio, accent);
@@ -11115,9 +14002,9 @@ impl UiState {
             r,
             RectF {
                 x: x + w - 80.0,
-                y: y + 11.0,
+                y: if stack { y + 8.0 } else { y + 11.0 },
                 w: 70.0,
-                h: 26.0,
+                h: 25.0,
             },
             field,
             unit,
@@ -11152,7 +14039,8 @@ impl UiState {
         crisp: bool,
     ) -> f32 {
         let h = 48.0;
-        r.fill_rounded_rect(x, y, w, h, 14.0, Rgba::new(1.0, 1.0, 1.0, 0.08));
+        r.fill_rounded_rect(x, y, w, h, 13.0, Rgba::u8(13, 20, 34, 0.56));
+        r.draw_rounded_rect(x, y, w, h, 13.0, 1.0, Rgba::new(1.0, 1.0, 1.0, 0.11));
         r.draw_text(
             title,
             x + 12.0,
@@ -11193,13 +14081,26 @@ impl UiState {
             sw.h,
             11.0,
             if on {
-                accent
+                accent.with_alpha(0.88)
             } else {
-                Rgba::new(1.0, 1.0, 1.0, 0.22)
+                Rgba::u8(6, 10, 18, 0.68)
+            },
+        );
+        r.draw_rounded_rect(
+            sw.x,
+            sw.y,
+            sw.w,
+            sw.h,
+            11.0,
+            1.0,
+            if on {
+                Rgba::new(0.92, 1.0, 1.0, 0.55)
+            } else {
+                Rgba::new(1.0, 1.0, 1.0, 0.16)
             },
         );
         let knob_x = if on { sw.x + 27.0 } else { sw.x + 11.0 };
-        r.fill_circle(knob_x, sw.y + 11.0, 8.5, Rgba::new(1.0, 1.0, 1.0, 0.98));
+        r.fill_circle(knob_x, sw.y + 11.0, 8.2, Rgba::new(1.0, 1.0, 1.0, 0.98));
 
         if sw.y + sw.h > view_y && sw.y < view_y + view_h {
             self.widgets.push(HitItem { rect: sw, action });
@@ -11228,11 +14129,13 @@ impl UiState {
             rect.y,
             rect.w,
             rect.h,
-            8.0,
+            9.0,
             if focused {
-                accent.with_alpha(0.18)
+                accent.with_alpha(0.20)
+            } else if hov {
+                Rgba::u8(16, 24, 40, 0.76)
             } else {
-                Rgba::new(1.0, 1.0, 1.0, if hov { 0.16 } else { 0.11 })
+                Rgba::u8(6, 10, 18, 0.66)
             },
         );
         r.draw_rounded_rect(
@@ -11240,12 +14143,12 @@ impl UiState {
             rect.y,
             rect.w,
             rect.h,
-            8.0,
+            9.0,
             1.0,
             if focused {
-                accent.with_alpha(0.9)
+                accent.with_alpha(0.92)
             } else {
-                Rgba::new(1.0, 1.0, 1.0, 0.22)
+                Rgba::new(1.0, 1.0, 1.0, 0.16)
             },
         );
 
@@ -11305,22 +14208,78 @@ impl UiState {
 }
 
 fn draw_slider(r: &NativeRenderer, rect: RectF, ratio: f32, accent: Rgba) {
+    let mode = r.light_adapt_mode();
+    let ratio = ratio.clamp(0.0, 1.0);
     let mid_y = rect.y + rect.h * 0.5;
-    let rail_h = 5.0;
-    r.fill_rounded_rect(
-        rect.x,
-        mid_y - rail_h * 0.5,
-        rect.w,
-        rail_h,
-        2.5,
-        Rgba::new(1.0, 1.0, 1.0, 0.22),
-    );
-    let fill_w = (rect.w * ratio.clamp(0.0, 1.0)).max(0.0);
-    if fill_w > 1.0 {
-        r.fill_rounded_rect(rect.x, mid_y - rail_h * 0.5, fill_w, rail_h, 2.5, accent);
+    if mode == 1 {
+        // STYLE A (visionOS Pearl): iOS 18 Thick Tactile Capsule Slider
+        let prev = r.set_light_adapt(0);
+        let cap_h = 14.0f32.min(rect.h);
+        let rad = cap_h * 0.5;
+        let cy = mid_y - cap_h * 0.5;
+        r.fill_rounded_rect(rect.x, cy, rect.w, cap_h, rad, Rgba::u8(226, 232, 240, 0.95));
+        let fill_w = (rect.w * ratio).max(0.0);
+        if fill_w > 2.0 {
+            r.fill_rounded_rect(
+                rect.x,
+                cy,
+                fill_w.max(cap_h.min(rect.w)),
+                cap_h,
+                rad,
+                accent,
+            );
+        }
+        r.set_light_adapt(prev);
+    } else if mode == 2 {
+        // STYLE B (Teenage Engineering): 12-Block Segmented Mechanical LED Bar
+        let prev = r.set_light_adapt(0);
+        let segs = 12usize;
+        let gap = 2.0f32;
+        let seg_h = 8.0f32;
+        let seg_w = ((rect.w - gap * (segs as f32 - 1.0)) / segs as f32).max(2.0);
+        let lit = (ratio * segs as f32).round() as usize;
+        for i in 0..segs {
+            let sx = rect.x + i as f32 * (seg_w + gap);
+            let col = if i < lit {
+                if i + 2 >= lit && lit > 0 {
+                    accent // Signal Vermilion peak block (#FF4D00)
+                } else {
+                    Rgba::u8(21, 22, 25, 0.96)
+                }
+            } else {
+                Rgba::u8(216, 212, 200, 0.95)
+            };
+            r.fill_rounded_rect(sx, mid_y - seg_h * 0.5, seg_w, seg_h, 1.2, col);
+        }
+        r.set_light_adapt(prev);
+    } else {
+        // STYLE C / Classic: Sleek Glowing Velvet / Liquid Glass Rail
+        let rail_h = 5.6;
+        r.fill_rounded_rect(
+            rect.x,
+            mid_y - rail_h * 0.5,
+            rect.w,
+            rail_h,
+            2.8,
+            Rgba::u8(10, 12, 22, 0.72),
+        );
+        r.draw_rounded_rect(
+            rect.x,
+            mid_y - rail_h * 0.5,
+            rect.w,
+            rail_h,
+            2.8,
+            1.0,
+            Rgba::new(1.0, 1.0, 1.0, 0.13),
+        );
+        let fill_w = (rect.w * ratio).max(0.0);
+        if fill_w > 1.0 {
+            r.fill_rounded_rect(rect.x, mid_y - rail_h * 0.5, fill_w, rail_h, 2.8, accent);
+        }
+        let thumb_x = rect.x + fill_w;
+        r.fill_circle(thumb_x, mid_y, 7.2, accent.with_alpha(0.32));
+        r.fill_circle(thumb_x, mid_y, 5.2, Rgba::new(1.0, 1.0, 1.0, 0.98));
     }
-    let thumb_x = rect.x + fill_w;
-    r.fill_circle(thumb_x, mid_y, 6.2, Rgba::new(1.0, 1.0, 1.0, 0.98));
 }
 
 fn draw_eq_bars(
@@ -11363,6 +14322,15 @@ fn draw_eq_bars_scaled(
             bar_w * 0.5,
             accent.with_alpha(if playing { 0.95 } else { 0.65 }),
         );
+    }
+}
+
+fn local_today_ymd() -> (i32, u32, u32) {
+    unsafe {
+        use windows::Win32::Foundation::SYSTEMTIME;
+        use windows::Win32::System::SystemInformation::GetLocalTime;
+        let st: SYSTEMTIME = GetLocalTime();
+        (st.wYear as i32, st.wMonth as u32, st.wDay as u32)
     }
 }
 
