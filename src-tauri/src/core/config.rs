@@ -53,6 +53,8 @@ pub struct AppConfig {
     pub show_net_speed: bool,
     pub show_dday_badge: bool,
     pub enable_quick_cmd_hotkey: bool,
+    pub quick_cmd_mods: u32,        // Win32 MOD_ALT=1, MOD_CONTROL=2, MOD_SHIFT=4, MOD_WIN=8
+    pub quick_cmd_vk: u32,          // Win32 Virtual-Key code (default 0x20 = VK_SPACE)
     pub show_ram_pill: bool,
     pub show_media_in_idle: bool,
     pub show_lyrics: bool,          // synced lyrics in expanded Now Playing (Spotify/YouTube)
@@ -159,6 +161,8 @@ impl Default for AppConfig {
             show_net_speed: true,
             show_dday_badge: true,
             enable_quick_cmd_hotkey: true,
+            quick_cmd_mods: 0x0001, // Alt
+            quick_cmd_vk: 0x20,     // Space
             show_ram_pill: false,
             show_media_in_idle: true,
             show_lyrics: true,

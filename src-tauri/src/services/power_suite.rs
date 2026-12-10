@@ -201,28 +201,84 @@ pub fn solar_to_lunar_vn(dd: u32, mm: u32, yy: i32) -> LunarDate {
     }
 }
 
+const CYCLE_60: [&str; 60] = [
+    "Giáp Tý", "Ất Sửu", "Bính Dần", "Đinh Mão", "Mậu Thìn", "Kỷ Tỵ", "Canh Ngọ", "Tân Mùi", "Nhâm Thân", "Quý Dậu",
+    "Giáp Tuất", "Ất Hợi", "Bính Tý", "Đinh Sửu", "Mậu Dần", "Kỷ Mão", "Canh Thìn", "Tân Tỵ", "Nhâm Ngọ", "Quý Mùi",
+    "Giáp Thân", "Ất Dậu", "Bính Tuất", "Đinh Hợi", "Mậu Tý", "Kỷ Sửu", "Canh Dần", "Tân Mão", "Nhâm Thìn", "Quý Tỵ",
+    "Giáp Ngọ", "Ất Mùi", "Bính Thân", "Đinh Dậu", "Mậu Tuất", "Kỷ Hợi", "Canh Tý", "Tân Sửu", "Nhâm Dần", "Quý Mão",
+    "Giáp Thìn", "Ất Tỵ", "Bính Ngọ", "Đinh Mùi", "Mậu Thân", "Kỷ Dậu", "Canh Tuất", "Tân Hợi", "Nhâm Tý", "Quý Sửu",
+    "Giáp Dần", "Ất Mão", "Bính Thìn", "Đinh Tỵ", "Mậu Ngọ", "Kỷ Mùi", "Canh Thân", "Tân Dậu", "Nhâm Tuất", "Quý Hợi",
+];
+
 /// Returns Vietnamese Can-Chi year name (e.g. `2026` -> `"Bính Ngọ"`).
 pub fn vietnamese_can_chi_year(lunar_year: i32) -> &'static str {
-    const CAN: [&str; 10] = [
-        "Giáp", "Ất", "Bính", "Đinh", "Mậu", "Kỷ", "Canh", "Tân", "Nhâm", "Quý",
-    ];
-    const CHI: [&str; 12] = [
-        "Tý", "Sửu", "Dần", "Mão", "Thìn", "Tỵ", "Ngọ", "Mùi", "Thân", "Dậu", "Tuất", "Hợi",
-    ];
-    let can_idx = (lunar_year + 6).rem_euclid(10) as usize;
-    let chi_idx = (lunar_year + 8).rem_euclid(12) as usize;
-    // Pre-formatted static lookup via match on (can_idx, chi_idx) or 60-year cycle:
-    const CYCLE_60: [&str; 60] = [
-        "Giáp Tý", "Ất Sửu", "Bính Dần", "Đinh Mão", "Mậu Thìn", "Kỷ Tỵ", "Canh Ngọ", "Tân Mùi", "Nhâm Thân", "Quý Dậu",
-        "Giáp Tuất", "Ất Hợi", "Bính Tý", "Đinh Sửu", "Mậu Dần", "Kỷ Mão", "Canh Thìn", "Tân Tỵ", "Nhâm Ngọ", "Quý Mùi",
-        "Giáp Thân", "Ất Dậu", "Bính Tuất", "Đinh Hợi", "Mậu Tý", "Kỷ Sửu", "Canh Dần", "Tân Mão", "Nhâm Thìn", "Quý Tỵ",
-        "Giáp Ngọ", "Ất Mùi", "Bính Thân", "Đinh Dậu", "Mậu Tuất", "Kỷ Hợi", "Canh Tý", "Tân Sửu", "Nhâm Dần", "Quý Mão",
-        "Giáp Thìn", "Ất Tỵ", "Bính Ngọ", "Đinh Mùi", "Mậu Thân", "Kỷ Dậu", "Canh Tuất", "Tân Hợi", "Nhâm Tý", "Quý Sửu",
-        "Giáp Dần", "Ất Mão", "Bính Thìn", "Đinh Tỵ", "Mậu Ngọ", "Kỷ Mùi", "Canh Thân", "Tân Dậu", "Nhâm Tuất", "Quý Hợi",
-    ];
-    let _ = (CAN[can_idx], CHI[chi_idx]);
     let idx = (lunar_year - 1984).rem_euclid(60) as usize;
     CYCLE_60[idx]
+}
+
+/// Returns Vietnamese Can-Chi day name from Gregorian date (e.g. `01/01/2000` -> `"Mậu Ngọ"`).
+pub fn vietnamese_can_chi_day(dd: u32, mm: u32, yy: i32) -> &'static str {
+    let jd = jd_from_date(dd, mm, yy);
+    let idx = (jd + 49).rem_euclid(60) as usize;
+    CYCLE_60[idx]
+}
+
+/// Returns Vietnamese Can-Chi lunar month name (Month 1 is always `Dần`).
+pub fn vietnamese_can_chi_month(lunar_month: u32, lunar_year: i32) -> &'static str {
+    let can_idx = (lunar_year * 12 + lunar_month as i32 + 3).rem_euclid(10);
+    let chi_idx = (lunar_month as i32 + 1).rem_euclid(12);
+    // Solve `idx % 10 == can_idx` and `idx % 12 == chi_idx` in 0..60:
+    // idx = (6 * can_idx - 5 * chi_idx) mod 60
+    let idx = (6 * can_idx - 5 * chi_idx).rem_euclid(60) as usize;
+    CYCLE_60[idx]
+}
+
+/// Looks up major Vietnamese Lunar & Solar holidays / milestones for the inspected date.
+pub fn calendar_holiday_label(
+    solar_d: u32,
+    solar_m: u32,
+    lunar_d: u32,
+    lunar_m: u32,
+    lang_code: &str,
+) -> Option<&'static str> {
+    let is_vi = lang_code.eq_ignore_ascii_case("vi");
+    let is_zh = lang_code.eq_ignore_ascii_case("zh");
+    // Priority 1: Traditional Lunar Holidays
+    match (lunar_d, lunar_m) {
+        (1, 1) => return Some(if is_vi { "Mùng 1 Tết Nguyên Đán" } else if is_zh { "农历春节 (正月初一)" } else { "Lunar New Year (Tết)" }),
+        (2, 1) => return Some(if is_vi { "Mùng 2 Tết Nguyên Đán" } else if is_zh { "正月初二" } else { "Lunar New Year Day 2" }),
+        (3, 1) => return Some(if is_vi { "Mùng 3 Tết Nguyên Đán" } else if is_zh { "正月初三" } else { "Lunar New Year Day 3" }),
+        (15, 1) => return Some(if is_vi { "Tết Nguyên Tiêu (Rằm tháng Giêng)" } else if is_zh { "元宵节" } else { "Lantern Festival (15/1 Lunar)" }),
+        (10, 3) => return Some(if is_vi { "Giỗ Tổ Hùng Vương (10/3 ÂL)" } else if is_zh { "雄王祭祖日" } else { "Hung Kings' Festival" }),
+        (15, 4) => return Some(if is_vi { "Lễ Phật Đản (15/4 ÂL)" } else if is_zh { "佛诞日" } else { "Vesak Day (15/4 Lunar)" }),
+        (5, 5) => return Some(if is_vi { "Tết Đoan Ngọ (5/5 ÂL)" } else if is_zh { "端午节" } else { "Dragon Boat / Đoan Ngọ (5/5)" }),
+        (15, 7) => return Some(if is_vi { "Lễ Vu Lan · Rằm tháng Bảy" } else if is_zh { "中元节 / 盂兰盆节" } else { "Vu Lan Festival (15/7 Lunar)" }),
+        (15, 8) => return Some(if is_vi { "Tết Trung Thu (Rằm tháng Tám)" } else if is_zh { "中秋节" } else { "Mid-Autumn Festival" }),
+        (23, 12) => return Some(if is_vi { "Ông Công Ông Táo (23/12 ÂL)" } else if is_zh { "祭灶节 (腊月廿三)" } else { "Kitchen Gods Day (23/12 Lunar)" }),
+        _ => {}
+    }
+    // Priority 2: Solar Holidays
+    match (solar_d, solar_m) {
+        (1, 1) => return Some(if is_vi { "Tết Dương lịch" } else if is_zh { "元旦" } else { "New Year's Day" }),
+        (14, 2) => return Some(if is_vi { "Lễ Tình nhân (Valentine)" } else if is_zh { "情人节" } else { "Valentine's Day" }),
+        (8, 3) => return Some(if is_vi { "Quốc tế Phụ nữ 8/3" } else if is_zh { "国际妇女节" } else { "International Women's Day" }),
+        (30, 4) => return Some(if is_vi { "Ngày Thống nhất 30/4" } else if is_zh { "越南南方解放日" } else { "Reunification Day (30/4)" }),
+        (1, 5) => return Some(if is_vi { "Quốc tế Lao động 1/5" } else if is_zh { "国际劳动节" } else { "International Labor Day" }),
+        (1, 6) => return Some(if is_vi { "Quốc tế Thiếu nhi 1/6" } else if is_zh { "国际儿童节" } else { "Children's Day" }),
+        (2, 9) => return Some(if is_vi { "Quốc khánh 2/9" } else if is_zh { "越南国庆日" } else { "Vietnam National Day (2/9)" }),
+        (20, 10) => return Some(if is_vi { "Phụ nữ Việt Nam 20/10" } else if is_zh { "越南妇女节" } else { "Vietnamese Women's Day" }),
+        (20, 11) => return Some(if is_vi { "Nhà giáo Việt Nam 20/11" } else if is_zh { "越南教师节" } else { "Vietnamese Teachers' Day" }),
+        (24, 12) | (25, 12) => return Some(if is_vi { "Lễ Giáng Sinh" } else if is_zh { "圣诞节" } else { "Christmas" }),
+        _ => {}
+    }
+    // Priority 3: Mùng 1 & Rằm
+    if lunar_d == 1 {
+        return Some(if is_vi { "Mùng 1 đầu tháng Âm lịch" } else if is_zh { "农历初一 (朔日)" } else { "1st Day of Lunar Month" });
+    }
+    if lunar_d == 15 {
+        return Some(if is_vi { "Ngày Rằm Âm lịch (15)" } else if is_zh { "农历十五 (望日)" } else { "Full Moon (15th Lunar Day)" });
+    }
+    None
 }
 
 /// Monday-first (`0 = Mon .. 6 = Sun`) weekday for Gregorian date.
@@ -327,6 +383,36 @@ pub fn parse_dday_input(raw: &str, current_year: i32, current_month: u32, curren
     })
 }
 
+/// Parses a D-Day input either with an explicit date prefix (`"25/12 Giáng sinh"`) OR directly
+/// attaches a plain event name (`"Họp nhóm"`, `"Thi học kỳ"`) to the currently selected calendar day!
+pub fn parse_dday_for_selected_date(
+    raw: &str,
+    sel_year: i32,
+    sel_month: u32,
+    sel_day: u32,
+    today_year: i32,
+    today_month: u32,
+    today_day: u32,
+) -> Option<DDayEvent> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if let Some(explicit) = parse_dday_input(s, today_year, today_month, today_day) {
+        return Some(explicit);
+    }
+    if !(1900..=2150).contains(&sel_year) || !(1..=12).contains(&sel_month) || sel_day == 0 {
+        return None;
+    }
+    let valid_d = sel_day.min(days_in_solar_month(sel_year, sel_month));
+    Some(DDayEvent {
+        title: s.chars().take(36).collect(),
+        year: sel_year,
+        month: sel_month,
+        day: valid_d,
+    })
+}
+
 /// Finds the nearest upcoming D-Day event relative to `(today_y, today_m, today_d)`.
 /// Returns `(event_title, days_remaining, short_badge)` where `days_remaining >= 0`.
 pub fn nearest_upcoming_dday(
@@ -366,39 +452,151 @@ pub fn nearest_upcoming_dday(
 
 pub const HOTKEY_QUICK_CMD_ID: i32 = 0x5143; // 'QC'
 pub const WM_HOTKEY_MSG: u32 = 0x0312;
-const MOD_ALT_FLAG: u32 = 0x0001;
+pub const MOD_ALT_FLAG: u32 = 0x0001;
+pub const MOD_CTRL_FLAG: u32 = 0x0002;
+pub const MOD_SHIFT_FLAG: u32 = 0x0004;
+pub const MOD_WIN_FLAG: u32 = 0x0008;
 const MOD_NOREPEAT_FLAG: u32 = 0x4000;
-const VK_SPACE_KEY: u32 = 0x20;
+pub const VK_SPACE_KEY: u32 = 0x20;
 
-pub fn set_global_quick_hotkey(hwnd: HWND, enable: bool) -> bool {
+/// Formats a Win32 `(mods, vk)` combination into a clean UI badge (e.g. `"Alt + Space"`, `"Ctrl + Q"`).
+pub fn format_hotkey_label(mods: u32, vk: u32) -> String {
+    let mut parts: Vec<String> = Vec::with_capacity(4);
+    if (mods & MOD_CTRL_FLAG) != 0 {
+        parts.push("Ctrl".to_string());
+    }
+    if (mods & MOD_ALT_FLAG) != 0 {
+        parts.push("Alt".to_string());
+    }
+    if (mods & MOD_SHIFT_FLAG) != 0 {
+        parts.push("Shift".to_string());
+    }
+    if (mods & MOD_WIN_FLAG) != 0 {
+        parts.push("Win".to_string());
+    }
+    let key_str = match vk {
+        0x20 => "Space".to_string(),
+        0x09 => "Tab".to_string(),
+        0x0D => "Enter".to_string(),
+        0xC0 => "`".to_string(),
+        0xBD => "-".to_string(),
+        0xBB => "=".to_string(),
+        0xDB => "[".to_string(),
+        0xDD => "]".to_string(),
+        0xDC => "\\".to_string(),
+        0xBA => ";".to_string(),
+        0xDE => "'".to_string(),
+        0xBC => ",".to_string(),
+        0xBE => ".".to_string(),
+        0xBF => "/".to_string(),
+        0x30..=0x39 => ((vk as u8) as char).to_string(),
+        0x41..=0x5A => ((vk as u8) as char).to_string(),
+        0x70..=0x7B => format!("F{}", vk - 0x6F),
+        _ => format!("0x{vk:02X}"),
+    };
+    parts.push(key_str);
+    parts.join(" + ")
+}
+
+/// Validates and normalizes a user-pressed `(mods, vk)` during live shortcut recording.
+/// Ignores standalone modifier presses (`Shift`, `Ctrl`, `Alt`, `Win`) and requires at least one
+/// primary modifier (`Ctrl`, `Alt`, or `Win`) unless `vk` is a function key (`F1..F12`).
+pub fn normalize_recorded_hotkey(mods: u32, vk: u32) -> Option<(u32, u32)> {
+    // Ignore bare modifier keys and Esc/Back/Return
+    if matches!(
+        vk,
+        0 | 0x08 | 0x0D | 0x10..=0x12 | 0x1B | 0x5B | 0x5C | 0xA0..=0xA5
+    ) {
+        return None;
+    }
+    let clean_mods = mods & 0x0F;
+    let is_fn_key = (0x70..=0x7B).contains(&vk);
+    let has_primary_mod = (clean_mods & (MOD_ALT_FLAG | MOD_CTRL_FLAG | MOD_WIN_FLAG)) != 0;
+    if !has_primary_mod && !is_fn_key {
+        return None;
+    }
+    let allowed_vk = matches!(
+        vk,
+        0x20
+            | 0xC0
+            | 0xBD
+            | 0xBB
+            | 0xDB
+            | 0xDD
+            | 0xDC
+            | 0xBA
+            | 0xDE
+            | 0xBC
+            | 0xBE
+            | 0xBF
+            | 0x30..=0x39
+            | 0x41..=0x5A
+            | 0x70..=0x7B
+    );
+    if allowed_vk {
+        Some((clean_mods, vk))
+    } else {
+        None
+    }
+}
+
+/// Registers (or unregisters) the global Quick Command shortcut.
+/// When `auto_fallback` is `true` (initial launch with default `Alt + Space`) and another app
+/// (such as PowerToys Run or Copilot) already holds `Alt + Space`, automatically falls back to
+/// `Alt + Q` or `Ctrl + Space` so the shortcut works out-of-the-box without silent failure!
+/// Returns `(registered_ok, active_mods, active_vk)`.
+pub fn register_quick_hotkey(
+    hwnd: HWND,
+    enable: bool,
+    mods: u32,
+    vk: u32,
+    auto_fallback: bool,
+) -> (bool, u32, u32) {
     type RegHotKeyFn = unsafe extern "system" fn(HWND, i32, u32, u32) -> BOOL;
     type UnregHotKeyFn = unsafe extern "system" fn(HWND, i32) -> BOOL;
+    let clean_mods = if (mods & 0x0F) == 0 && !(0x70..=0x7B).contains(&vk) {
+        MOD_ALT_FLAG
+    } else {
+        mods & 0x0F
+    };
+    let clean_vk = if vk == 0 { VK_SPACE_KEY } else { vk };
     unsafe {
         let Ok(user32) = LoadLibraryW(w!("user32.dll")) else {
-            return false;
+            return (false, clean_mods, clean_vk);
         };
-        if enable {
-            if let Some(p) = GetProcAddress(user32, s!("RegisterHotKey")) {
-                let reg: RegHotKeyFn = std::mem::transmute(p);
-                let unreg_p = GetProcAddress(user32, s!("UnregisterHotKey"));
-                if let Some(up) = unreg_p {
-                    let unreg: UnregHotKeyFn = std::mem::transmute(up);
-                    let _ = unreg(hwnd, HOTKEY_QUICK_CMD_ID);
-                }
-                return reg(
-                    hwnd,
-                    HOTKEY_QUICK_CMD_ID,
-                    MOD_ALT_FLAG | MOD_NOREPEAT_FLAG,
-                    VK_SPACE_KEY,
-                )
-                .as_bool();
+        if let Some(up) = GetProcAddress(user32, s!("UnregisterHotKey")) {
+            let unreg: UnregHotKeyFn = std::mem::transmute(up);
+            let _ = unreg(hwnd, HOTKEY_QUICK_CMD_ID);
+        }
+        if !enable {
+            return (false, clean_mods, clean_vk);
+        }
+        if let Some(p) = GetProcAddress(user32, s!("RegisterHotKey")) {
+            let reg: RegHotKeyFn = std::mem::transmute(p);
+            if reg(
+                hwnd,
+                HOTKEY_QUICK_CMD_ID,
+                clean_mods | MOD_NOREPEAT_FLAG,
+                clean_vk,
+            )
+            .as_bool()
+            {
+                return (true, clean_mods, clean_vk);
             }
-        } else if let Some(p) = GetProcAddress(user32, s!("UnregisterHotKey")) {
-            let unreg: UnregHotKeyFn = std::mem::transmute(p);
-            return unreg(hwnd, HOTKEY_QUICK_CMD_ID).as_bool();
+            if auto_fallback && clean_mods == MOD_ALT_FLAG && clean_vk == VK_SPACE_KEY {
+                for (fb_m, fb_vk) in [
+                    (MOD_ALT_FLAG, 0x51u32),  // Alt + Q
+                    (MOD_CTRL_FLAG, 0x20u32), // Ctrl + Space
+                    (MOD_ALT_FLAG, 0xC0u32),  // Alt + `
+                ] {
+                    if reg(hwnd, HOTKEY_QUICK_CMD_ID, fb_m | MOD_NOREPEAT_FLAG, fb_vk).as_bool() {
+                        return (true, fb_m, fb_vk);
+                    }
+                }
+            }
         }
     }
-    false
+    (false, clean_mods, clean_vk)
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -768,6 +966,119 @@ pub fn parse_quick_command(
         };
     }
     QuickCommandIntent::Empty
+}
+
+/// Produces up to 4 ranked Quick Command suggestions across live math, built-in commands,
+/// pinned Quick Apps, AND installed Windows Start Menu apps (`↑`/`↓` navigable).
+pub fn rank_quick_commands(
+    raw: &str,
+    quick_apps: &[(String, String)],
+    installed_apps: &[(String, String)],
+) -> Vec<QuickCommandIntent> {
+    let q = raw.trim();
+    if q.is_empty() {
+        let mut defaults = Vec::with_capacity(4);
+        for (name, target) in quick_apps.iter().take(2) {
+            defaults.push(QuickCommandIntent::LaunchApp {
+                name: name.clone(),
+                target: target.clone(),
+            });
+        }
+        defaults.push(QuickCommandIntent::RunBoost);
+        defaults.push(QuickCommandIntent::FlushDnsAndPing);
+        if defaults.len() < 4 {
+            defaults.push(QuickCommandIntent::OpenStudio);
+        }
+        defaults.truncate(4);
+        return defaults;
+    }
+
+    let mut out: Vec<QuickCommandIntent> = Vec::with_capacity(4);
+    let primary = parse_quick_command(q, &[]);
+    if !matches!(primary, QuickCommandIntent::Empty) {
+        out.push(primary);
+    }
+
+    let lo = q.to_ascii_lowercase();
+    // Prefix-match built-in Quanamic actions (`boost`, `dns`, `studio`, `caffeine`)
+    let builtins: &[(&[&str], QuickCommandIntent)] = &[
+        (&["boost", "ram", "clean ram"], QuickCommandIntent::RunBoost),
+        (
+            &["dns", "flush", "ping", "net"],
+            QuickCommandIntent::FlushDnsAndPing,
+        ),
+        (
+            &["caffeine", "awake", "coffee"],
+            QuickCommandIntent::ToggleCaffeine,
+        ),
+        (
+            &["send", "air", "airclip"],
+            QuickCommandIntent::SendAirClip {
+                target_query: String::new(),
+            },
+        ),
+        (
+            &["studio", "setting", "settings", "cai dat"],
+            QuickCommandIntent::OpenStudio,
+        ),
+    ];
+    for (keys, intent) in builtins {
+        if out.len() >= 4 {
+            break;
+        }
+        if keys.iter().any(|k| k.starts_with(&lo)) && !out.contains(intent) {
+            out.push(intent.clone());
+        }
+    }
+
+    // Score & deduplicate apps across Pinned Quick Apps (bonus +25) and Installed Windows Apps
+    let mut scored: Vec<(i32, String, String)> = Vec::new();
+    let mut push_candidate = |name: &str, target: &str, bonus: i32| {
+        let nl = name.to_ascii_lowercase();
+        let tl = target.to_ascii_lowercase();
+        let score = if nl == lo {
+            200 + bonus
+        } else if nl.starts_with(&lo) {
+            150 + bonus
+        } else if nl
+            .split(|c: char| !c.is_alphanumeric())
+            .any(|w| !w.is_empty() && w.starts_with(&lo))
+        {
+            120 + bonus
+        } else if nl.contains(&lo) {
+            85 + bonus
+        } else if tl.contains(&lo) {
+            50 + bonus
+        } else {
+            return;
+        };
+        if scored
+            .iter()
+            .any(|(_, en, et)| en.eq_ignore_ascii_case(name) || et.eq_ignore_ascii_case(target))
+        {
+            return;
+        }
+        scored.push((score, name.to_string(), target.to_string()));
+    };
+
+    for (n, t) in quick_apps {
+        push_candidate(n, t, 25);
+    }
+    for (n, t) in installed_apps {
+        push_candidate(n, t, 0);
+    }
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.len().cmp(&b.1.len())));
+
+    for (_, name, target) in scored {
+        if out.len() >= 4 {
+            break;
+        }
+        let item = QuickCommandIntent::LaunchApp { name, target };
+        if !out.contains(&item) {
+            out.push(item);
+        }
+    }
+    out
 }
 
 // ============================================================================
@@ -2244,5 +2555,53 @@ mod tests {
         assert_eq!(format_net_speed_compact(12), None);
         assert_eq!(format_net_speed_compact(350), Some("↓350K".to_string()));
         assert_eq!(format_net_speed_compact(2560), Some("↓2.5M".to_string()));
+    }
+
+    #[test]
+    fn unit_hotkey_formatter_normalizer_and_ranked_search() {
+        assert_eq!(
+            format_hotkey_label(MOD_ALT_FLAG, VK_SPACE_KEY),
+            "Alt + Space"
+        );
+        assert_eq!(
+            format_hotkey_label(MOD_CTRL_FLAG | MOD_SHIFT_FLAG, 0x51),
+            "Ctrl + Shift + Q"
+        );
+        // Bare 'A' without Ctrl/Alt/Win must be rejected so normal typing cannot be hijacked
+        assert_eq!(normalize_recorded_hotkey(0, 0x41), None);
+        // Bare Alt modifier alone must be ignored while user is still holding it
+        assert_eq!(normalize_recorded_hotkey(MOD_ALT_FLAG, 0x12), None);
+        // Valid Alt+Q and F2
+        assert_eq!(
+            normalize_recorded_hotkey(MOD_ALT_FLAG, 0x51),
+            Some((MOD_ALT_FLAG, 0x51))
+        );
+        assert_eq!(normalize_recorded_hotkey(0, 0x71), Some((0, 0x71)));
+
+        let pinned = vec![("Terminal".to_string(), "wt.exe".to_string())];
+        let installed = vec![
+            ("Visual Studio Code".to_string(), "Code.exe".to_string()),
+            ("Zalo".to_string(), "Zalo.lnk".to_string()),
+        ];
+        let ranked = rank_quick_commands("code", &pinned, &installed);
+        assert_eq!(
+            ranked.first(),
+            Some(&QuickCommandIntent::LaunchApp {
+                name: "Visual Studio Code".to_string(),
+                target: "Code.exe".to_string(),
+            })
+        );
+
+        // Verify Can-Chi Day/Month & Selected-Day D-Day creation without needing DD/MM prefix
+        assert_eq!(vietnamese_can_chi_day(1, 1, 2000), "Mậu Ngọ");
+        assert_eq!(vietnamese_can_chi_month(1, 1984), "Bính Dần");
+        assert_eq!(
+            calendar_holiday_label(17, 2, 1, 1, "vi"),
+            Some("Mùng 1 Tết Nguyên Đán")
+        );
+        let ev = parse_dday_for_selected_date("Thi cuối kỳ", 2026, 12, 25, 2026, 12, 10)
+            .expect("plain title uses selected day");
+        assert_eq!((ev.year, ev.month, ev.day), (2026, 12, 25));
+        assert_eq!(ev.title, "Thi cuối kỳ");
     }
 }

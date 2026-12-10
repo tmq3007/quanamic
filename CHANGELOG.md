@@ -15,7 +15,7 @@ All notable changes to **Quanamic** (`github.com/tmq3007/quanamic`) are document
   - Expanded `Studio → Island` quick-tool toggle matrix to all **10 tools**.
 - **Built-in Offline Power Suite (`power_suite.rs` & `dev_ocr.rs`):**
   - **Vietnamese Lunar Calendar (`UTC+7`) & `D-Day` Countdown:** Pure-Rust Ho Ngoc Duc astronomical calendar (Solar ↔ Lunar, Sexagenary *Can Chi* Day/Month/Year, *Mùng 1 & Rằm* highlights, interactive 42-cell month grid) + clickable Clock & `D-Day` countdown chip on the Idle Pill.
-  - **Global `Alt + Space` Quick Command & Instant Math Calculator:** System-wide `RegisterHotKey` launcher supporting arithmetic & percentages (`24500 * 18 + 15%`, `25k * 4`), quick commands (`t 25`, `b 75`, `n <note>`, `qr <text>`, `dns`), and fuzzy app launching.
+  - **Customizable Global Quick Command & Instant Math Calculator:** System-wide `RegisterHotKey` launcher (with live custom shortcut recorder, conflict detection & auto-fallback from `Alt + Space` to `Alt + Q` when occupied) supporting arithmetic & percentages (`24500 * 18 + 15%`, `25k * 4`), quick commands (`t 25`, `b 75`, `n <note>`, `qr <text>`, `dns`), and `↑↓` navigable fuzzy search across all installed Windows apps.
   - **Hardware Monitor Brightness Slider:** 1-click Sun toggle next to Volume controlling Laptop internal panels (`\\.\LCD` IOCTL) and external Desktop monitors (`dxva2.dll` DDC/CI async single-flight worker + GDI Gamma fallback).
   - **Region Screen OCR (`Windows.Media.Ocr`):** Drag across any screen area to extract multilingual text offline directly into the clipboard.
   - **Pure-Rust Offline Screen QR Reader (`V1–V10`) & Custom QR Generator (`V1–V8`):** Decode on-screen QR codes (including dark-mode inverted QRs) or generate custom offline QR cards (`up to 192 bytes`) inside `Share`.
@@ -24,7 +24,7 @@ All notable changes to **Quanamic** (`github.com/tmq3007/quanamic`) are document
 
 ### Fixed & Optimized
 - **Zero Clipped Text & Zero Hidden Quick Icons:** Eliminated dock rail / bento truncation across all 4 styles and added clear hold-duration guidance (`~0.5s`) on the 9×9 Pixel Color Picker.
-- **Maintained Ultra-Minimal Footprint:** Full `v1.2.0` suite compiles to **`~1.15 MB`** (`0.0%` idle CPU, `~11–14 MB` working set RAM, **34/34** unit, integration & security tests passing).
+- **Maintained Ultra-Minimal Footprint:** Full `v1.2.0` suite compiles to **`~1.17 MB`** (`0.0%` idle CPU, `~11–14 MB` working set RAM, **35/35** unit, integration & security tests passing).
 
 ## [1.1.0] — 2026-12-08
 

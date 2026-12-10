@@ -46,7 +46,7 @@
   - **Velvet Rail:** Kính nhung tím-hồng trầm ấm đi kèm **Thanh Dock dọc bên trái tự động mở rộng 1 hoặc 2 cột** — hiển thị đầy đủ 100% công cụ và app đã ghim ngay khi mở Island mà không bị cắt ẩn.
   - **Dynamic:** Kính lỏng khúc xạ lăng kính với **bảng màu chủ đạo tùy chỉnh riêng biệt**, tự đổi màu theo ảnh bìa nhạc, viền cầu vồng và ánh sáng theo con trỏ chuột.
 - **Ghim Ứng dụng Máy tính Thẳng lên Thanh Nhanh / Dock Rail:** Khi bấm **`+ Ghim`** trong `Apps → Sửa` (hoặc bật **`Trên thanh`**), ứng dụng `.lnk` / `.exe` sẽ xuất hiện **trực tiếp trên thanh Dock bên trái / lưới Bento ngoài cùng** kèm **icon gốc thật của Windows (`SHGetFileInfoW` + WIC GPU cache)** để mở ngay 1 chạm.
-- **Phím tắt Toàn cục `Alt + Space` — Bảng lệnh & Máy tính Tức thì:** Nhấn `Alt + Space` ở bất kỳ đâu để tính toán biểu thức & phần trăm (`24500 * 18 + 15%`, `25k * 4`), gõ lệnh nhanh (`t 25` hẹn Pomodoro, `b 75` chỉnh độ sáng 75%, `n <ghi chú>`, `qr <nội dung>`, `dns` làm mới mạng) hoặc tìm mở nhanh ứng dụng đã cài.
+- **Phím tắt Toàn cục Tùy chỉnh (`Alt + Space` / `Alt + Q` / Tự gán phím) — Bảng lệnh & Máy tính Tức thì:** Nhấn phím tắt ở bất kỳ đâu (hỗ trợ tự đổi tổ hợp phím bất kỳ trong `Studio → Island` để không trùng PowerToys/hệ thống) để tính toán biểu thức & phần trăm (`24500 * 18 + 15%`, `25k * 4`), gõ lệnh nhanh (`t 25`, `b 75`, `n <ghi chú>`, `qr <nội dung>`, `dns`) hoặc tìm mở mọi ứng dụng đã cài trên máy bằng phím `↑`/`↓` + `Enter`.
 
 ### 2. Dynamic Island, Độ sáng Màn hình Phần cứng & Thông báo Nhận diện Logo App
 
@@ -128,7 +128,7 @@ src-tauri/src/
 ### Lệnh Build & Kiểm thử
 
 ```powershell
-# Chạy toàn bộ 34 bài test (unit, integration & bảo mật)
+# Chạy toàn bộ 35 bài test (unit, integration & bảo mật)
 cargo test --manifest-path src-tauri/Cargo.toml
 
 # Build file thực thi release tối ưu dung lượng (~1.15 MB)

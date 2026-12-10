@@ -46,7 +46,7 @@
   - **Velvet Rail:** Deep rose-obsidian backdrop with an **auto-expanding 1- or 2-column Vertical Floating Dock Rail** on the left — zero hidden or clipped icons even without opening the Apps drawer.
   - **Dynamic:** Prismatic Liquid Glass with **exclusive custom accent color presets**, album-adaptive tinting, rainbow rim refraction, and interactive cursor sheen.
 - **Pin Installed Apps Directly to the Quick Dock / Bar:** Pin any desktop `.lnk` / `.exe` app or web link straight onto the Quick Bar / Left Dock Rail (`+ Pin` / `On Bar`) with **real native Windows application icons (`SHGetFileInfoW` + WIC GPU cache)** for 1-click launch.
-- **Global `Alt + Space` Quick Command & Math Calculator:** Press `Alt + Space` from anywhere to evaluate instant math & percentages (`24500 * 18 + 15%`, `25k * 4`), trigger shortcuts (`t 25` Pomodoro, `b 75` brightness, `n <note>`, `qr <text>`, `dns` flush), or fuzzy-launch installed apps.
+- **Customizable Global Quick Command & Math Calculator (`Alt + Space` / `Alt + Q` / Custom):** Press your shortcut from anywhere (or bind any custom key combo in `Studio → Island`) to evaluate instant math & percentages (`24500 * 18 + 15%`, `25k * 4`), trigger shortcuts (`t 25` Pomodoro, `b 75` brightness, `n <note>`, `qr <text>`, `dns` flush), or fuzzy-launch any installed Windows app with `↑↓` arrow navigation.
 
 ### 2. Dynamic Island, Hardware Brightness & Smart Notifications
 
@@ -128,7 +128,7 @@ src-tauri/src/
 ### Commands
 
 ```powershell
-# Run all unit, integration & security tests (34 tests)
+# Run all unit, integration & security tests (35 tests)
 cargo test --manifest-path src-tauri/Cargo.toml
 
 # Build optimized standalone release executable (~1.15 MB)

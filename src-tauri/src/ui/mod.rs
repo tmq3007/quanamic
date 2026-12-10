@@ -162,15 +162,24 @@ pub enum WidgetAction {
     OpenCalendarDrawer,
     CalPrevMonth,
     CalNextMonth,
+    CalPrevYear,
+    CalNextYear,
     CalToday,
+    CalSelectDay(u32),
+    CalCopySelectedDate,
+    CalJumpToEvent(usize),
     DDayAdd,
     DDayRemove(usize),
     ToggleQuickCommand,
+    CloseQuickCommand,
     ExecQuickCommand,
+    ExecQuickCommandAt(usize),
     FlushDnsAndPing,
     ToggleNetSpeed,
     ToggleDDayBadge,
     ToggleQuickCmdHotkey,
+    SetQuickHotkeyPreset(u32, u32),
+    StartRecordQuickHotkey,
     ToggleAirClip,
     AirClipScanPeers,
     AirClipToggleManual,
@@ -332,7 +341,8 @@ pub enum UiEffect {
     SetQrScanActive(bool),
     SetBrightness(u8),
     FlushDnsAndPing,
-    SetQuickCmdHotkey(bool),
+    UpdateQuickCmdHotkey { enable: bool, mods: u32, vk: u32 },
+    RestorePreviousWindow,
     ToggleAirClip(bool),
     SyncAirClipShelf,
     AirClipScanPeers,
@@ -521,8 +531,15 @@ pub struct UiState {
     pub brightness_level: u8,
     pub quick_cmd_open: bool,
     pub quick_cmd_draft: String,
+    pub quick_cmd_sel: usize,
+    pub quick_hotkey_ok: bool,
+    pub recording_hotkey: bool,
     pub cal_view_year: i32,
     pub cal_view_month: u32,
+    pub cal_sel_year: i32,
+    pub cal_sel_month: u32,
+    pub cal_sel_day: u32,
+    pub cal_copied_until: Option<Instant>,
     pub dday_draft: String,
     pub windows_light_theme: bool,
     pub quick_editor_open: bool,
@@ -681,8 +698,15 @@ impl UiState {
             brightness_level: 80,
             quick_cmd_open: false,
             quick_cmd_draft: String::new(),
+            quick_cmd_sel: 0,
+            quick_hotkey_ok: false,
+            recording_hotkey: false,
             cal_view_year: 0,
             cal_view_month: 0,
+            cal_sel_year: 0,
+            cal_sel_month: 0,
+            cal_sel_day: 0,
+            cal_copied_until: None,
             dday_draft: String::new(),
             windows_light_theme: crate::services::system::is_windows_light_theme(),
             quick_editor_open: false,
@@ -1085,7 +1109,8 @@ impl UiState {
             let base_card_h = self.expanded_base_card_h(style);
             let base_h = base_card_h * scale + lyrics_extra;
             let picker_extra = if self.quick_cmd_open {
-                72.0
+                let n_sug = self.current_quick_suggestions().len().clamp(1, 4) as f32;
+                42.0 + n_sug * 26.0
             } else if self.audio_picker_open {
                 let dev_cnt = self.audio_devices.len().clamp(1, 3) as f32;
                 let app_cnt = self.app_audio_sessions.len().min(4) as f32;
@@ -1129,7 +1154,7 @@ impl UiState {
                         let rows = self.config.sticky_notes.len().clamp(1, 4) as f32;
                         68.0 + rows * 26.0 + 10.0
                     }
-                    4 => 196.0,
+                    4 => 214.0,
                     _ => {
                         let rows = ((self.config.quick_apps.len().max(1) + 2) / 3).clamp(1, 3) as f32;
                         34.0 + rows * 44.0 + 8.0
@@ -1635,6 +1660,7 @@ impl UiState {
             || self.focused_field.is_some()
             || self.color_picker_active
             || self.quick_cmd_open
+            || self.recording_hotkey
         {
             return;
         }
@@ -1767,7 +1793,12 @@ impl UiState {
             .iter()
             .rev()
             .find(|w| w.rect.contains(x, y))
-            .map(|w| matches!(w.action, WidgetAction::FocusField(_)))
+            .map(|w| {
+                matches!(
+                    w.action,
+                    WidgetAction::FocusField(_) | WidgetAction::StartRecordQuickHotkey
+                )
+            })
             .unwrap_or(false)
     }
 
@@ -1777,13 +1808,22 @@ impl UiState {
         self.mouse_y = y;
         let mut effects = Vec::new();
 
-        // Commit any open text field if clicking outside it
         let clicked_widget = self
             .widgets
             .iter()
             .rev()
             .find(|w| w.rect.contains(x, y))
             .map(|w| (w.rect, w.action.clone()));
+
+        if self.recording_hotkey
+            && !matches!(
+                clicked_widget,
+                Some((_, WidgetAction::StartRecordQuickHotkey))
+            )
+        {
+            self.recording_hotkey = false;
+            effects.push(UiEffect::SetFocusable(false));
+        }
 
         if let Some(prev_field) = self.focused_field {
             let same_field = matches!(
@@ -1834,10 +1874,8 @@ impl UiState {
                     {
                         effects.push(UiEffect::AirClipScanPeers);
                     }
-                    if self.drawer_tab == 4 && (self.cal_view_year == 0 || self.cal_view_month == 0) {
-                        let (ty, tm, _) = local_today_ymd();
-                        self.cal_view_year = ty;
-                        self.cal_view_month = tm;
+                    if self.drawer_tab == 4 {
+                        self.ensure_calendar_initialized();
                     }
                     if matches!(
                         self.focused_field,
@@ -2013,11 +2051,7 @@ impl UiState {
                     self.brightness_mode = !self.brightness_mode;
                 }
                 WidgetAction::OpenCalendarDrawer => {
-                    let (ty, tm, _) = local_today_ymd();
-                    if self.cal_view_year == 0 || self.cal_view_month == 0 {
-                        self.cal_view_year = ty;
-                        self.cal_view_month = tm;
-                    }
+                    self.ensure_calendar_initialized();
                     self.expanded = true;
                     self.settings_open = false;
                     self.audio_picker_open = false;
@@ -2026,58 +2060,75 @@ impl UiState {
                     self.drawer_tab = 4;
                 }
                 WidgetAction::CalPrevMonth => {
-                    let (ty, tm, _) = local_today_ymd();
-                    if self.cal_view_year == 0 {
-                        self.cal_view_year = ty;
-                        self.cal_view_month = tm;
-                    }
-                    if self.cal_view_month <= 1 {
-                        self.cal_view_month = 12;
-                        self.cal_view_year = (self.cal_view_year - 1).max(1901);
-                    } else {
-                        self.cal_view_month -= 1;
-                    }
+                    self.step_calendar_month(-1);
                 }
                 WidgetAction::CalNextMonth => {
-                    let (ty, tm, _) = local_today_ymd();
-                    if self.cal_view_year == 0 {
-                        self.cal_view_year = ty;
-                        self.cal_view_month = tm;
-                    }
-                    if self.cal_view_month >= 12 {
-                        self.cal_view_month = 1;
-                        self.cal_view_year = (self.cal_view_year + 1).min(2100);
-                    } else {
-                        self.cal_view_month += 1;
-                    }
+                    self.step_calendar_month(1);
+                }
+                WidgetAction::CalPrevYear => {
+                    self.ensure_calendar_initialized();
+                    self.cal_view_year = (self.cal_view_year - 1).max(1901);
+                    let max_d = crate::services::power_suite::days_in_solar_month(
+                        self.cal_view_year,
+                        self.cal_view_month,
+                    );
+                    self.cal_sel_year = self.cal_view_year;
+                    self.cal_sel_month = self.cal_view_month;
+                    self.cal_sel_day = self.cal_sel_day.clamp(1, max_d);
+                }
+                WidgetAction::CalNextYear => {
+                    self.ensure_calendar_initialized();
+                    self.cal_view_year = (self.cal_view_year + 1).min(2100);
+                    let max_d = crate::services::power_suite::days_in_solar_month(
+                        self.cal_view_year,
+                        self.cal_view_month,
+                    );
+                    self.cal_sel_year = self.cal_view_year;
+                    self.cal_sel_month = self.cal_view_month;
+                    self.cal_sel_day = self.cal_sel_day.clamp(1, max_d);
                 }
                 WidgetAction::CalToday => {
-                    let (ty, tm, _) = local_today_ymd();
+                    let (ty, tm, td) = local_today_ymd();
                     self.cal_view_year = ty;
                     self.cal_view_month = tm;
+                    self.cal_sel_year = ty;
+                    self.cal_sel_month = tm;
+                    self.cal_sel_day = td;
+                }
+                WidgetAction::CalSelectDay(day) => {
+                    self.ensure_calendar_initialized();
+                    let max_d = crate::services::power_suite::days_in_solar_month(
+                        self.cal_view_year,
+                        self.cal_view_month,
+                    );
+                    self.cal_sel_year = self.cal_view_year;
+                    self.cal_sel_month = self.cal_view_month;
+                    self.cal_sel_day = day.clamp(1, max_d);
+                }
+                WidgetAction::CalCopySelectedDate => {
+                    let formatted = self.format_selected_calendar_date_clipboard();
+                    effects.push(UiEffect::CopyTextToClipboard(formatted));
+                    effects.push(UiEffect::PlaySound(SystemSound::Pick));
+                    self.cal_copied_until =
+                        Some(Instant::now() + std::time::Duration::from_millis(1400));
+                }
+                WidgetAction::CalJumpToEvent(idx) => {
+                    if let Some(ev) = self.config.dday_events.get(idx) {
+                        let (ty, _, _) = local_today_ymd();
+                        let ey = if ev.year > 0 { ev.year } else { ty };
+                        let em = ev.month.clamp(1, 12);
+                        let ed = ev
+                            .day
+                            .clamp(1, crate::services::power_suite::days_in_solar_month(ey, em));
+                        self.cal_view_year = ey;
+                        self.cal_view_month = em;
+                        self.cal_sel_year = ey;
+                        self.cal_sel_month = em;
+                        self.cal_sel_day = ed;
+                    }
                 }
                 WidgetAction::DDayAdd => {
-                    if self.focused_field == Some(FieldId::DDayInput) {
-                        self.dday_draft = format!("{}{}", self.edit_buffer, self.ime_comp)
-                            .trim()
-                            .to_string();
-                        self.edit_buffer.clear();
-                        self.ime_comp.clear();
-                        self.focused_field = None;
-                        effects.push(UiEffect::SetFocusable(false));
-                    }
-                    let (ty, tm, td) = local_today_ymd();
-                    if let Some(ev) = crate::services::power_suite::parse_dday_input(
-                        &self.dday_draft,
-                        ty,
-                        tm,
-                        td,
-                    ) {
-                        self.config.dday_events.insert(0, ev);
-                        self.config.dday_events.truncate(8);
-                        self.dday_draft.clear();
-                        effects.push(UiEffect::SaveConfig);
-                    }
+                    self.submit_dday_draft(&mut effects);
                 }
                 WidgetAction::DDayRemove(idx) => {
                     if idx < self.config.dday_events.len() {
@@ -2089,13 +2140,15 @@ impl UiState {
                     let next = !self.quick_cmd_open;
                     self.toggle_quick_command_bar(next, &mut effects);
                 }
+                WidgetAction::CloseQuickCommand => {
+                    self.toggle_quick_command_bar(false, &mut effects);
+                }
                 WidgetAction::ExecQuickCommand => {
-                    if self.focused_field == Some(FieldId::QuickCommandInput) {
-                        self.quick_cmd_draft = format!("{}{}", self.edit_buffer, self.ime_comp)
-                            .trim()
-                            .to_string();
-                    }
-                    self.execute_quick_command(&mut effects);
+                    self.execute_selected_quick_command(&mut effects);
+                }
+                WidgetAction::ExecQuickCommandAt(idx) => {
+                    self.quick_cmd_sel = idx;
+                    self.execute_selected_quick_command(&mut effects);
                 }
                 WidgetAction::FlushDnsAndPing => {
                     effects.push(UiEffect::FlushDnsAndPing);
@@ -2110,10 +2163,29 @@ impl UiState {
                 }
                 WidgetAction::ToggleQuickCmdHotkey => {
                     self.config.enable_quick_cmd_hotkey = !self.config.enable_quick_cmd_hotkey;
-                    effects.push(UiEffect::SetQuickCmdHotkey(
-                        self.config.enable_quick_cmd_hotkey,
-                    ));
+                    self.recording_hotkey = false;
+                    effects.push(UiEffect::UpdateQuickCmdHotkey {
+                        enable: self.config.enable_quick_cmd_hotkey,
+                        mods: self.config.quick_cmd_mods,
+                        vk: self.config.quick_cmd_vk,
+                    });
                     effects.push(UiEffect::SaveConfig);
+                }
+                WidgetAction::SetQuickHotkeyPreset(mods, vk) => {
+                    self.recording_hotkey = false;
+                    self.config.enable_quick_cmd_hotkey = true;
+                    self.config.quick_cmd_mods = mods;
+                    self.config.quick_cmd_vk = vk;
+                    effects.push(UiEffect::UpdateQuickCmdHotkey {
+                        enable: true,
+                        mods,
+                        vk,
+                    });
+                    effects.push(UiEffect::SaveConfig);
+                }
+                WidgetAction::StartRecordQuickHotkey => {
+                    self.recording_hotkey = !self.recording_hotkey;
+                    effects.push(UiEffect::SetFocusable(self.recording_hotkey));
                 }
                 WidgetAction::ToggleAirClip => {
                     let next = !self.airclip_running;
@@ -2765,6 +2837,10 @@ impl UiState {
         // Clicking empty surface inside capsule arms free drag-anywhere
         // (short click without drag expands collapsed pill via on_pill_click on mouse-up!)
         let in_capsule = self.capsule_rect.contains(x, y);
+        if !in_capsule && self.quick_cmd_open {
+            self.toggle_quick_command_bar(false, &mut effects);
+            return (effects, false);
+        }
         let drag_ok = in_capsule
             && (!self.expanded
                 || self.show_now_playing()
@@ -2816,6 +2892,9 @@ impl UiState {
             self.picker_scroll_y =
                 (self.picker_scroll_y - (delta as f32) * 0.35).clamp(0.0, self.picker_max_scroll);
             self.dirty = true;
+        } else if self.show_now_playing() && self.quick_launcher_open && self.drawer_tab == 4 {
+            self.step_calendar_month(if delta > 0 { -1 } else { 1 });
+            self.dirty = true;
         } else if self.expanded && self.brightness_mode {
             let step: i32 = if delta > 0 { 5 } else { -5 };
             self.brightness_level = (self.brightness_level as i32 + step).clamp(5, 100) as u8;
@@ -2834,18 +2913,25 @@ impl UiState {
             return effects;
         };
         if ch == '\r' || ch == '\n' {
-            self.commit_focused_field(&mut effects);
-            effects.push(UiEffect::SetFocusable(false));
+            if field == FieldId::QuickCommandInput {
+                self.execute_selected_quick_command(&mut effects);
+            } else if field == FieldId::DDayInput {
+                self.submit_dday_draft(&mut effects);
+            } else {
+                self.commit_focused_field(&mut effects);
+                effects.push(UiEffect::SetFocusable(false));
+            }
             self.dirty = true;
             return effects;
         }
         if ch == '\x1b' {
             if field == FieldId::QuickCommandInput {
-                self.quick_cmd_open = false;
+                self.toggle_quick_command_bar(false, &mut effects);
+            } else {
+                self.focused_field = None;
+                self.ime_comp.clear();
+                effects.push(UiEffect::SetFocusable(false));
             }
-            self.focused_field = None;
-            self.ime_comp.clear();
-            effects.push(UiEffect::SetFocusable(false));
             self.dirty = true;
             return effects;
         }
@@ -2890,7 +2976,12 @@ impl UiState {
         let combined = format!("{}{}", self.edit_buffer, self.ime_comp);
         match field {
             FieldId::FontSearch => self.font_search = combined,
-            FieldId::QuickCommandInput => self.quick_cmd_draft = combined,
+            FieldId::QuickCommandInput => {
+                if self.quick_cmd_draft != combined {
+                    self.quick_cmd_draft = combined;
+                    self.quick_cmd_sel = 0;
+                }
+            }
             FieldId::DDayInput => self.dday_draft = combined,
             FieldId::CustomQrInput => self.custom_qr_draft = combined,
             FieldId::AirClipManualHost => self.airclip_manual_draft = combined,
@@ -2898,6 +2989,164 @@ impl UiState {
             FieldId::BorderlessHost => self.borderless_host_draft = combined,
             _ => {}
         }
+    }
+
+    pub fn on_paste_text(&mut self, text: &str) {
+        if self.focused_field.is_none() && self.quick_cmd_open {
+            self.focused_field = Some(FieldId::QuickCommandInput);
+            self.edit_buffer = self.quick_cmd_draft.clone();
+        }
+        let cleaned: String = text
+            .chars()
+            .map(|c| if c == '\r' || c == '\n' || c == '\t' { ' ' } else { c })
+            .collect();
+        self.on_ime_commit(cleaned.trim());
+    }
+
+    pub fn on_window_deactivated(&mut self) -> Vec<UiEffect> {
+        let mut effects = Vec::new();
+        if self.recording_hotkey {
+            self.recording_hotkey = false;
+            self.dirty = true;
+        }
+        if self.quick_cmd_open {
+            self.quick_cmd_open = false;
+            if self.focused_field == Some(FieldId::QuickCommandInput) {
+                self.quick_cmd_draft = format!("{}{}", self.edit_buffer, self.ime_comp)
+                    .trim()
+                    .to_string();
+                self.focused_field = None;
+                self.ime_comp.clear();
+            }
+            if !self.hovered && !self.settings_open {
+                self.expanded = false;
+            }
+            self.dirty = true;
+        }
+        effects.push(UiEffect::SetFocusable(false));
+        effects
+    }
+
+    /// Handles special virtual keys (`Esc`, `Enter`, `Up`/`Down`/`Tab`, `Ctrl+Backspace`, `Ctrl+A`/`U`,
+    /// and live shortcut recording). Returns `(handled_suppress_char, effects)`.
+    pub fn on_key_down(
+        &mut self,
+        vk: u32,
+        ctrl: bool,
+        alt: bool,
+        shift: bool,
+        win: bool,
+    ) -> (bool, Vec<UiEffect>) {
+        let mut effects = Vec::new();
+
+        // 1. Live Hotkey Recorder in Studio
+        if self.recording_hotkey {
+            if vk == 0x1B {
+                self.recording_hotkey = false;
+                effects.push(UiEffect::SetFocusable(false));
+                self.dirty = true;
+                return (true, effects);
+            }
+            let mut mods = 0u32;
+            if alt {
+                mods |= crate::services::power_suite::MOD_ALT_FLAG;
+            }
+            if ctrl {
+                mods |= crate::services::power_suite::MOD_CTRL_FLAG;
+            }
+            if shift {
+                mods |= crate::services::power_suite::MOD_SHIFT_FLAG;
+            }
+            if win {
+                mods |= crate::services::power_suite::MOD_WIN_FLAG;
+            }
+            if let Some((m, k)) = crate::services::power_suite::normalize_recorded_hotkey(mods, vk)
+            {
+                self.recording_hotkey = false;
+                self.config.enable_quick_cmd_hotkey = true;
+                self.config.quick_cmd_mods = m;
+                self.config.quick_cmd_vk = k;
+                effects.push(UiEffect::UpdateQuickCmdHotkey {
+                    enable: true,
+                    mods: m,
+                    vk: k,
+                });
+                effects.push(UiEffect::SaveConfig);
+                effects.push(UiEffect::SetFocusable(false));
+                self.dirty = true;
+            }
+            return (true, effects);
+        }
+
+        // 2. Quick Command navigation & global Esc/Enter even if input clicked out
+        if self.quick_cmd_open {
+            if vk == 0x1B {
+                self.toggle_quick_command_bar(false, &mut effects);
+                return (true, effects);
+            }
+            if vk == 0x26 {
+                // VK_UP
+                let len = self.current_quick_suggestions().len();
+                if len > 0 {
+                    self.quick_cmd_sel = if self.quick_cmd_sel == 0 {
+                        len - 1
+                    } else {
+                        self.quick_cmd_sel - 1
+                    };
+                    self.dirty = true;
+                }
+                return (true, effects);
+            }
+            if vk == 0x28 || (vk == 0x09 && !ctrl && !alt) {
+                // VK_DOWN or Tab
+                let len = self.current_quick_suggestions().len();
+                if len > 0 {
+                    self.quick_cmd_sel = if shift && vk == 0x09 {
+                        if self.quick_cmd_sel == 0 {
+                            len - 1
+                        } else {
+                            self.quick_cmd_sel - 1
+                        }
+                    } else {
+                        (self.quick_cmd_sel + 1) % len
+                    };
+                    self.dirty = true;
+                }
+                return (true, effects);
+            }
+            if vk == 0x0D && self.ime_comp.is_empty() {
+                self.execute_selected_quick_command(&mut effects);
+                return (true, effects);
+            }
+        }
+
+        // 3. Convenient editing shortcuts inside any focused text field
+        if let Some(field) = self.focused_field {
+            if ctrl && vk == 0x08 {
+                // Ctrl + Backspace: delete previous word
+                let trimmed = self.edit_buffer.trim_end_matches(' ');
+                let next_len = trimmed
+                    .rfind(|c: char| c.is_whitespace() || matches!(c, '/' | '\\' | '+' | '-' | '*' | '('))
+                    .map(|idx| idx + 1)
+                    .unwrap_or(0);
+                self.edit_buffer.truncate(next_len);
+                self.sync_live_field_draft(field);
+                self.dirty = true;
+                return (true, effects);
+            }
+            if (ctrl && (vk == 0x55 || vk == 0x4C || vk == 0x2E))
+                || (ctrl && vk == 0x41 && shift)
+            {
+                // Ctrl+U / Ctrl+L / Ctrl+Delete / Ctrl+Shift+A -> clear field
+                self.edit_buffer.clear();
+                self.ime_comp.clear();
+                self.sync_live_field_draft(field);
+                self.dirty = true;
+                return (true, effects);
+            }
+        }
+
+        (false, effects)
     }
 
     pub fn set_ime_comp(&mut self, comp: String) {
@@ -3264,23 +3513,14 @@ impl UiState {
                 }
             }
             FieldId::QuickCommandInput => {
+                // Never auto-execute on blur (otherwise clicking Close '✕' would execute the draft!).
                 self.quick_cmd_draft = raw;
-                self.execute_quick_command(effects);
                 changed = false;
             }
             FieldId::DDayInput => {
-                let (ty, tm, td) = local_today_ymd();
-                if let Some(ev) =
-                    crate::services::power_suite::parse_dday_input(&raw, ty, tm, td)
-                {
-                    self.config.dday_events.insert(0, ev);
-                    self.config.dday_events.truncate(8);
-                    self.dday_draft.clear();
-                    changed = true;
-                } else {
-                    self.dday_draft = raw;
-                    changed = false;
-                }
+                // Keep typed draft intact when clicking calendar days so user can pick date after typing!
+                self.dday_draft = raw;
+                changed = false;
             }
             FieldId::CustomQrInput => {
                 if let Some(mat) = crate::services::power_suite::encode_qr_auto(&raw) {
@@ -3322,36 +3562,98 @@ impl UiState {
         }
     }
 
-    pub fn toggle_quick_command_bar(&mut self, open: bool, effects: &mut Vec<UiEffect>) {
-        self.quick_cmd_open = open;
-        if open {
-            self.expanded = true;
-            self.settings_open = false;
-            self.audio_picker_open = false;
-            self.quick_launcher_open = false;
-            self.focused_field = Some(FieldId::QuickCommandInput);
-            self.edit_buffer = self.quick_cmd_draft.clone();
-            self.ime_comp.clear();
-            effects.push(UiEffect::SetFocusable(true));
+    fn current_quick_query(&self) -> String {
+        if self.focused_field == Some(FieldId::QuickCommandInput) {
+            format!("{}{}", self.edit_buffer, self.ime_comp)
         } else {
-            if self.focused_field == Some(FieldId::QuickCommandInput) {
-                self.focused_field = None;
-                self.ime_comp.clear();
-            }
-            effects.push(UiEffect::SetFocusable(false));
+            self.quick_cmd_draft.clone()
         }
-        self.dirty = true;
     }
 
-    fn execute_quick_command(&mut self, effects: &mut Vec<UiEffect>) {
-        use crate::services::power_suite::{parse_quick_command, QuickCommandIntent};
-        let app_pairs: Vec<(String, String)> = self
+    fn current_quick_suggestions(&self) -> Vec<crate::services::power_suite::QuickCommandIntent> {
+        let q = self.current_quick_query();
+        let quick_pairs: Vec<(String, String)> = self
             .config
             .quick_apps
             .iter()
             .map(|a| (a.name.clone(), a.target.clone()))
             .collect();
-        match parse_quick_command(&self.quick_cmd_draft, &app_pairs) {
+        let inst_pairs: Vec<(String, String)> = self
+            .cleaner
+            .snapshot
+            .installed_apps
+            .iter()
+            .map(|a| (a.name.clone(), a.target.clone()))
+            .collect();
+        crate::services::power_suite::rank_quick_commands(&q, &quick_pairs, &inst_pairs)
+    }
+
+    pub fn toggle_quick_command_bar(&mut self, open: bool, effects: &mut Vec<UiEffect>) {
+        self.quick_cmd_open = open;
+        self.recording_hotkey = false;
+        if open {
+            self.expanded = true;
+            self.settings_open = false;
+            self.audio_picker_open = false;
+            self.quick_launcher_open = false;
+            self.quick_cmd_sel = 0;
+            self.focused_field = Some(FieldId::QuickCommandInput);
+            self.edit_buffer = self.quick_cmd_draft.clone();
+            self.ime_comp.clear();
+            if self.cleaner.snapshot.installed_apps.is_empty() {
+                effects.push(UiEffect::RefreshInstalledApps);
+            }
+            effects.push(UiEffect::SetFocusable(true));
+        } else {
+            if self.focused_field == Some(FieldId::QuickCommandInput) {
+                self.quick_cmd_draft = format!("{}{}", self.edit_buffer, self.ime_comp)
+                    .trim()
+                    .to_string();
+                self.focused_field = None;
+                self.ime_comp.clear();
+            }
+            if !self.hovered && !self.settings_open {
+                self.expanded = false;
+            }
+            effects.push(UiEffect::SetFocusable(false));
+            effects.push(UiEffect::RestorePreviousWindow);
+        }
+        self.dirty = true;
+    }
+
+    fn execute_selected_quick_command(&mut self, effects: &mut Vec<UiEffect>) {
+        use crate::services::power_suite::QuickCommandIntent;
+        let suggestions = self.current_quick_suggestions();
+        let chosen = suggestions
+            .get(self.quick_cmd_sel)
+            .or_else(|| suggestions.first())
+            .cloned()
+            .unwrap_or(QuickCommandIntent::Empty);
+
+        if matches!(chosen, QuickCommandIntent::Empty) {
+            return;
+        }
+
+        let clear_and_close = |s: &mut Self, eff: &mut Vec<UiEffect>, keep_open_panel: bool, restore_prev_win: bool| {
+            s.quick_cmd_draft.clear();
+            s.edit_buffer.clear();
+            s.ime_comp.clear();
+            s.quick_cmd_sel = 0;
+            if s.focused_field == Some(FieldId::QuickCommandInput) {
+                s.focused_field = None;
+            }
+            s.quick_cmd_open = false;
+            if !keep_open_panel && !s.hovered && !s.settings_open {
+                s.expanded = false;
+            }
+            eff.push(UiEffect::SetFocusable(false));
+            if restore_prev_win {
+                eff.push(UiEffect::RestorePreviousWindow);
+            }
+            s.dirty = true;
+        };
+
+        match chosen {
             QuickCommandIntent::Empty => {}
             QuickCommandIntent::MathResult { raw_value, .. } => {
                 if !raw_value.is_empty() {
@@ -3361,9 +3663,7 @@ impl UiState {
                     ));
                     effects.push(UiEffect::CopyTextToClipboard(raw_value));
                     effects.push(UiEffect::PlaySound(SystemSound::Pick));
-                    self.quick_cmd_draft.clear();
-                    self.edit_buffer.clear();
-                    self.quick_cmd_open = false;
+                    clear_and_close(self, effects, false, true);
                 }
             }
             QuickCommandIntent::StartTimer { mins } => {
@@ -3371,9 +3671,8 @@ impl UiState {
                 self.pomo_remaining_secs = mins * 60;
                 self.pomo_running = true;
                 self.pomo_last_tick = Instant::now();
-                self.quick_cmd_draft.clear();
-                self.edit_buffer.clear();
-                self.quick_cmd_open = false;
+                clear_and_close(self, effects, true, false);
+                self.expanded = true;
                 self.quick_launcher_open = true;
                 self.drawer_tab = 2;
             }
@@ -3381,9 +3680,8 @@ impl UiState {
                 self.config.sticky_notes.insert(0, text);
                 self.config.sticky_notes.truncate(6);
                 effects.push(UiEffect::SaveConfig);
-                self.quick_cmd_draft.clear();
-                self.edit_buffer.clear();
-                self.quick_cmd_open = false;
+                clear_and_close(self, effects, true, false);
+                self.expanded = true;
                 self.quick_launcher_open = true;
                 self.drawer_tab = 3;
             }
@@ -3392,9 +3690,8 @@ impl UiState {
                     self.custom_qr_draft = text.clone();
                     self.custom_qr_text = text;
                     self.custom_qr_matrix = Some(mat);
-                    self.quick_cmd_draft.clear();
-                    self.edit_buffer.clear();
-                    self.quick_cmd_open = false;
+                    clear_and_close(self, effects, true, false);
+                    self.expanded = true;
                     self.quick_launcher_open = true;
                     self.drawer_tab = 1;
                 }
@@ -3403,36 +3700,26 @@ impl UiState {
                 self.brightness_level = level.clamp(5, 100);
                 self.brightness_mode = true;
                 effects.push(UiEffect::SetBrightness(self.brightness_level));
-                self.quick_cmd_draft.clear();
-                self.edit_buffer.clear();
-                self.quick_cmd_open = false;
+                clear_and_close(self, effects, false, true);
             }
             QuickCommandIntent::FlushDnsAndPing => {
                 effects.push(UiEffect::FlushDnsAndPing);
-                self.quick_cmd_draft.clear();
-                self.edit_buffer.clear();
-                self.quick_cmd_open = false;
+                clear_and_close(self, effects, false, true);
             }
             QuickCommandIntent::OpenStudio => {
-                self.quick_cmd_draft.clear();
-                self.edit_buffer.clear();
-                self.quick_cmd_open = false;
+                clear_and_close(self, effects, true, false);
                 self.settings_open = true;
                 self.expanded = true;
             }
             QuickCommandIntent::RunBoost => {
                 effects.push(UiEffect::PcBoost);
-                self.quick_cmd_draft.clear();
-                self.edit_buffer.clear();
-                self.quick_cmd_open = false;
+                clear_and_close(self, effects, false, true);
             }
             QuickCommandIntent::ToggleCaffeine => {
                 self.caffeine_active = !self.caffeine_active;
                 self.caffeine_until = None;
                 effects.push(UiEffect::SetCaffeine(self.caffeine_active));
-                self.quick_cmd_draft.clear();
-                self.edit_buffer.clear();
-                self.quick_cmd_open = false;
+                clear_and_close(self, effects, false, true);
             }
             QuickCommandIntent::SendAirClip { target_query } => {
                 let qlo = target_query.to_ascii_lowercase();
@@ -3446,20 +3733,18 @@ impl UiState {
                 };
                 if let Some(pid) = peer_id {
                     effects.push(UiEffect::AirClipSendClipboard(pid));
+                    clear_and_close(self, effects, false, true);
                 } else {
+                    clear_and_close(self, effects, true, false);
+                    self.expanded = true;
                     self.quick_launcher_open = true;
                     self.drawer_tab = 1;
                     effects.push(UiEffect::AirClipScanPeers);
                 }
-                self.quick_cmd_draft.clear();
-                self.edit_buffer.clear();
-                self.quick_cmd_open = false;
             }
             QuickCommandIntent::LaunchApp { target, .. } => {
                 effects.push(UiEffect::LaunchQuickApp(target));
-                self.quick_cmd_draft.clear();
-                self.edit_buffer.clear();
-                self.quick_cmd_open = false;
+                clear_and_close(self, effects, false, false);
             }
         }
     }
@@ -8621,28 +8906,43 @@ impl UiState {
         lang: Lang,
         tr: &i18n::Strings,
     ) {
-        use crate::services::power_suite::{parse_quick_command, QuickCommandIntent};
+        use crate::services::power_suite::{format_hotkey_label, QuickCommandIntent};
         let style = self.ui_style();
-        let rad: f32 = if style == UiStyle::IndustrialTe { 4.0 } else { 10.0 };
-        r.fill_rounded_rect(x, y, w, 1.0, 0.5, accent.with_alpha(0.25));
+        let prev_la = r.set_light_adapt(0);
+        let rad: f32 = if style == UiStyle::IndustrialTe { 4.5 } else { 11.0 };
+        let suggestions = self.current_quick_suggestions();
+        let n_rows = suggestions.len().clamp(1, 4);
+        let panel_h = 36.0 + (n_rows as f32) * 26.0;
 
-        let top_y = y + 6.0;
+        // High-contrast dark obsidian command deck so text is 100% legible on Pearl Bento & TE Industrial too
+        r.fill_rounded_rect(x, y + 2.0, w, panel_h, rad + 2.0, Rgba::u8(11, 16, 28, 0.92));
+        r.draw_rounded_rect(
+            x,
+            y + 2.0,
+            w,
+            panel_h,
+            rad + 2.0,
+            1.1,
+            accent.with_alpha(0.42),
+        );
+
+        let top_y = y + 7.0;
         let close_r = RectF {
-            x: x + w - 24.0,
-            y: top_y + 2.0,
+            x: x + w - 28.0,
+            y: top_y + 1.0,
             w: 22.0,
             h: 22.0,
         };
         let run_r = RectF {
-            x: close_r.x - 56.0,
-            y: top_y + 1.0,
-            w: 52.0,
+            x: close_r.x - 54.0,
+            y: top_y,
+            w: 50.0,
             h: 24.0,
         };
         let inp_r = RectF {
-            x,
-            y: top_y,
-            w: (run_r.x - x - 6.0).max(120.0),
+            x: x + 6.0,
+            y: top_y - 1.0,
+            w: (run_r.x - (x + 6.0) - 6.0).max(120.0),
             h: 26.0,
         };
         let foc = self.focused_field == Some(FieldId::QuickCommandInput);
@@ -8651,27 +8951,54 @@ impl UiState {
             inp_r.y,
             inp_r.w,
             inp_r.h,
-            rad,
-            Rgba::new(0.0, 0.0, 0.0, if foc { 0.38 } else { 0.22 }),
+            rad.min(9.0),
+            Rgba::u8(5, 9, 18, if foc { 0.85 } else { 0.62 }),
         );
         r.draw_rounded_rect(
             inp_r.x,
             inp_r.y,
             inp_r.w,
             inp_r.h,
-            rad,
+            rad.min(9.0),
             1.1,
-            if foc { accent.with_alpha(0.85) } else { Rgba::new(1.0, 1.0, 1.0, 0.16) },
+            if foc {
+                accent.with_alpha(0.92)
+            } else {
+                Rgba::new(1.0, 1.0, 1.0, 0.18)
+            },
         );
         draw_command_icon(r, inp_r.x + 13.0, inp_r.y + 13.0, accent);
 
-        let cur_query = if foc {
-            format!("{}{}", self.edit_buffer, self.ime_comp)
-        } else {
-            self.quick_cmd_draft.clone()
+        let hk_txt = format_hotkey_label(self.config.quick_cmd_mods, self.config.quick_cmd_vk);
+        let hk_w = (r.measure_text_width(&hk_txt, "Consolas", 8.5 * fscale, 700) + 12.0).clamp(44.0, 92.0);
+        let hk_r = RectF {
+            x: inp_r.x + inp_r.w - hk_w - 4.0,
+            y: inp_r.y + 4.0,
+            w: hk_w,
+            h: 18.0,
         };
+        r.fill_rounded_rect(hk_r.x, hk_r.y, hk_r.w, hk_r.h, 5.5, Rgba::new(1.0, 1.0, 1.0, 0.08));
+        r.draw_text(
+            &hk_txt,
+            hk_r.x,
+            hk_r.y,
+            hk_r.w,
+            hk_r.h,
+            "Consolas",
+            8.4 * fscale,
+            700,
+            Rgba::new(1.0, 1.0, 1.0, 0.62),
+            TextAlign::Center,
+            false,
+        );
+
+        let cur_query = self.current_quick_query();
         let disp_txt = if foc {
-            format!("{cur_query}|")
+            if cur_query.is_empty() {
+                format!("|  {}", tr.qcmd_ph)
+            } else {
+                format!("{cur_query}|")
+            }
         } else if cur_query.is_empty() {
             tr.qcmd_ph.to_string()
         } else {
@@ -8681,15 +9008,15 @@ impl UiState {
             &disp_txt,
             inp_r.x + 25.0,
             inp_r.y,
-            inp_r.w - 32.0,
+            (inp_r.w - hk_w - 34.0).max(60.0),
             inp_r.h,
             family,
             10.5 * fscale,
-            if !foc && cur_query.is_empty() { 500 } else { 600 },
-            if !foc && cur_query.is_empty() {
-                Rgba::new(1.0, 1.0, 1.0, 0.44)
+            if cur_query.is_empty() { 500 } else { 600 },
+            if cur_query.is_empty() {
+                Rgba::new(1.0, 1.0, 1.0, 0.52)
             } else {
-                Rgba::new(1.0, 1.0, 1.0, 0.96)
+                Rgba::new(1.0, 1.0, 1.0, 0.98)
             },
             TextAlign::Left,
             crisp,
@@ -8700,124 +9027,248 @@ impl UiState {
         });
 
         let rhov = run_r.contains(self.mouse_x, self.mouse_y);
-        r.fill_rounded_rect(run_r.x, run_r.y, run_r.w, run_r.h, rad.min(8.0), accent.with_alpha(if rhov { 0.36 } else { 0.22 }));
-        r.draw_text("Enter", run_r.x, run_r.y, run_r.w, run_r.h, family, 9.5 * fscale, 700, Rgba::new(1.0, 1.0, 1.0, 0.96), TextAlign::Center, crisp);
+        r.fill_rounded_rect(
+            run_r.x,
+            run_r.y,
+            run_r.w,
+            run_r.h,
+            rad.min(8.0),
+            accent.with_alpha(if rhov { 0.85 } else { 0.35 }),
+        );
+        r.draw_text(
+            "Enter",
+            run_r.x,
+            run_r.y,
+            run_r.w,
+            run_r.h,
+            family,
+            9.5 * fscale,
+            700,
+            Rgba::new(1.0, 1.0, 1.0, 0.98),
+            TextAlign::Center,
+            crisp,
+        );
         self.widgets.push(HitItem {
             rect: run_r,
             action: WidgetAction::ExecQuickCommand,
         });
 
         let chov = close_r.contains(self.mouse_x, self.mouse_y);
-        r.fill_rounded_rect(close_r.x, close_r.y, close_r.w, close_r.h, rad.min(8.0), Rgba::new(1.0, 1.0, 1.0, if chov { 0.18 } else { 0.08 }));
-        draw_close_icon(r, close_r.x + 11.0, close_r.y + 11.0, Rgba::new(1.0, 1.0, 1.0, 0.80));
+        r.fill_rounded_rect(
+            close_r.x,
+            close_r.y,
+            close_r.w,
+            close_r.h,
+            rad.min(8.0),
+            Rgba::new(1.0, 1.0, 1.0, if chov { 0.22 } else { 0.10 }),
+        );
+        draw_close_icon(
+            r,
+            close_r.x + 11.0,
+            close_r.y + 11.0,
+            Rgba::new(1.0, 1.0, 1.0, 0.88),
+        );
         self.widgets.push(HitItem {
             rect: close_r,
-            action: WidgetAction::ToggleQuickCommand,
+            action: WidgetAction::CloseQuickCommand,
         });
 
-        // Live preview card below input
-        let res_r = RectF {
-            x,
-            y: top_y + 30.0,
-            w,
-            h: 26.0,
-        };
-        r.fill_rounded_rect(res_r.x, res_r.y, res_r.w, res_r.h, rad.min(8.0), Rgba::new(1.0, 1.0, 1.0, 0.07));
-        let app_pairs: Vec<(String, String)> = self
-            .config
-            .quick_apps
-            .iter()
-            .map(|a| (a.name.clone(), a.target.clone()))
-            .collect();
-        let intent = parse_quick_command(&cur_query, &app_pairs);
-        let (preview_txt, action_badge, is_active) = match intent {
-            QuickCommandIntent::Empty => (tr.qcmd_hint_idle.to_string(), "", false),
-            QuickCommandIntent::MathResult { formatted, .. } => {
-                (format!("=  {formatted}"), tr.qcmd_enter_copy, true)
-            }
-            QuickCommandIntent::StartTimer { mins } => {
-                let lbl = match lang {
-                    Lang::Vi => format!("Pomodoro · Bắt đầu {mins} phút"),
-                    Lang::Zh => format!("番茄钟 · 开始 {mins} 分钟"),
-                    Lang::En => format!("Pomodoro · Start {mins} min"),
-                };
-                (lbl, tr.qcmd_enter_run, true)
-            }
-            QuickCommandIntent::AddNote { text } => {
-                (format!("Note · {text}"), tr.qcmd_enter_run, true)
-            }
-            QuickCommandIntent::MakeQr { text } => {
-                (format!("QR · {text}"), tr.qcmd_enter_run, true)
-            }
-            QuickCommandIntent::SetBrightness { level } => {
-                let lbl = match lang {
-                    Lang::Vi => format!("Độ sáng màn hình · {level}%"),
-                    Lang::Zh => format!("屏幕亮度 · {level}%"),
-                    Lang::En => format!("Monitor Brightness · {level}%"),
-                };
-                (lbl, tr.qcmd_enter_run, true)
-            }
-            QuickCommandIntent::FlushDnsAndPing => {
-                (tr.flush_dns_btn.to_string(), tr.qcmd_enter_run, true)
-            }
-            QuickCommandIntent::OpenStudio => {
-                (tr.studio_title.to_string(), tr.qcmd_enter_run, true)
-            }
-            QuickCommandIntent::RunBoost => {
-                (tr.cleaner_sub_boost.to_string(), tr.qcmd_enter_run, true)
-            }
-            QuickCommandIntent::ToggleCaffeine => {
-                (tr.caffeine_label.to_string(), tr.qcmd_enter_run, true)
-            }
-            QuickCommandIntent::SendAirClip { target_query } => {
-                let lbl = if target_query.is_empty() {
-                    if let Some(p) = self.airclip_peers.first() {
-                        format!("AirClip -> {} ({})", p.name, p.ip)
-                    } else {
-                        format!("AirClip · {}", tr.airclip_nearby_title)
-                    }
-                } else {
-                    format!("AirClip -> {target_query}")
-                };
-                (lbl, tr.qcmd_enter_run, true)
-            }
-            QuickCommandIntent::LaunchApp { name, target } => {
-                (format!("{name}  ·  {target}"), tr.qcmd_enter_run, true)
-            }
-        };
-
-        let badge_w = if !action_badge.is_empty() {
-            (r.measure_text_width(action_badge, family, 8.8 * fscale, 700) + 14.0).max(66.0)
-        } else {
-            0.0
-        };
-        r.draw_text(
-            &preview_txt,
-            res_r.x + 10.0,
-            res_r.y,
-            (res_r.w - badge_w - 20.0).max(80.0),
-            res_r.h,
-            family,
-            if is_active { 11.4 } else { 9.5 } * fscale,
-            if is_active { 700 } else { 500 },
-            if is_active { accent } else { Rgba::new(1.0, 1.0, 1.0, 0.56) },
-            TextAlign::Left,
-            crisp,
-        );
-        if badge_w > 0.0 {
-            let br = RectF {
-                x: res_r.x + res_r.w - badge_w - 6.0,
-                y: res_r.y + 4.0,
-                w: badge_w,
-                h: 18.0,
+        let sel_idx = self.quick_cmd_sel.min(suggestions.len().saturating_sub(1));
+        if suggestions.is_empty() {
+            let res_r = RectF {
+                x: x + 6.0,
+                y: top_y + 28.0,
+                w: w - 12.0,
+                h: 24.0,
             };
-            r.fill_rounded_rect(br.x, br.y, br.w, br.h, 6.0, accent.with_alpha(0.22));
-            r.draw_text(action_badge, br.x, br.y, br.w, br.h, family, 8.8 * fscale, 700, Rgba::new(1.0, 1.0, 1.0, 0.95), TextAlign::Center, crisp);
-            self.widgets.push(HitItem {
-                rect: res_r,
-                action: WidgetAction::ExecQuickCommand,
-            });
+            r.draw_text(
+                tr.qcmd_hint_idle,
+                res_r.x + 8.0,
+                res_r.y,
+                res_r.w - 16.0,
+                res_r.h,
+                family,
+                9.6 * fscale,
+                500,
+                Rgba::new(1.0, 1.0, 1.0, 0.60),
+                TextAlign::Left,
+                crisp,
+            );
+        } else {
+            for (idx, intent) in suggestions.into_iter().take(4).enumerate() {
+                let row_r = RectF {
+                    x: x + 6.0,
+                    y: top_y + 28.0 + (idx as f32) * 26.0,
+                    w: w - 12.0,
+                    h: 24.0,
+                };
+                let is_sel = idx == sel_idx;
+                let hov = row_r.contains(self.mouse_x, self.mouse_y);
+                if is_sel || hov {
+                    r.fill_rounded_rect(
+                        row_r.x,
+                        row_r.y,
+                        row_r.w,
+                        row_r.h,
+                        rad.min(7.5),
+                        if is_sel {
+                            accent.with_alpha(0.24)
+                        } else {
+                            Rgba::new(1.0, 1.0, 1.0, 0.09)
+                        },
+                    );
+                    if is_sel {
+                        r.draw_rounded_rect(
+                            row_r.x,
+                            row_r.y,
+                            row_r.w,
+                            row_r.h,
+                            rad.min(7.5),
+                            1.0,
+                            accent.with_alpha(0.65),
+                        );
+                    }
+                }
+
+                let icx = row_r.x + 13.0;
+                let icy = row_r.y + 12.0;
+                let ic_col = if is_sel {
+                    accent
+                } else {
+                    Rgba::new(1.0, 1.0, 1.0, 0.78)
+                };
+
+                let (preview_txt, action_badge) = match intent {
+                    QuickCommandIntent::Empty => (tr.qcmd_hint_idle.to_string(), ""),
+                    QuickCommandIntent::MathResult { formatted, .. } => {
+                        draw_command_icon(r, icx, icy, accent);
+                        (format!("=  {formatted}"), tr.qcmd_enter_copy)
+                    }
+                    QuickCommandIntent::StartTimer { mins } => {
+                        draw_timer_icon(r, icx, icy, ic_col);
+                        let lbl = match lang {
+                            Lang::Vi => format!("Pomodoro · Bắt đầu {mins} phút"),
+                            Lang::Zh => format!("番茄钟 · 开始 {mins} 分钟"),
+                            Lang::En => format!("Pomodoro · Start {mins} min"),
+                        };
+                        (lbl, tr.qcmd_enter_run)
+                    }
+                    QuickCommandIntent::AddNote { text } => {
+                        draw_note_icon(r, icx, icy, ic_col);
+                        (format!("Note · {text}"), tr.qcmd_enter_run)
+                    }
+                    QuickCommandIntent::MakeQr { text } => {
+                        draw_qr_icon(r, icx, icy, ic_col);
+                        (format!("QR · {text}"), tr.qcmd_enter_run)
+                    }
+                    QuickCommandIntent::SetBrightness { level } => {
+                        draw_sun_brightness_icon(r, icx, icy, ic_col);
+                        let lbl = match lang {
+                            Lang::Vi => format!("Độ sáng màn hình · {level}%"),
+                            Lang::Zh => format!("屏幕亮度 · {level}%"),
+                            Lang::En => format!("Monitor Brightness · {level}%"),
+                        };
+                        (lbl, tr.qcmd_enter_run)
+                    }
+                    QuickCommandIntent::FlushDnsAndPing => {
+                        draw_net_pulse_icon(r, icx, icy, ic_col);
+                        (tr.flush_dns_btn.to_string(), tr.qcmd_enter_run)
+                    }
+                    QuickCommandIntent::OpenStudio => {
+                        draw_gear_icon(r, icx, icy, ic_col);
+                        (tr.studio_title.to_string(), tr.qcmd_enter_run)
+                    }
+                    QuickCommandIntent::RunBoost => {
+                        draw_boost_icon(r, icx, icy, ic_col);
+                        (tr.cleaner_sub_boost.to_string(), tr.qcmd_enter_run)
+                    }
+                    QuickCommandIntent::ToggleCaffeine => {
+                        draw_caffeine_icon(r, icx, icy, ic_col);
+                        (tr.caffeine_label.to_string(), tr.qcmd_enter_run)
+                    }
+                    QuickCommandIntent::SendAirClip { target_query } => {
+                        draw_airclip_icon(r, icx, icy, ic_col);
+                        let lbl = if target_query.is_empty() {
+                            if let Some(p) = self.airclip_peers.first() {
+                                format!("AirClip -> {} ({})", p.name, p.ip)
+                            } else {
+                                format!("AirClip · {}", tr.airclip_nearby_title)
+                            }
+                        } else {
+                            format!("AirClip -> {target_query}")
+                        };
+                        (lbl, tr.qcmd_enter_run)
+                    }
+                    QuickCommandIntent::LaunchApp { name, target } => {
+                        if let Some(Some(ref icon_art)) = self.app_icon_gpu.get(&target) {
+                            r.draw_art_cover(icon_art, icx - 7.5, icy - 7.5, 15.0, 15.0, 4.0);
+                        } else {
+                            draw_apps_icon(r, icx, icy, ic_col);
+                        }
+                        let short_t = std::path::Path::new(&target)
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or(&target);
+                        if short_t.eq_ignore_ascii_case(&name) || target.starts_with("http") {
+                            (name, tr.qcmd_enter_run)
+                        } else {
+                            (format!("{name}  ·  {short_t}"), tr.qcmd_enter_run)
+                        }
+                    }
+                };
+
+                let show_badge = (is_sel || hov) && !action_badge.is_empty();
+                let badge_w = if show_badge {
+                    (r.measure_text_width(action_badge, family, 8.6 * fscale, 700) + 12.0).max(58.0)
+                } else {
+                    0.0
+                };
+                r.draw_text(
+                    &preview_txt,
+                    row_r.x + 26.0,
+                    row_r.y,
+                    (row_r.w - badge_w - 34.0).max(80.0),
+                    row_r.h,
+                    family,
+                    (if is_sel { 10.6 } else { 10.0 }) * fscale,
+                    if is_sel { 700 } else { 600 },
+                    if is_sel {
+                        Rgba::new(1.0, 1.0, 1.0, 0.99)
+                    } else {
+                        Rgba::new(1.0, 1.0, 1.0, 0.84)
+                    },
+                    TextAlign::Left,
+                    crisp,
+                );
+                if show_badge {
+                    let br = RectF {
+                        x: row_r.x + row_r.w - badge_w - 5.0,
+                        y: row_r.y + 3.0,
+                        w: badge_w,
+                        h: 18.0,
+                    };
+                    r.fill_rounded_rect(br.x, br.y, br.w, br.h, 5.5, accent.with_alpha(0.32));
+                    r.draw_text(
+                        action_badge,
+                        br.x,
+                        br.y,
+                        br.w,
+                        br.h,
+                        family,
+                        8.6 * fscale,
+                        700,
+                        Rgba::new(1.0, 1.0, 1.0, 0.98),
+                        TextAlign::Center,
+                        crisp,
+                    );
+                }
+                self.widgets.push(HitItem {
+                    rect: row_r,
+                    action: WidgetAction::ExecQuickCommandAt(idx),
+                });
+            }
         }
+        r.set_light_adapt(prev_la);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -9410,6 +9861,138 @@ impl UiState {
         y + card_h + 6.0
     }
 
+    fn ensure_calendar_initialized(&mut self) {
+        let (ty, tm, td) = local_today_ymd();
+        if self.cal_view_year <= 0 || !(1..=12).contains(&self.cal_view_month) {
+            self.cal_view_year = ty;
+            self.cal_view_month = tm;
+        }
+        if self.cal_sel_year <= 0
+            || !(1..=12).contains(&self.cal_sel_month)
+            || self.cal_sel_day == 0
+        {
+            self.cal_sel_year = ty;
+            self.cal_sel_month = tm;
+            self.cal_sel_day = td;
+        }
+    }
+
+    fn step_calendar_month(&mut self, delta_months: i32) {
+        self.ensure_calendar_initialized();
+        let total = self.cal_view_year * 12 + (self.cal_view_month as i32 - 1) + delta_months;
+        let ny = total.div_euclid(12).clamp(1901, 2100);
+        let nm = (total.rem_euclid(12) + 1) as u32;
+        self.cal_view_year = ny;
+        self.cal_view_month = nm;
+        let max_d = crate::services::power_suite::days_in_solar_month(ny, nm);
+        self.cal_sel_year = ny;
+        self.cal_sel_month = nm;
+        self.cal_sel_day = self.cal_sel_day.clamp(1, max_d);
+    }
+
+    fn submit_dday_draft(&mut self, effects: &mut Vec<UiEffect>) {
+        self.ensure_calendar_initialized();
+        if self.focused_field == Some(FieldId::DDayInput) {
+            self.dday_draft = format!("{}{}", self.edit_buffer, self.ime_comp)
+                .trim()
+                .to_string();
+            self.edit_buffer.clear();
+            self.ime_comp.clear();
+            self.focused_field = None;
+            effects.push(UiEffect::SetFocusable(false));
+        }
+        let (ty, tm, td) = local_today_ymd();
+        let mut draft = self.dday_draft.trim().to_string();
+        // Convenience: if input is empty and the selected day is a holiday, 1-click `+` pins that holiday!
+        if draft.is_empty() {
+            let lun = crate::services::power_suite::solar_to_lunar_vn(
+                self.cal_sel_day,
+                self.cal_sel_month,
+                self.cal_sel_year,
+            );
+            if let Some(hol) = crate::services::power_suite::calendar_holiday_label(
+                self.cal_sel_day,
+                self.cal_sel_month,
+                lun.day,
+                lun.month,
+                &self.config.language,
+            ) {
+                draft = hol.to_string();
+            }
+        }
+        if let Some(ev) = crate::services::power_suite::parse_dday_for_selected_date(
+            &draft,
+            self.cal_sel_year,
+            self.cal_sel_month,
+            self.cal_sel_day,
+            ty,
+            tm,
+            td,
+        ) {
+            // Update view & selection to the newly added event's date so user sees the amber dot immediately!
+            self.cal_view_year = ev.year;
+            self.cal_view_month = ev.month;
+            self.cal_sel_year = ev.year;
+            self.cal_sel_month = ev.month;
+            self.cal_sel_day = ev.day;
+            self.config.dday_events.insert(0, ev);
+            self.config.dday_events.truncate(8);
+            self.dday_draft.clear();
+            effects.push(UiEffect::PlaySound(SystemSound::Pick));
+            effects.push(UiEffect::SaveConfig);
+            self.dirty = true;
+        }
+    }
+
+    fn format_selected_calendar_date_clipboard(&mut self) -> String {
+        use crate::services::power_suite::{
+            calendar_holiday_label, solar_to_lunar_vn, vietnamese_can_chi_day,
+            vietnamese_can_chi_month, vietnamese_can_chi_year, weekday_mon0,
+        };
+        self.ensure_calendar_initialized();
+        let (sy, sm, sd) = (self.cal_sel_year, self.cal_sel_month, self.cal_sel_day);
+        let lun = solar_to_lunar_vn(sd, sm, sy);
+        let cc_d = vietnamese_can_chi_day(sd, sm, sy);
+        let cc_m = vietnamese_can_chi_month(lun.month, lun.year);
+        let cc_y = vietnamese_can_chi_year(lun.year);
+        let wd = weekday_mon0(sd, sm, sy);
+        let lang = Lang::from_code(&self.config.language);
+        let mut s = match lang {
+            Lang::Vi => {
+                let w_vi = ["Thứ Hai", "Thứ Ba", "Thứ Tư", "Thứ Năm", "Thứ Sáu", "Thứ Bảy", "Chủ Nhật"][wd.min(6)];
+                format!(
+                    "{w_vi}, {sd:02}/{sm:02}/{sy} (Âm lịch: {:02}/{:02}{} năm {cc_y} · Ngày {cc_d} · Tháng {cc_m})",
+                    lun.day,
+                    lun.month,
+                    if lun.leap { " nhuận" } else { "" }
+                )
+            }
+            Lang::Zh => {
+                let w_zh = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"][wd.min(6)];
+                format!(
+                    "{sy}-{sm:02}-{sd:02} {w_zh} (农历 {:02}/{:02}{} · {cc_y}年)",
+                    lun.day,
+                    lun.month,
+                    if lun.leap { "闰" } else { "" }
+                )
+            }
+            Lang::En => {
+                let w_en = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"][wd.min(6)];
+                format!(
+                    "{w_en}, {sd:02}/{sm:02}/{sy} (Lunar {:02}/{:02}{} · {cc_y} · Day {cc_d})",
+                    lun.day,
+                    lun.month,
+                    if lun.leap { "+" } else { "" }
+                )
+            }
+        };
+        if let Some(hol) = calendar_holiday_label(sd, sm, lun.day, lun.month, &self.config.language) {
+            s.push_str(" — ");
+            s.push_str(hol);
+        }
+        s
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn render_lunar_calendar_drawer(
         &mut self,
@@ -9427,56 +10010,122 @@ impl UiState {
         tr: &i18n::Strings,
     ) {
         use crate::services::power_suite::{
-            build_month_grid, jd_from_date, solar_to_lunar_vn, vietnamese_can_chi_year,
+            build_month_grid, calendar_holiday_label, days_in_solar_month, jd_from_date,
+            solar_to_lunar_vn, vietnamese_can_chi_day, vietnamese_can_chi_month,
+            vietnamese_can_chi_year, weekday_mon0,
         };
+        self.ensure_calendar_initialized();
         let (ty, tm, td) = local_today_ymd();
-        let vy = if self.cal_view_year > 0 { self.cal_view_year } else { ty };
-        let vm = if (1..=12).contains(&self.cal_view_month) { self.cal_view_month } else { tm };
-        let rad: f32 = if style == UiStyle::IndustrialTe { 3.5 } else { 10.0 };
+        let vy = self.cal_view_year;
+        let vm = self.cal_view_month;
+        let sy = self.cal_sel_year;
+        let sm = self.cal_sel_month;
+        let sd = self.cal_sel_day.clamp(1, days_in_solar_month(sy, sm));
 
-        // Left 58%: Month Solar + Vietnamese Lunar Grid; Right 40%: D-Day Countdown Manager
-        let left_w = (w * 0.58).round();
+        let is_light_shell = matches!(style, UiStyle::VisionPearl | UiStyle::IndustrialTe);
+        let prev_la = r.set_light_adapt(0);
+        let rad: f32 = if style == UiStyle::IndustrialTe { 4.0 } else { 10.0 };
+
+        // On light ceramic/aluminum shells, wrap calendar & D-Day columns in dark obsidian cards for 100% contrast!
+        let left_w = (w * 0.56).round();
         let right_x = x + left_w + 8.0;
-        let right_w = (w - left_w - 8.0).max(110.0);
+        let right_w = (w - left_w - 8.0).max(120.0);
+        if is_light_shell {
+            r.fill_rounded_rect(x - 3.0, y - 2.0, left_w + 6.0, 172.0, rad + 2.0, Rgba::u8(15, 22, 34, 0.92));
+            r.fill_rounded_rect(right_x - 3.0, y - 2.0, right_w + 6.0, 172.0, rad + 2.0, Rgba::u8(15, 22, 34, 0.92));
+        }
 
-        // Header bar above calendar grid: `<` `MM / YYYY` `>` `[Today]`
-        let prev_b = RectF { x, y, w: 20.0, h: 19.0 };
-        let next_b = RectF { x: x + 94.0, y, w: 20.0, h: 19.0 };
-        r.fill_rounded_rect(prev_b.x, prev_b.y, prev_b.w, prev_b.h, 5.5, Rgba::new(1.0, 1.0, 1.0, 0.10));
-        r.draw_text("<", prev_b.x, prev_b.y, prev_b.w, prev_b.h, family, 10.0 * fscale, 700, Rgba::new(1.0, 1.0, 1.0, 0.90), TextAlign::Center, crisp);
-        self.widgets.push(HitItem { rect: prev_b, action: WidgetAction::CalPrevMonth });
+        // Left Header: `«` `<` `MM / YYYY` `>` `»` `[Today]`
+        let py_b = RectF { x, y, w: 18.0, h: 19.0 };
+        let pm_b = RectF { x: x + 20.0, y, w: 18.0, h: 19.0 };
+        let nm_b = RectF { x: x + 106.0, y, w: 18.0, h: 19.0 };
+        let ny_b = RectF { x: x + 126.0, y, w: 18.0, h: 19.0 };
+
+        for (btn, lbl, act) in [
+            (py_b, "«", WidgetAction::CalPrevYear),
+            (pm_b, "‹", WidgetAction::CalPrevMonth),
+            (nm_b, "›", WidgetAction::CalNextMonth),
+            (ny_b, "»", WidgetAction::CalNextYear),
+        ] {
+            let hov = btn.contains(self.mouse_x, self.mouse_y);
+            r.fill_rounded_rect(
+                btn.x,
+                btn.y,
+                btn.w,
+                btn.h,
+                5.0,
+                Rgba::new(1.0, 1.0, 1.0, if hov { 0.20 } else { 0.10 }),
+            );
+            r.draw_text(
+                lbl,
+                btn.x,
+                btn.y - 0.5,
+                btn.w,
+                btn.h,
+                family,
+                10.4 * fscale,
+                700,
+                Rgba::new(1.0, 1.0, 1.0, 0.92),
+                TextAlign::Center,
+                crisp,
+            );
+            self.widgets.push(HitItem { rect: btn, action: act });
+        }
 
         let ym_lbl = match lang {
-            Lang::Vi => format!("T{vm:02} / {vy}"),
-            Lang::Zh => format!("{vy}年{vm:02}月"),
-            Lang::En => format!("{vm:02} / {vy}"),
+            Lang::Vi => format!("T{vm:02}/{vy}"),
+            Lang::Zh => format!("{vy}.{vm:02}"),
+            Lang::En => format!("{vm:02}/{vy}"),
         };
-        r.draw_text(&ym_lbl, x + 21.0, y, 72.0, 19.0, family, 10.2 * fscale, 700, Rgba::new(1.0, 1.0, 1.0, 0.96), TextAlign::Center, crisp);
-
-        r.fill_rounded_rect(next_b.x, next_b.y, next_b.w, next_b.h, 5.5, Rgba::new(1.0, 1.0, 1.0, 0.10));
-        r.draw_text(">", next_b.x, next_b.y, next_b.w, next_b.h, family, 10.0 * fscale, 700, Rgba::new(1.0, 1.0, 1.0, 0.90), TextAlign::Center, crisp);
-        self.widgets.push(HitItem { rect: next_b, action: WidgetAction::CalNextMonth });
-
-        let tod_w = (left_w - 118.0).clamp(44.0, 68.0);
-        let tod_b = RectF { x: x + left_w - tod_w, y, w: tod_w, h: 19.0 };
-        r.fill_rounded_rect(tod_b.x, tod_b.y, tod_b.w, tod_b.h, 5.5, accent.with_alpha(0.20));
-        r.draw_text(tr.cal_today_btn, tod_b.x, tod_b.y, tod_b.w, tod_b.h, family, 8.6 * fscale, 600, accent, TextAlign::Center, crisp);
-        self.widgets.push(HitItem { rect: tod_b, action: WidgetAction::CalToday });
-
-        // Today's Vietnamese Lunar readout badge on right column header
-        let lun_today = solar_to_lunar_vn(td, tm, ty);
-        let can_chi = vietnamese_can_chi_year(lun_today.year);
-        let lun_hdr = format!(
-            "{}: {:02}/{:02}{} · {}",
-            tr.cal_lunar_prefix,
-            lun_today.day,
-            lun_today.month,
-            if lun_today.leap { "+" } else { "" },
-            can_chi
+        r.draw_text(
+            &ym_lbl,
+            x + 39.0,
+            y,
+            66.0,
+            19.0,
+            family,
+            9.8 * fscale,
+            700,
+            Rgba::new(1.0, 1.0, 1.0, 0.97),
+            TextAlign::Center,
+            crisp,
         );
-        r.draw_text(&lun_hdr, right_x, y, right_w, 19.0, family, 9.2 * fscale, 700, accent, TextAlign::Left, crisp);
 
-        // Weekday header + 6x7 grid
+        let tod_w = (left_w - 148.0).clamp(42.0, 66.0);
+        let tod_b = RectF {
+            x: x + left_w - tod_w,
+            y,
+            w: tod_w,
+            h: 19.0,
+        };
+        let thov = tod_b.contains(self.mouse_x, self.mouse_y);
+        r.fill_rounded_rect(
+            tod_b.x,
+            tod_b.y,
+            tod_b.w,
+            tod_b.h,
+            5.5,
+            accent.with_alpha(if thov { 0.34 } else { 0.20 }),
+        );
+        r.draw_text(
+            tr.cal_today_btn,
+            tod_b.x,
+            tod_b.y,
+            tod_b.w,
+            tod_b.h,
+            family,
+            8.4 * fscale,
+            700,
+            Rgba::new(1.0, 1.0, 1.0, 0.96),
+            TextAlign::Center,
+            crisp,
+        );
+        self.widgets.push(HitItem {
+            rect: tod_b,
+            action: WidgetAction::CalToday,
+        });
+
+        // Weekday header + clickable 6x7 day grid
         let wdays: [&str; 7] = match lang {
             Lang::Vi => ["T2", "T3", "T4", "T5", "T6", "T7", "CN"],
             Lang::Zh => ["一", "二", "三", "四", "五", "六", "日"],
@@ -9495,7 +10144,11 @@ impl UiState {
                 family,
                 8.2 * fscale,
                 700,
-                if is_sun { Rgba::u8(251, 113, 133, 0.90) } else { Rgba::new(1.0, 1.0, 1.0, 0.52) },
+                if is_sun {
+                    Rgba::u8(251, 113, 133, 0.94)
+                } else {
+                    Rgba::new(1.0, 1.0, 1.0, 0.56)
+                },
                 TextAlign::Center,
                 crisp,
             );
@@ -9503,7 +10156,7 @@ impl UiState {
 
         let grid = build_month_grid(vy, vm, ty, tm, td, &self.config.dday_events);
         let rows_needed = if grid[35].solar_day > 0 { 6 } else { 5 };
-        let ch_cell = if rows_needed == 6 { 20.0 } else { 23.5 };
+        let ch_cell = if rows_needed == 6 { 21.5 } else { 25.0 };
         let cells_top = gy + 14.0;
         for idx in 0..(rows_needed * 7) {
             let cell = grid[idx];
@@ -9518,24 +10171,40 @@ impl UiState {
                 w: cw_cell - 2.0,
                 h: ch_cell - 1.0,
             };
-            if cell.is_today {
-                r.fill_rounded_rect(cr.x, cr.y, cr.w, cr.h, 5.0, accent.with_alpha(0.30));
-                r.draw_rounded_rect(cr.x, cr.y, cr.w, cr.h, 5.0, 1.0, accent.with_alpha(0.90));
+            let is_sel = vy == sy && vm == sm && cell.solar_day == sd;
+            let hov = cr.contains(self.mouse_x, self.mouse_y);
+
+            if is_sel {
+                r.fill_rounded_rect(cr.x, cr.y, cr.w, cr.h, 5.5, accent.with_alpha(0.38));
+                r.draw_rounded_rect(cr.x, cr.y, cr.w, cr.h, 5.5, 1.3, Rgba::new(1.0, 1.0, 1.0, 0.92));
+            } else if cell.is_today {
+                r.fill_rounded_rect(cr.x, cr.y, cr.w, cr.h, 5.5, accent.with_alpha(0.18));
+                r.draw_rounded_rect(cr.x, cr.y, cr.w, cr.h, 5.5, 1.0, accent.with_alpha(0.80));
             } else if cell.is_dday {
-                r.fill_rounded_rect(cr.x, cr.y, cr.w, cr.h, 5.0, Rgba::u8(251, 191, 36, 0.20));
+                r.fill_rounded_rect(cr.x, cr.y, cr.w, cr.h, 5.5, Rgba::u8(251, 191, 36, 0.22));
+                r.draw_rounded_rect(cr.x, cr.y, cr.w, cr.h, 5.5, 0.9, Rgba::u8(251, 191, 36, 0.65));
+            } else if hov {
+                r.fill_rounded_rect(cr.x, cr.y, cr.w, cr.h, 5.5, Rgba::new(1.0, 1.0, 1.0, 0.12));
             }
+
+            if cell.is_dday {
+                r.fill_circle(cr.x + cr.w - 4.0, cr.y + 4.0, 1.8, Rgba::u8(251, 191, 36, 0.98));
+            }
+
             let s_txt = format!("{}", cell.solar_day);
             r.draw_text(
                 &s_txt,
                 cr.x + 2.5,
                 cr.y + 0.5,
                 cr.w - 4.0,
-                11.0,
+                11.5,
                 family,
                 8.8 * fscale,
-                if cell.is_today { 700 } else { 600 },
-                if idx % 7 == 6 && !cell.is_today {
-                    Rgba::u8(251, 113, 133, 0.95)
+                if is_sel || cell.is_today { 700 } else { 600 },
+                if is_sel {
+                    Rgba::new(1.0, 1.0, 1.0, 1.0)
+                } else if idx % 7 == 6 && !cell.is_today {
+                    Rgba::u8(251, 113, 133, 0.96)
                 } else {
                     Rgba::new(1.0, 1.0, 1.0, 0.94)
                 },
@@ -9557,54 +10226,282 @@ impl UiState {
                 family,
                 6.9 * fscale,
                 if is_special_lunar { 700 } else { 500 },
-                if cell.lunar_day == 1 {
+                if is_sel {
+                    Rgba::new(1.0, 1.0, 1.0, 0.92)
+                } else if cell.lunar_day == 1 {
                     accent
                 } else if cell.lunar_day == 15 {
-                    Rgba::u8(251, 191, 36, 0.92)
+                    Rgba::u8(251, 191, 36, 0.95)
                 } else {
-                    Rgba::new(1.0, 1.0, 1.0, 0.48)
+                    Rgba::new(1.0, 1.0, 1.0, 0.52)
                 },
                 TextAlign::Right,
                 false,
             );
+            self.widgets.push(HitItem {
+                rect: cr,
+                action: WidgetAction::CalSelectDay(cell.solar_day),
+            });
         }
 
-        // Right column: D-Day Quick Creator + Countdown Cards
+        // Right Column Top: Selected-Day Inspection Card (Solar + Lunar + Can Chi Day/Month/Year + Holiday + Copy)
+        let sel_lun = solar_to_lunar_vn(sd, sm, sy);
+        let cc_year = vietnamese_can_chi_year(sel_lun.year);
+        let cc_day = vietnamese_can_chi_day(sd, sm, sy);
+        let cc_month = vietnamese_can_chi_month(sel_lun.month, sel_lun.year);
+        let sel_wd = weekday_mon0(sd, sm, sy);
+        let today_jd = jd_from_date(td, tm, ty);
+        let sel_diff = jd_from_date(sd, sm, sy) - today_jd;
+
+        let rel_txt = if sel_diff == 0 {
+            tr.cal_today_btn.to_string()
+        } else if sel_diff > 0 {
+            match lang {
+                Lang::Vi => format!("Còn {sel_diff}n"),
+                Lang::Zh => format!("{sel_diff}天后"),
+                Lang::En => format!("In {sel_diff}d"),
+            }
+        } else {
+            let past = -sel_diff;
+            match lang {
+                Lang::Vi => format!("{past}n trước"),
+                Lang::Zh => format!("{past}天前"),
+                Lang::En => format!("{past}d ago"),
+            }
+        };
+
+        let day_matching_ev = self
+            .config
+            .dday_events
+            .iter()
+            .find(|ev| ev.day == sd && ev.month == sm && (ev.year == 0 || ev.year == sy))
+            .map(|ev| ev.title.as_str());
+        let holiday_opt =
+            calendar_holiday_label(sd, sm, sel_lun.day, sel_lun.month, &self.config.language);
+        let note_line = day_matching_ev.or(holiday_opt);
+
+        let info_h = if note_line.is_some() { 50.0 } else { 38.0 };
+        let info_r = RectF {
+            x: right_x,
+            y,
+            w: right_w,
+            h: info_h,
+        };
+        r.fill_rounded_rect(
+            info_r.x,
+            info_r.y,
+            info_r.w,
+            info_r.h,
+            rad.min(8.0),
+            Rgba::new(1.0, 1.0, 1.0, 0.08),
+        );
+        r.draw_rounded_rect(
+            info_r.x,
+            info_r.y,
+            info_r.w,
+            info_r.h,
+            rad.min(8.0),
+            1.0,
+            accent.with_alpha(0.34),
+        );
+
+        let copied_flash = self
+            .cal_copied_until
+            .map(|t| Instant::now() < t)
+            .unwrap_or(false);
+        let cp_lbl = if copied_flash {
+            tr.cal_copied_date
+        } else {
+            tr.cal_copy_date
+        };
+        let cp_w = (r.measure_text_width(cp_lbl, family, 8.0 * fscale, 700) + 10.0).max(34.0);
+        let cp_r = RectF {
+            x: info_r.x + info_r.w - cp_w - 4.0,
+            y: info_r.y + 3.0,
+            w: cp_w,
+            h: 16.0,
+        };
+        let cphov = cp_r.contains(self.mouse_x, self.mouse_y);
+        r.fill_rounded_rect(
+            cp_r.x,
+            cp_r.y,
+            cp_r.w,
+            cp_r.h,
+            5.0,
+            if copied_flash {
+                Rgba::u8(52, 211, 153, 0.36)
+            } else {
+                Rgba::new(1.0, 1.0, 1.0, if cphov { 0.22 } else { 0.11 })
+            },
+        );
+        r.draw_text(
+            cp_lbl,
+            cp_r.x,
+            cp_r.y,
+            cp_r.w,
+            cp_r.h,
+            family,
+            7.9 * fscale,
+            700,
+            if copied_flash {
+                Rgba::u8(110, 231, 183, 1.0)
+            } else {
+                Rgba::new(1.0, 1.0, 1.0, 0.92)
+            },
+            TextAlign::Center,
+            crisp,
+        );
+        self.widgets.push(HitItem {
+            rect: cp_r,
+            action: WidgetAction::CalCopySelectedDate,
+        });
+
+        let wd_short = wdays[sel_wd.min(6)];
+        let sol_line = format!("{wd_short} · {sd:02}/{sm:02}/{sy} ({rel_txt})");
+        r.draw_text(
+            &sol_line,
+            info_r.x + 6.0,
+            info_r.y + 2.0,
+            (cp_r.x - info_r.x - 8.0).max(40.0),
+            17.0,
+            family,
+            8.9 * fscale,
+            700,
+            Rgba::new(1.0, 1.0, 1.0, 0.98),
+            TextAlign::Left,
+            crisp,
+        );
+
+        let lun_line = match lang {
+            Lang::Vi => format!(
+                "ÂL {:02}/{:02}{} {cc_year} · Ng.{cc_day} · Th.{cc_month}",
+                sel_lun.day,
+                sel_lun.month,
+                if sel_lun.leap { "+" } else { "" }
+            ),
+            _ => format!(
+                "{}: {:02}/{:02}{} · {cc_year} · {cc_day}",
+                tr.cal_lunar_prefix,
+                sel_lun.day,
+                sel_lun.month,
+                if sel_lun.leap { "+" } else { "" }
+            ),
+        };
+        r.draw_text(
+            &lun_line,
+            info_r.x + 6.0,
+            info_r.y + 19.0,
+            info_r.w - 12.0,
+            16.0,
+            family,
+            7.9 * fscale,
+            600,
+            accent,
+            TextAlign::Left,
+            crisp,
+        );
+
+        if let Some(note) = note_line {
+            r.draw_text(
+                note,
+                info_r.x + 6.0,
+                info_r.y + 34.0,
+                info_r.w - 12.0,
+                14.0,
+                family,
+                7.8 * fscale,
+                700,
+                Rgba::u8(251, 191, 36, 0.96),
+                TextAlign::Left,
+                crisp,
+            );
+        }
+
+        // Right Column Middle: D-Day Quick Creator targeting the Selected Calendar Day (`[DD/MM] [Title...] [+]`)
+        let creator_y = info_r.y + info_r.h + 5.0;
         let add_b = RectF {
-            x: right_x + right_w - 24.0,
-            y: gy,
-            w: 24.0,
+            x: right_x + right_w - 23.0,
+            y: creator_y,
+            w: 23.0,
             h: 22.0,
         };
         let inp_r = RectF {
             x: right_x,
-            y: gy,
-            w: (right_w - 28.0).max(60.0),
+            y: creator_y,
+            w: (right_w - 27.0).max(60.0),
             h: 22.0,
         };
         let foc = self.focused_field == Some(FieldId::DDayInput);
-        r.fill_rounded_rect(inp_r.x, inp_r.y, inp_r.w, inp_r.h, rad.min(7.0), Rgba::new(0.0, 0.0, 0.0, if foc { 0.36 } else { 0.22 }));
-        r.draw_rounded_rect(inp_r.x, inp_r.y, inp_r.w, inp_r.h, rad.min(7.0), 1.0, if foc { accent.with_alpha(0.80) } else { Rgba::new(1.0, 1.0, 1.0, 0.14) });
+        r.fill_rounded_rect(
+            inp_r.x,
+            inp_r.y,
+            inp_r.w,
+            inp_r.h,
+            rad.min(7.0),
+            Rgba::new(0.0, 0.0, 0.0, if foc { 0.48 } else { 0.28 }),
+        );
+        r.draw_rounded_rect(
+            inp_r.x,
+            inp_r.y,
+            inp_r.w,
+            inp_r.h,
+            rad.min(7.0),
+            1.0,
+            if foc {
+                accent.with_alpha(0.85)
+            } else {
+                Rgba::new(1.0, 1.0, 1.0, 0.16)
+            },
+        );
+
+        let date_chip = format!("{sd:02}/{sm:02}");
+        let chip_w = 32.0;
+        r.fill_rounded_rect(
+            inp_r.x + 2.5,
+            inp_r.y + 2.5,
+            chip_w,
+            inp_r.h - 5.0,
+            4.5,
+            accent.with_alpha(0.24),
+        );
+        r.draw_text(
+            &date_chip,
+            inp_r.x + 2.5,
+            inp_r.y + 2.5,
+            chip_w,
+            inp_r.h - 5.0,
+            "Consolas",
+            7.8 * fscale,
+            700,
+            Rgba::new(1.0, 1.0, 1.0, 0.95),
+            TextAlign::Center,
+            false,
+        );
+
         let d_txt = if foc {
             format!("{}{}|", self.edit_buffer, self.ime_comp)
         } else if self.dday_draft.is_empty() {
-            tr.cal_dday_ph.to_string()
+            if let Some(hol) = holiday_opt {
+                format!("+ {hol}")
+            } else {
+                tr.cal_dday_ph.to_string()
+            }
         } else {
             self.dday_draft.clone()
         };
         r.draw_text(
             &d_txt,
-            inp_r.x + 6.0,
+            inp_r.x + chip_w + 7.0,
             inp_r.y,
-            inp_r.w - 10.0,
+            (inp_r.w - chip_w - 10.0).max(30.0),
             inp_r.h,
             family,
-            8.4 * fscale,
+            8.2 * fscale,
             500,
             if !foc && self.dday_draft.is_empty() {
-                Rgba::new(1.0, 1.0, 1.0, 0.42)
+                Rgba::new(1.0, 1.0, 1.0, 0.50)
             } else {
-                Rgba::new(1.0, 1.0, 1.0, 0.94)
+                Rgba::new(1.0, 1.0, 1.0, 0.96)
             },
             TextAlign::Left,
             crisp,
@@ -9615,21 +10512,84 @@ impl UiState {
         });
 
         let ahov = add_b.contains(self.mouse_x, self.mouse_y);
-        r.fill_rounded_rect(add_b.x, add_b.y, add_b.w, add_b.h, rad.min(7.0), accent.with_alpha(if ahov { 0.36 } else { 0.24 }));
-        r.draw_text("+", add_b.x, add_b.y, add_b.w, add_b.h, family, 11.5 * fscale, 700, Rgba::new(1.0, 1.0, 1.0, 0.96), TextAlign::Center, crisp);
-        self.widgets.push(HitItem { rect: add_b, action: WidgetAction::DDayAdd });
+        r.fill_rounded_rect(
+            add_b.x,
+            add_b.y,
+            add_b.w,
+            add_b.h,
+            rad.min(7.0),
+            accent.with_alpha(if ahov { 0.45 } else { 0.28 }),
+        );
+        r.draw_text(
+            "+",
+            add_b.x,
+            add_b.y,
+            add_b.w,
+            add_b.h,
+            family,
+            11.5 * fscale,
+            700,
+            Rgba::new(1.0, 1.0, 1.0, 0.98),
+            TextAlign::Center,
+            crisp,
+        );
+        self.widgets.push(HitItem {
+            rect: add_b,
+            action: WidgetAction::DDayAdd,
+        });
 
-        let list_y = gy + 26.0;
-        let today_jd = jd_from_date(td, tm, ty);
+        // Right Column Bottom: Interactive D-Day Countdown List (click row to jump to date on calendar!)
+        let list_y = creator_y + 25.0;
+        let max_rows = if note_line.is_some() { 3 } else { 4 };
         if self.config.dday_events.is_empty() {
-            r.fill_rounded_rect(right_x, list_y, right_w, 96.0, rad, Rgba::new(1.0, 1.0, 1.0, 0.05));
-            r.draw_text(tr.cal_dday_empty, right_x + 8.0, list_y + 34.0, right_w - 16.0, 28.0, family, 8.8 * fscale, 500, Rgba::new(1.0, 1.0, 1.0, 0.48), TextAlign::Center, crisp);
+            let empty_h = (168.0 - (list_y - y)).max(44.0);
+            r.fill_rounded_rect(
+                right_x,
+                list_y,
+                right_w,
+                empty_h,
+                rad,
+                Rgba::new(1.0, 1.0, 1.0, 0.05),
+            );
+            r.draw_text(
+                tr.cal_dday_empty,
+                right_x + 6.0,
+                list_y + (empty_h - 24.0) * 0.5,
+                right_w - 12.0,
+                24.0,
+                family,
+                8.3 * fscale,
+                500,
+                Rgba::new(1.0, 1.0, 1.0, 0.54),
+                TextAlign::Center,
+                crisp,
+            );
         } else {
-            for (idx, ev) in self.config.dday_events.iter().take(4).enumerate() {
-                let ry = list_y + idx as f32 * 26.0;
-                let er = RectF { x: right_x, y: ry, w: right_w, h: 23.0 };
-                r.fill_rounded_rect(er.x, er.y, er.w, er.h, rad.min(7.0), Rgba::new(1.0, 1.0, 1.0, 0.07));
-                let diff = jd_from_date(ev.day, ev.month, ev.year) - today_jd;
+            for (idx, ev) in self.config.dday_events.iter().take(max_rows).enumerate() {
+                let ry = list_y + idx as f32 * 24.5;
+                let er = RectF {
+                    x: right_x,
+                    y: ry,
+                    w: right_w,
+                    h: 22.5,
+                };
+                let is_ev_sel =
+                    ev.day == sd && ev.month == sm && (ev.year == 0 || ev.year == sy);
+                let ehov = er.contains(self.mouse_x, self.mouse_y);
+                r.fill_rounded_rect(
+                    er.x,
+                    er.y,
+                    er.w,
+                    er.h,
+                    rad.min(6.5),
+                    if is_ev_sel {
+                        accent.with_alpha(0.20)
+                    } else {
+                        Rgba::new(1.0, 1.0, 1.0, if ehov { 0.13 } else { 0.07 })
+                    },
+                );
+                let ev_y = if ev.year > 0 { ev.year } else { ty };
+                let diff = jd_from_date(ev.day, ev.month, ev_y) - today_jd;
                 let badge = if diff == 0 {
                     "D-Day".to_string()
                 } else if diff > 0 {
@@ -9637,19 +10597,72 @@ impl UiState {
                 } else {
                     format!("D+{}", -diff)
                 };
-                let del_r = RectF { x: er.x + er.w - 19.0, y: er.y + 2.0, w: 17.0, h: 19.0 };
-                draw_close_icon(r, del_r.x + 8.5, del_r.y + 9.5, Rgba::new(1.0, 1.0, 1.0, 0.50));
-                self.widgets.push(HitItem { rect: del_r, action: WidgetAction::DDayRemove(idx) });
+                let del_r = RectF {
+                    x: er.x + er.w - 19.0,
+                    y: er.y + 1.5,
+                    w: 17.0,
+                    h: 19.0,
+                };
+                let jump_r = RectF {
+                    x: er.x,
+                    y: er.y,
+                    w: (er.w - 20.0).max(40.0),
+                    h: er.h,
+                };
+                self.widgets.push(HitItem {
+                    rect: jump_r,
+                    action: WidgetAction::CalJumpToEvent(idx),
+                });
+                draw_close_icon(
+                    r,
+                    del_r.x + 8.5,
+                    del_r.y + 9.5,
+                    Rgba::new(1.0, 1.0, 1.0, if del_r.contains(self.mouse_x, self.mouse_y) { 0.90 } else { 0.52 }),
+                );
+                self.widgets.push(HitItem {
+                    rect: del_r,
+                    action: WidgetAction::DDayRemove(idx),
+                });
 
-                let bw = (r.measure_text_width(&badge, family, 8.2 * fscale, 700) + 10.0).max(34.0);
-                let br = RectF { x: del_r.x - bw - 2.0, y: er.y + 3.0, w: bw, h: 17.0 };
-                r.fill_rounded_rect(br.x, br.y, br.w, br.h, 5.5, accent.with_alpha(0.22));
-                r.draw_text(&badge, br.x, br.y, br.w, br.h, family, 8.2 * fscale, 700, accent, TextAlign::Center, crisp);
+                let bw = (r.measure_text_width(&badge, family, 8.0 * fscale, 700) + 10.0).max(33.0);
+                let br = RectF {
+                    x: del_r.x - bw - 2.0,
+                    y: er.y + 3.0,
+                    w: bw,
+                    h: 16.5,
+                };
+                r.fill_rounded_rect(br.x, br.y, br.w, br.h, 5.0, accent.with_alpha(0.24));
+                r.draw_text(
+                    &badge,
+                    br.x,
+                    br.y,
+                    br.w,
+                    br.h,
+                    family,
+                    8.0 * fscale,
+                    700,
+                    accent,
+                    TextAlign::Center,
+                    crisp,
+                );
 
                 let ev_lbl = format!("{:02}/{:02} {}", ev.day, ev.month, ev.title);
-                r.draw_text(&ev_lbl, er.x + 6.0, er.y, (br.x - er.x - 8.0).max(30.0), er.h, family, 8.8 * fscale, 600, Rgba::new(1.0, 1.0, 1.0, 0.92), TextAlign::Left, crisp);
+                r.draw_text(
+                    &ev_lbl,
+                    er.x + 6.0,
+                    er.y,
+                    (br.x - er.x - 8.0).max(28.0),
+                    er.h,
+                    family,
+                    8.5 * fscale,
+                    600,
+                    Rgba::new(1.0, 1.0, 1.0, 0.94),
+                    TextAlign::Left,
+                    crisp,
+                );
             }
         }
+        r.set_light_adapt(prev_la);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -11344,6 +12357,13 @@ impl UiState {
                 );
                 y += 22.0;
 
+                let hk_matrix_lbl = format!(
+                    "{} Cmd",
+                    crate::services::power_suite::format_hotkey_label(
+                        self.config.quick_cmd_mods,
+                        self.config.quick_cmd_vk,
+                    )
+                );
                 let top_toggles: [(&str, bool, u8); 10] = [
                     ("Caffeine", self.config.show_btn_caffeine, 0),
                     ("AirClip · LAN", self.config.show_btn_airclip, 1),
@@ -11351,7 +12371,7 @@ impl UiState {
                     ("QR Scanner", self.config.show_btn_qr_scan, 7),
                     ("Color Picker", self.config.show_btn_color_picker, 6),
                     (tr.tab_calendar, self.config.show_btn_calendar, 8),
-                    ("Alt+Space Cmd", self.config.show_btn_quick_cmd, 9),
+                    (&hk_matrix_lbl, self.config.show_btn_quick_cmd, 9),
                     ("Drawer (Apps)", self.config.show_btn_drawer, 2),
                     ("PC Boost", self.config.show_btn_boost, 3),
                     ("Audio Mixer", self.config.show_btn_audio, 4),
@@ -11937,6 +12957,19 @@ impl UiState {
                 );
 
                 let qcmd_hk_on = self.config.enable_quick_cmd_hotkey;
+                let cur_hk_lbl = crate::services::power_suite::format_hotkey_label(
+                    self.config.quick_cmd_mods,
+                    self.config.quick_cmd_vk,
+                );
+                let hk_status = if !qcmd_hk_on {
+                    tr.hotkey_status_off
+                } else if self.quick_hotkey_ok {
+                    tr.hotkey_status_ok
+                } else {
+                    tr.hotkey_status_conflict
+                };
+                let hk_title_dyn =
+                    format!("{}  [{} · {}]", tr.hotkey_qcmd_title, cur_hk_lbl, hk_status);
                 y = self.draw_toggle_row(
                     r,
                     inner_x,
@@ -11944,7 +12977,7 @@ impl UiState {
                     row_w,
                     view_y,
                     view_h,
-                    tr.hotkey_qcmd_title,
+                    &hk_title_dyn,
                     tr.hotkey_qcmd_sub,
                     qcmd_hk_on,
                     WidgetAction::ToggleQuickCmdHotkey,
@@ -11954,6 +12987,60 @@ impl UiState {
                     base_w,
                     crisp,
                 );
+                if qcmd_hk_on {
+                    use crate::services::power_suite::{MOD_ALT_FLAG, MOD_CTRL_FLAG, VK_SPACE_KEY};
+                    let cur_pair = (self.config.quick_cmd_mods & 0x0F, self.config.quick_cmd_vk);
+                    let is_preset = matches!(
+                        cur_pair,
+                        (MOD_ALT_FLAG, VK_SPACE_KEY)
+                            | (MOD_ALT_FLAG, 0x51)
+                            | (MOD_CTRL_FLAG, VK_SPACE_KEY)
+                    );
+                    let rec_lbl = if self.recording_hotkey {
+                        tr.hotkey_recording.to_string()
+                    } else if !is_preset {
+                        format!("{} ({})", cur_hk_lbl, tr.hotkey_record_btn)
+                    } else {
+                        tr.hotkey_record_btn.to_string()
+                    };
+                    y = self.draw_pills_row(
+                        r,
+                        inner_x,
+                        y,
+                        row_w,
+                        view_y,
+                        view_h,
+                        tr.hotkey_bind_title,
+                        tr.hotkey_bind_sub,
+                        &[
+                            (
+                                "Alt+Space",
+                                !self.recording_hotkey && cur_pair == (MOD_ALT_FLAG, VK_SPACE_KEY),
+                                WidgetAction::SetQuickHotkeyPreset(MOD_ALT_FLAG, VK_SPACE_KEY),
+                            ),
+                            (
+                                "Alt+Q",
+                                !self.recording_hotkey && cur_pair == (MOD_ALT_FLAG, 0x51),
+                                WidgetAction::SetQuickHotkeyPreset(MOD_ALT_FLAG, 0x51),
+                            ),
+                            (
+                                "Ctrl+Space",
+                                !self.recording_hotkey && cur_pair == (MOD_CTRL_FLAG, VK_SPACE_KEY),
+                                WidgetAction::SetQuickHotkeyPreset(MOD_CTRL_FLAG, VK_SPACE_KEY),
+                            ),
+                            (
+                                &rec_lbl,
+                                self.recording_hotkey || !is_preset,
+                                WidgetAction::StartRecordQuickHotkey,
+                            ),
+                        ],
+                        accent,
+                        family,
+                        fscale,
+                        base_w,
+                        crisp,
+                    );
+                }
 
                 let air_disc_on = self.config.airclip_discoverable;
                 y = self.draw_toggle_row(
