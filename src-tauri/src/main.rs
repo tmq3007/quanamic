@@ -44,7 +44,7 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::Ole::OleInitialize;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemInformation::GetLocalTime;
-use windows::Win32::System::Threading::INFINITE;
+use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId, INFINITE};
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::HiDpi::{
@@ -64,7 +64,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos,
-    GetSystemMetrics, GetWindowLongW, GetWindowRect,
+    GetForegroundWindow, GetSystemMetrics, GetWindowLongW, GetWindowRect,
+    GetWindowThreadProcessId,
     KillTimer, LoadCursorW, LoadIconW, MsgWaitForMultipleObjectsEx, PeekMessageW, PostMessageW,
     PostQuitMessage, RegisterClassExW, SetForegroundWindow, SetTimer, SetWindowDisplayAffinity,
     SetWindowLongW, SetWindowPos, ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW,
@@ -597,9 +598,21 @@ fn read_ime_string(himc: HIMC, index: IME_COMPOSITION_STRING) -> String {
 fn set_window_focusable(hwnd: HWND, focusable: bool) {
     unsafe {
         if focusable {
+            let fg = GetForegroundWindow();
+            let my_tid = GetCurrentThreadId();
+            let fg_tid = if !fg.0.is_null() {
+                GetWindowThreadProcessId(fg, None)
+            } else {
+                0
+            };
+            let attached = fg_tid != 0 && fg_tid != my_tid
+                && AttachThreadInput(fg_tid, my_tid, true).as_bool();
             let _ = SetForegroundWindow(hwnd);
             let _ = SetActiveWindow(hwnd);
             let _ = SetFocus(hwnd);
+            if attached {
+                let _ = AttachThreadInput(fg_tid, my_tid, false);
+            }
         } else {
             let himc = ImmGetContext(hwnd);
             if !himc.is_invalid() {
@@ -1364,8 +1377,38 @@ fn apply_effects(ctx: &mut AppContext, effects: Vec<UiEffect>) {
                     let _ = ctx.borderless_ctrl.start(ctx.hwnd, WM_APP_BORDERLESS, true);
                     let _ = config::save_config(&ctx.ui.config);
                 }
+                ctx.ui.borderless_status = Some((format!("Connecting to {host}..."), 0));
+                ctx.ui.dirty = true;
                 ctx.borderless_ctrl
                     .connect_to_peer(&host, ctx.hwnd, WM_APP_BORDERLESS);
+            }
+            UiEffect::BorderlessPasteKey => {
+                if let Some(raw) = tools::read_clipboard_text() {
+                    let clean: String = raw
+                        .trim()
+                        .chars()
+                        .filter(|c| !c.is_control() && !c.is_whitespace())
+                        .take(32)
+                        .collect::<String>()
+                        .to_ascii_uppercase();
+                    if !clean.is_empty() {
+                        ctx.ui.config.borderless_security_key = clean.clone();
+                        if ctx.ui.focused_field == Some(ui::FieldId::BorderlessKey) {
+                            ctx.ui.edit_buffer = clean.clone();
+                        }
+                        ctx.borderless_ctrl.configure(
+                            &ctx.ui.config.airclip_device_id,
+                            &ctx.ui.config.airclip_device_name,
+                            &ctx.ui.config.borderless_security_key,
+                            ctx.ui.config.borderless_remote_edge,
+                            ctx.ui.config.borderless_wrap_mouse,
+                        );
+                        let _ = config::save_config(&ctx.ui.config);
+                        ctx.ui.borderless_status =
+                            Some((format!("Key updated: {clean}"), 1));
+                        ctx.ui.dirty = true;
+                    }
+                }
             }
             UiEffect::BorderlessSwitchRemote => {
                 ctx.borderless_ctrl.switch_to_remote_now();
@@ -1456,12 +1499,18 @@ unsafe extern "system" fn wnd_proc(
         WM_MOUSEACTIVATE_MSG => {
             let mut want_activate = false;
             with_ctx(|ctx| {
+                let mut rc = RECT::default();
+                if GetWindowRect(ctx.hwnd, &mut rc).is_ok() {
+                    ctx.win_rect = rc;
+                }
                 let mut pt = POINT::default();
                 if GetCursorPos(&mut pt).is_ok() {
                     let scale = (ctx.dpi as f64 / 96.0).max(1.0);
                     let lx = ((pt.x - ctx.win_rect.left) as f64 / scale) as f32;
                     let ly = ((pt.y - ctx.win_rect.top) as f64 / scale) as f32;
-                    want_activate = ctx.ui.is_focus_field_at(lx, ly);
+                    want_activate = ctx.ui.is_focus_field_at(lx, ly)
+                        || ctx.ui.focused_field.is_some()
+                        || ctx.ui.show_studio();
                 }
             });
             LRESULT(if want_activate {
@@ -1597,10 +1646,40 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_CHAR => {
             if let Some(ch) = char::from_u32(wparam.0 as u32) {
-                with_ctx(|ctx| {
-                    let eff = ctx.ui.on_char(ch);
-                    apply_effects(ctx, eff);
-                });
+                if ch == '\x16' {
+                    // Ctrl+V: Paste from Windows Clipboard into focused Quanamic input field!
+                    if let Some(clip) = tools::read_clipboard_text() {
+                        with_ctx(|ctx| {
+                            ctx.ui.on_paste_text(&clip);
+                            if ctx.ui.focused_field == Some(ui::FieldId::BorderlessKey) {
+                                ctx.borderless_ctrl.configure(
+                                    &ctx.ui.config.airclip_device_id,
+                                    &ctx.ui.config.airclip_device_name,
+                                    &ctx.ui.config.borderless_security_key,
+                                    ctx.ui.config.borderless_remote_edge,
+                                    ctx.ui.config.borderless_wrap_mouse,
+                                );
+                                let _ = config::save_config(&ctx.ui.config);
+                            }
+                        });
+                    }
+                } else if ch == '\x03' {
+                    // Ctrl+C: Copy current focused field buffer to Windows Clipboard
+                    let mut to_copy = None;
+                    with_ctx(|ctx| {
+                        to_copy = ctx.ui.current_focused_field_text();
+                    });
+                    if let Some(txt) = to_copy {
+                        if !txt.is_empty() {
+                            let _ = tools::write_clipboard_text(hwnd, &txt);
+                        }
+                    }
+                } else {
+                    with_ctx(|ctx| {
+                        let eff = ctx.ui.on_char(ch);
+                        apply_effects(ctx, eff);
+                    });
+                }
             }
             LRESULT(0)
         }
@@ -1818,32 +1897,44 @@ unsafe extern "system" fn wnd_proc(
                             peer_name,
                             peer_ip,
                         } => {
+                            ctx.ui.borderless_status =
+                                Some((format!("Connected: {peer_name} ({peer_ip})"), 1));
                             ctx.ui.push_device_banner(
                                 "Borderless",
                                 &format!("Connected: {peer_name}"),
                                 &peer_ip,
                                 "#38bdf8",
                             );
+                            ctx.ui.dirty = true;
                             sounds::play_system_sound(SystemSound::Connect);
                         }
                         BorderlessEvent::PeerDisconnected { peer_name, reason } => {
                             ctx.ui.borderless_active_remote = None;
+                            ctx.ui.borderless_status =
+                                Some((format!("{peer_name}: {reason}"), 0));
                             ctx.ui.push_device_banner(
                                 "Borderless",
                                 &peer_name,
                                 &reason,
                                 "#94a3b8",
                             );
+                            ctx.ui.dirty = true;
                         }
                         BorderlessEvent::ControlChanged { remote_peer_name } => {
                             ctx.ui.borderless_active_remote = remote_peer_name.clone();
                             if let Some(ref name) = remote_peer_name {
+                                ctx.ui.borderless_status = Some((
+                                    format!("Controlling {name} (Ctrl+Alt+Home to return)"),
+                                    1,
+                                ));
                                 ctx.ui.push_device_banner(
                                     "Borderless",
                                     &format!("-> {name}"),
                                     "Ctrl+Alt+Home to return",
                                     "#34d399",
                                 );
+                            } else {
+                                ctx.ui.borderless_status = None;
                             }
                             ctx.ui.dirty = true;
                         }
@@ -1860,12 +1951,14 @@ unsafe extern "system" fn wnd_proc(
                             );
                         }
                         BorderlessEvent::Error { message } => {
+                            ctx.ui.borderless_status = Some((message.clone(), 2));
                             ctx.ui.push_device_banner(
                                 "Borderless",
                                 "KVM",
                                 &message,
                                 "#f87171",
                             );
+                            ctx.ui.dirty = true;
                         }
                     }
                 }

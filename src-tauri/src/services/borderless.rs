@@ -353,6 +353,7 @@ pub struct SessionCipher {
 
 impl SessionCipher {
     pub fn derive(security_key: &str, client_nonce: &[u8; 16], server_nonce: &[u8; 16]) -> Self {
+        let norm_key = security_key.trim().to_ascii_uppercase();
         let mut seed_enc = Vec::with_capacity(3 + 32);
         seed_enc.extend_from_slice(b"enc");
         seed_enc.extend_from_slice(client_nonce);
@@ -363,7 +364,7 @@ impl SessionCipher {
         seed_mac.extend_from_slice(client_nonce);
         seed_mac.extend_from_slice(server_nonce);
 
-        let key_bytes = security_key.trim().as_bytes();
+        let key_bytes = norm_key.as_bytes();
         Self {
             enc_key: hmac_sha256(key_bytes, &seed_enc),
             mac_key: hmac_sha256(key_bytes, &seed_mac),
@@ -499,11 +500,12 @@ struct HandshakeHello {
 }
 
 fn compute_auth_proof(key: &str, label: &[u8], n1: &[u8; 16], n2: &[u8; 16]) -> [u8; 32] {
+    let norm_key = key.trim().to_ascii_uppercase();
     let mut m = Vec::with_capacity(label.len() + 32);
     m.extend_from_slice(label);
     m.extend_from_slice(n1);
     m.extend_from_slice(n2);
-    hmac_sha256(key.trim().as_bytes(), &m)
+    hmac_sha256(norm_key.as_bytes(), &m)
 }
 
 fn write_len_prefixed(stream: &mut TcpStream, data: &[u8]) -> std::io::Result<()> {
@@ -1223,9 +1225,9 @@ impl BorderlessController {
             }
         }
         if let Ok(mut g) = self.shared.security_key.lock() {
-            let clean = security_key.trim();
+            let clean = security_key.trim().to_ascii_uppercase();
             if !clean.is_empty() {
-                *g = clean.to_string();
+                *g = clean;
             }
         }
         let rt = hook_rt();
@@ -1330,6 +1332,7 @@ impl BorderlessController {
                                     run_session_loop(
                                         stream,
                                         peer_ip,
+                                        BORDERLESS_TCP_PORT,
                                         true,
                                         st_s,
                                         HWND(hwnd_raw as *mut _),
@@ -1577,6 +1580,7 @@ impl BorderlessController {
                         run_session_loop(
                             stream,
                             ip,
+                            port,
                             false,
                             st,
                             HWND(hwnd_raw as *mut _),
@@ -1587,7 +1591,7 @@ impl BorderlessController {
                         push_borderless_event(
                             &st.events,
                             BorderlessEvent::Error {
-                                message: format!("Connect {ip}:{port} failed: {e}"),
+                                message: format!("TCP {ip}:{port} blocked/timeout ({e})"),
                             },
                             HWND(hwnd_raw as *mut _),
                             wm_notify,
@@ -1635,6 +1639,7 @@ impl Drop for BorderlessController {
 fn run_session_loop(
     mut stream: TcpStream,
     peer_ip: String,
+    peer_port: u16,
     as_server: bool,
     st: BorderlessShared,
     hwnd: HWND,
@@ -1692,7 +1697,7 @@ fn run_session_loop(
             device_id: peer_id.clone(),
             name: peer_name.clone(),
             ip: peer_ip.clone(),
-            port: BORDERLESS_TCP_PORT,
+            port: peer_port,
             connected: true,
             manual: !as_server,
             last_seen_ms: now_ms(),

@@ -186,6 +186,7 @@ pub enum WidgetAction {
     ToggleAirClipAutoSync,
     BorderlessToggle,
     BorderlessNewKey,
+    BorderlessPasteKey,
     BorderlessSetEdge(u8),
     BorderlessToggleWrap,
     BorderlessToggleClip,
@@ -349,6 +350,7 @@ pub enum UiEffect {
     BorderlessSyncConfig,
     BorderlessScanPeers,
     BorderlessConnect(String),
+    BorderlessPasteKey,
     BorderlessSwitchRemote,
     BorderlessReturnLocal,
 }
@@ -510,6 +512,7 @@ pub struct UiState {
     pub borderless_peers: Vec<BorderlessPeer>,
     pub borderless_active_remote: Option<String>,
     pub borderless_host_draft: String,
+    pub borderless_status: Option<(String, u8)>, // (message, 0=info, 1=ok, 2=error)
     pub dev_ports: Vec<ListeningPort>,
     pub ocr_stage: u8, // 0=idle, 1=selecting/scanning
     pub ocr_cur_size: (i32, i32),
@@ -670,6 +673,7 @@ impl UiState {
             borderless_peers: Vec::new(),
             borderless_active_remote: None,
             borderless_host_draft: String::new(),
+            borderless_status: None,
             dev_ports: Vec::new(),
             ocr_stage: 0,
             ocr_cur_size: (0, 0),
@@ -2197,6 +2201,9 @@ impl UiState {
                     effects.push(UiEffect::BorderlessSyncConfig);
                     effects.push(UiEffect::SaveConfig);
                 }
+                WidgetAction::BorderlessPasteKey => {
+                    effects.push(UiEffect::BorderlessPasteKey);
+                }
                 WidgetAction::BorderlessSetEdge(edge) => {
                     self.config.borderless_remote_edge = edge.min(3);
                     effects.push(UiEffect::BorderlessSyncConfig);
@@ -2849,6 +2856,14 @@ impl UiState {
             self.dirty = true;
             return effects;
         }
+        if ch == '\x01' {
+            // Ctrl+A: clear edit buffer so user can immediately type/paste replacement
+            self.edit_buffer.clear();
+            self.ime_comp.clear();
+            self.sync_live_field_draft(field);
+            self.dirty = true;
+            return effects;
+        }
         if ch == '\x08' {
             self.edit_buffer.pop();
             self.sync_live_field_draft(field);
@@ -2884,6 +2899,80 @@ impl UiState {
             self.dirty = true;
         }
         effects
+    }
+
+    pub fn current_focused_field_text(&self) -> Option<String> {
+        self.focused_field
+            .map(|_| format!("{}{}", self.edit_buffer, self.ime_comp))
+    }
+
+    pub fn on_paste_text(&mut self, raw: &str) {
+        let Some(field) = self.focused_field else {
+            return;
+        };
+        let cleaned: String = raw
+            .trim()
+            .chars()
+            .filter(|c| !c.is_control())
+            .collect();
+        if cleaned.is_empty() {
+            return;
+        }
+        let max_len = match field {
+            FieldId::AnimSpeed | FieldId::LyricsTransSpeed | FieldId::GlassBorderWidth | FieldId::LyricsOffset => 6,
+            FieldId::QuickAppName => 28,
+            FieldId::QuickAppTarget => 200,
+            FieldId::FontSearch => 36,
+            FieldId::StickyNoteInput => 72,
+            FieldId::QuickCommandInput => 120,
+            FieldId::DDayInput => 48,
+            FieldId::CustomQrInput => 180,
+            FieldId::AirClipManualHost => 120,
+            FieldId::BorderlessKey => 32,
+            FieldId::BorderlessHost => 48,
+            _ => 5,
+        };
+        // For pre-filled single-value fields like Security Key / IP / URL, Ctrl+V replaces cleanly!
+        if matches!(
+            field,
+            FieldId::BorderlessKey | FieldId::BorderlessHost | FieldId::AirClipManualHost
+        ) {
+            self.edit_buffer.clear();
+            self.ime_comp.clear();
+        }
+        for ch in cleaned.chars() {
+            if self.edit_buffer.chars().count() >= max_len {
+                break;
+            }
+            let ok = match field {
+                FieldId::AnimSpeed | FieldId::LyricsTransSpeed | FieldId::GlassBorderWidth => {
+                    ch.is_ascii_digit() || ch == '.'
+                }
+                FieldId::LyricsOffset => {
+                    ch.is_ascii_digit() || ch == '.' || ch == '-' || ch == '+'
+                }
+                FieldId::BorderlessKey => !ch.is_whitespace(),
+                FieldId::QuickAppName
+                | FieldId::QuickAppTarget
+                | FieldId::FontSearch
+                | FieldId::StickyNoteInput
+                | FieldId::QuickCommandInput
+                | FieldId::DDayInput
+                | FieldId::CustomQrInput
+                | FieldId::AirClipManualHost
+                | FieldId::BorderlessHost => true,
+                _ => ch.is_ascii_digit(),
+            };
+            if ok {
+                self.edit_buffer.push(if field == FieldId::BorderlessKey {
+                    ch.to_ascii_uppercase()
+                } else {
+                    ch
+                });
+            }
+        }
+        self.sync_live_field_draft(field);
+        self.dirty = true;
     }
 
     fn sync_live_field_draft(&mut self, field: FieldId) {
@@ -11560,103 +11649,6 @@ impl UiState {
                     accent,
                     family,
                     fscale,
-                    base_w,
-                    crisp,
-                );
-
-                if !inst {
-                    let ac = self.config.auto_collapse_ms as f32;
-                    y = self.draw_slider_num_row(
-                        r,
-                        inner_x,
-                        y,
-                        row_w,
-                        view_y,
-                        view_h,
-                        tr.auto_collapse_title,
-                        if self.config.auto_collapse_ms == 0 {
-                            tr.auto_collapse_manual
-                        } else {
-                            tr.auto_collapse_sub
-                        },
-                        SliderId::AutoCollapse,
-                        ac,
-                        0.0,
-                        6000.0,
-                        FieldId::AutoCollapse,
-                        "ms",
-                        accent,
-                        family,
-                        fscale,
-                        base_w,
-                        crisp,
-                    );
-                }
-
-                let sc_pct = (self.config.scale * 100.0).round();
-                let sc_sub = i18n::island_scale_sub(lang, sc_pct);
-                y = self.draw_slider_num_row(
-                    r,
-                    inner_x,
-                    y,
-                    row_w,
-                    view_y,
-                    view_h,
-                    tr.scale_title,
-                    &sc_sub,
-                    SliderId::IslandScale,
-                    sc_pct,
-                    85.0,
-                    125.0,
-                    FieldId::IslandScale,
-                    "%",
-                    accent,
-                    family,
-                    fscale,
-                    base_w,
-                    crisp,
-                );
-
-                // Live Synced Lyrics + optional Idle Pill toggle
-                let lyrics_on = self.config.show_lyrics;
-                let lyrics_idle = self.config.show_lyrics_in_idle;
-                let lyrics_icon = self.config.lyrics_show_icon;
-                y = self.draw_pills_row(
-                    r,
-                    inner_x,
-                    y,
-                    row_w,
-                    view_y,
-                    view_h,
-                    tr.lyrics_title,
-                    tr.lyrics_sub,
-                    &[
-                        (
-                            if lyrics_on { tr.clock_shown } else { tr.clock_hidden },
-                            lyrics_on,
-                            WidgetAction::ToggleLyrics,
-                        ),
-                    ],
-                    accent,
-                    family,
-                    fscale,
-                    base_w,
-                    crisp,
-                );
-
-                if lyrics_on {
-                    y = self.draw_pills_row(
-                        r,
-                        inner_x,
-                        y,
-                        row_w,
-                        view_y,
-                        view_h,
-                        tr.lyrics_idle_title,
-                        tr.lyrics_idle_sub,
-                        &[
-                            (tr.lyrics_icon, lyrics_icon, WidgetAction::ToggleLyricsIcon),
-                            (
                                 if lyrics_idle { tr.clock_shown } else { tr.clock_hidden },
                                 lyrics_idle,
                                 WidgetAction::ToggleLyricsInIdle,
@@ -12283,6 +12275,44 @@ impl UiState {
             crisp,
         );
 
+        // Live Connection Status / Error Banner right inside Borderless tab!
+        if let Some((ref st_msg, level)) = self.borderless_status {
+            let (bg, bd, fg) = match level {
+                1 => (
+                    Rgba::u8(52, 211, 153, 0.18),
+                    Rgba::u8(52, 211, 153, 0.50),
+                    Rgba::u8(167, 243, 208, 0.98),
+                ),
+                2 => (
+                    Rgba::u8(248, 113, 113, 0.20),
+                    Rgba::u8(248, 113, 113, 0.56),
+                    Rgba::u8(254, 202, 202, 0.98),
+                ),
+                _ => (
+                    Rgba::u8(251, 191, 36, 0.16),
+                    Rgba::u8(251, 191, 36, 0.45),
+                    Rgba::u8(254, 240, 138, 0.98),
+                ),
+            };
+            let sr = RectF { x, y: *y, w, h: 26.0 };
+            r.fill_rounded_rect(sr.x, sr.y, sr.w, sr.h, rad, bg);
+            r.draw_rounded_rect(sr.x, sr.y, sr.w, sr.h, rad, 1.0, bd);
+            r.draw_text(
+                st_msg,
+                sr.x + 10.0,
+                sr.y,
+                sr.w - 20.0,
+                sr.h,
+                family,
+                9.2 * fscale,
+                700,
+                fg,
+                TextAlign::Left,
+                crisp,
+            );
+            *y += 32.0;
+        }
+
         // Emergency Escape Banner (Always visible for safety!)
         let esc_r = RectF { x, y: *y, w, h: 26.0 };
         r.fill_rounded_rect(esc_r.x, esc_r.y, esc_r.w, esc_r.h, rad, Rgba::u8(56, 189, 248, 0.14));
@@ -12320,12 +12350,13 @@ impl UiState {
             crisp,
         );
 
-        let new_w = (r.measure_text_width(tr.bl_key_new, family, 9.0 * fscale, 700) + 14.0).max(58.0);
-        let copy_w = (r.measure_text_width(tr.bl_key_copy, family, 9.0 * fscale, 700) + 14.0).max(48.0);
+        let new_w = (r.measure_text_width(tr.bl_key_new, family, 8.8 * fscale, 700) + 12.0).max(54.0);
+        let paste_w = (r.measure_text_width(tr.bl_key_paste, family, 8.8 * fscale, 700) + 12.0).max(40.0);
+        let copy_w = (r.measure_text_width(tr.bl_key_copy, family, 8.8 * fscale, 700) + 12.0).max(42.0);
         let key_inp = RectF {
             x: key_card.x + 10.0,
             y: key_card.y + 28.0,
-            w: (key_card.w - new_w - copy_w - 30.0).max(110.0),
+            w: (key_card.w - new_w - paste_w - copy_w - 32.0).max(96.0),
             h: 26.0,
         };
         let key_foc = self.focused_field == Some(FieldId::BorderlessKey);
@@ -12410,8 +12441,35 @@ impl UiState {
             });
         }
 
+        let paste_r = RectF {
+            x: copy_r.x + copy_r.w + 4.0,
+            y: key_inp.y,
+            w: paste_w,
+            h: 26.0,
+        };
+        r.fill_rounded_rect(paste_r.x, paste_r.y, paste_r.w, paste_r.h, 7.0, Rgba::u8(56, 189, 248, 0.24));
+        r.draw_text(
+            tr.bl_key_paste,
+            paste_r.x,
+            paste_r.y,
+            paste_r.w,
+            paste_r.h,
+            family,
+            8.8 * fscale,
+            700,
+            Rgba::u8(186, 230, 253, 0.98),
+            TextAlign::Center,
+            crisp,
+        );
+        if hit_vis(paste_r) {
+            self.widgets.push(HitItem {
+                rect: paste_r,
+                action: WidgetAction::BorderlessPasteKey,
+            });
+        }
+
         let new_r = RectF {
-            x: copy_r.x + copy_r.w + 5.0,
+            x: paste_r.x + paste_r.w + 4.0,
             y: key_inp.y,
             w: new_w,
             h: 26.0,
