@@ -63,21 +63,21 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_CAPITAL, VK_ESCAPE, VK_LBUTTON,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos,
-    GetForegroundWindow, GetSystemMetrics, GetWindowLongW, GetWindowRect,
-    GetWindowThreadProcessId,
-    KillTimer, LoadCursorW, LoadIconW, MsgWaitForMultipleObjectsEx, PeekMessageW, PostMessageW,
-    PostQuitMessage, RegisterClassExW, SetForegroundWindow, SetTimer, SetWindowDisplayAffinity,
-    SetWindowLongW, SetWindowPos, ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW,
-    EVENT_SYSTEM_FOREGROUND, GWL_EXSTYLE, HWND_TOPMOST, IDC_ARROW, MSG, MWMO_INPUTAVAILABLE,
-    PBT_APMPOWERSTATUSCHANGE, PM_REMOVE, QS_ALLINPUT, SM_CXSCREEN, SWP_FRAMECHANGED,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE,
-    WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP,
-    WM_CAPTURECHANGED, WM_CHAR, WM_COMMAND, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_INPUT,
+    BringWindowToTop, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
+    GetCursorPos, GetForegroundWindow, GetSystemMetrics, GetWindowLongW, GetWindowRect,
+    GetWindowThreadProcessId, IsWindow, KillTimer, LoadCursorW, LoadIconW,
+    MsgWaitForMultipleObjectsEx, PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassExW,
+    SetForegroundWindow, SetTimer, SetWindowDisplayAffinity, SetWindowLongW, SetWindowPos,
+    ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW, EVENT_SYSTEM_FOREGROUND, GWL_EXSTYLE,
+    HWND_TOPMOST, IDC_ARROW, MSG, MWMO_INPUTAVAILABLE, PBT_APMPOWERSTATUSCHANGE, PM_REMOVE,
+    QS_ALLINPUT, SM_CXSCREEN, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
+    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED,
+    WM_CHAR, WM_COMMAND, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_INPUT, WM_KEYDOWN,
     WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_POWERBROADCAST,
-    WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW, WS_EX_ACCEPTFILES, WS_EX_APPWINDOW, WS_EX_LAYERED,
-    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_EX_TRANSPARENT, WS_POPUP,
+    WM_RBUTTONUP, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WNDCLASSEXW,
+    WS_EX_ACCEPTFILES, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOREDIRECTIONBITMAP,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 const WM_APP_MEDIA: u32 = WM_APP + 1;
@@ -166,6 +166,8 @@ struct AppContext {
     last_caps_lock: bool,
     picker_wait_release: bool,
     picker_hold_start: Option<Instant>,
+    prev_fg_hwnd: Option<HWND>,
+    suppress_next_char: bool,
     _tray: TrayIcon,
     visible: bool,
     hidden_by_fullscreen: bool,
@@ -595,32 +597,77 @@ fn read_ime_string(himc: HIMC, index: IME_COMPOSITION_STRING) -> String {
     }
 }
 
-fn set_window_focusable(hwnd: HWND, focusable: bool) {
+/// Reliably focuses Quanamic across Windows 10/11 foreground-lock rules by temporarily attaching
+/// to the active foreground window's input queue.
+fn force_activate_window(hwnd: HWND) -> Option<HWND> {
+    unsafe {
+        let fg = GetForegroundWindow();
+        let saved = if !fg.0.is_null() && fg != hwnd && IsWindow(fg).as_bool() {
+            Some(fg)
+        } else {
+            None
+        };
+        let cur_tid = GetCurrentThreadId();
+        let fg_tid = if !fg.0.is_null() {
+            GetWindowThreadProcessId(fg, None)
+        } else {
+            0
+        };
+        let attached = if fg_tid != 0 && fg_tid != cur_tid {
+            AttachThreadInput(fg_tid, cur_tid, true).as_bool()
+        } else {
+            false
+        };
+        let _ = BringWindowToTop(hwnd);
+        let _ = SetForegroundWindow(hwnd);
+        let _ = SetActiveWindow(hwnd);
+        let _ = SetFocus(hwnd);
+        if attached {
+            let _ = AttachThreadInput(fg_tid, cur_tid, false);
+        }
+        saved
+    }
+}
+
+fn set_window_focusable(ctx: &mut AppContext, focusable: bool) {
     unsafe {
         if focusable {
-            let fg = GetForegroundWindow();
-            let my_tid = GetCurrentThreadId();
-            let fg_tid = if !fg.0.is_null() {
-                GetWindowThreadProcessId(fg, None)
-            } else {
-                0
-            };
-            let attached = fg_tid != 0 && fg_tid != my_tid
-                && AttachThreadInput(fg_tid, my_tid, true).as_bool();
-            let _ = SetForegroundWindow(hwnd);
-            let _ = SetActiveWindow(hwnd);
-            let _ = SetFocus(hwnd);
-            if attached {
-                let _ = AttachThreadInput(fg_tid, my_tid, false);
+            if ctx.click_through {
+                ctx.click_through = false;
+                set_click_through(ctx.hwnd, false);
+            }
+            if let Some(prev) = force_activate_window(ctx.hwnd) {
+                ctx.prev_fg_hwnd = Some(prev);
             }
         } else {
-            let himc = ImmGetContext(hwnd);
+            let himc = ImmGetContext(ctx.hwnd);
             if !himc.is_invalid() {
                 let _ = ImmNotifyIME(himc, NI_COMPOSITIONSTR, CPS_CANCEL, 0);
-                let _ = ImmReleaseContext(hwnd, himc);
+                let _ = ImmReleaseContext(ctx.hwnd, himc);
             }
         }
     }
+}
+
+fn restore_previous_window(ctx: &mut AppContext) {
+    if let Some(prev) = ctx.prev_fg_hwnd.take() {
+        unsafe {
+            if prev != ctx.hwnd && IsWindow(prev).as_bool() {
+                let cur_tid = GetCurrentThreadId();
+                let prev_tid = GetWindowThreadProcessId(prev, None);
+                let attached = if prev_tid != 0 && prev_tid != cur_tid {
+                    AttachThreadInput(cur_tid, prev_tid, true).as_bool()
+                } else {
+                    false
+                };
+                let _ = SetForegroundWindow(prev);
+                if attached {
+                    let _ = AttachThreadInput(cur_tid, prev_tid, false);
+                }
+            }
+        }
+    }
+    evaluate_hover_from_cursor(ctx, true);
 }
 
 fn apply_ghost_mode(hwnd: HWND, ghost: bool) {
@@ -695,7 +742,7 @@ fn evaluate_hover_from_cursor(ctx: &mut AppContext, force: bool) -> bool {
         false
     };
 
-    let should_ignore = !inside;
+    let should_ignore = !inside && !ctx.ui.quick_cmd_open && !ctx.ui.recording_hotkey;
     if ctx.click_through != should_ignore {
         set_click_through(ctx.hwnd, should_ignore);
         ctx.click_through = should_ignore;
@@ -893,7 +940,7 @@ fn apply_effects(ctx: &mut AppContext, effects: Vec<UiEffect>) {
                 sync_timers(ctx);
             }
             UiEffect::SetFocusable(f) => {
-                set_window_focusable(ctx.hwnd, f);
+                set_window_focusable(ctx, f);
             }
             UiEffect::MediaCmd(cmd) => {
                 ctx.media_ctrl.send(cmd);
@@ -989,6 +1036,16 @@ fn apply_effects(ctx: &mut AppContext, effects: Vec<UiEffect>) {
                 def.start_with_windows = false;
                 let _ = config::save_config(&def);
                 ctx.ui.config = def;
+                let (hk_ok, hk_m, hk_vk) = services::power_suite::register_quick_hotkey(
+                    ctx.hwnd,
+                    ctx.ui.config.enable_quick_cmd_hotkey,
+                    ctx.ui.config.quick_cmd_mods,
+                    ctx.ui.config.quick_cmd_vk,
+                    true,
+                );
+                ctx.ui.quick_hotkey_ok = hk_ok;
+                ctx.ui.config.quick_cmd_mods = hk_m;
+                ctx.ui.config.quick_cmd_vk = hk_vk;
                 apply_ghost_mode(ctx.hwnd, false);
                 ctx.sys_ctrl
                     .active_flag
@@ -1146,8 +1203,21 @@ fn apply_effects(ctx: &mut AppContext, effects: Vec<UiEffect>) {
             UiEffect::SetBrightness(lvl) => {
                 ctx.brightness_ctrl.set_brightness_async(ctx.hwnd, lvl);
             }
-            UiEffect::SetQuickCmdHotkey(enable) => {
-                let _ = services::power_suite::set_global_quick_hotkey(ctx.hwnd, enable);
+            UiEffect::UpdateQuickCmdHotkey { enable, mods, vk } => {
+                let (ok, active_m, active_vk) = services::power_suite::register_quick_hotkey(
+                    ctx.hwnd,
+                    enable,
+                    mods,
+                    vk,
+                    false,
+                );
+                ctx.ui.quick_hotkey_ok = ok;
+                ctx.ui.config.quick_cmd_mods = active_m;
+                ctx.ui.config.quick_cmd_vk = active_vk;
+                ctx.ui.dirty = true;
+            }
+            UiEffect::RestorePreviousWindow => {
+                restore_previous_window(ctx);
             }
             UiEffect::FlushDnsAndPing => {
                 let slot = ctx.dns_ping_result.clone();
@@ -1644,7 +1714,91 @@ unsafe extern "system" fn wnd_proc(
             });
             LRESULT(0)
         }
+        WM_ACTIVATE => {
+            if (wparam.0 & 0xFFFF) == 0 {
+                with_ctx(|ctx| {
+                    if ctx.ui.quick_cmd_open || ctx.ui.recording_hotkey {
+                        let eff = ctx.ui.on_window_deactivated();
+                        apply_effects(ctx, eff);
+                        evaluate_hover_from_cursor(ctx, true);
+                        sync_timers(ctx);
+                    }
+                });
+            }
+            LRESULT(0)
+        }
+        WM_SYSCOMMAND => {
+            // Suppress SC_KEYMENU (0xF100) so releasing Alt after Alt+Space / Alt+Q never enters Win32 menu mode or beeps!
+            if (wparam.0 & 0xFFF0) == 0xF100 {
+                return LRESULT(0);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_KEYDOWN | WM_SYSKEYDOWN => {
+            with_ctx(|ctx| {
+                ctx.suppress_next_char = false;
+            });
+            let vk = (wparam.0 & 0xFF) as u32;
+            let ctrl = (GetKeyState(0x11) as u16 & 0x8000) != 0;
+            let alt = (GetKeyState(0x12) as u16 & 0x8000) != 0 || msg == WM_SYSKEYDOWN;
+            let shift = (GetKeyState(0x10) as u16 & 0x8000) != 0;
+            let win = ((GetKeyState(0x5B) as u16 | GetKeyState(0x5C) as u16) & 0x8000) != 0;
+
+            // Ctrl + V paste directly into focused input or Quick Command bar
+            if ctrl && !alt && vk == 0x56 {
+                let clip_opt = tools::read_clipboard_text();
+                let mut pasted = false;
+                with_ctx(|ctx| {
+                    if !ctx.ui.recording_hotkey
+                        && (ctx.ui.focused_field.is_some() || ctx.ui.quick_cmd_open)
+                    {
+                        if let Some(ref clip) = clip_opt {
+                            ctx.ui.on_paste_text(clip);
+                        }
+                        ctx.suppress_next_char = true;
+                        pasted = true;
+                    }
+                });
+                if pasted {
+                    return LRESULT(0);
+                }
+            }
+
+            let mut handled = false;
+            with_ctx(|ctx| {
+                let (h, eff) = ctx.ui.on_key_down(vk, ctrl, alt, shift, win);
+                if h || !eff.is_empty() {
+                    apply_effects(ctx, eff);
+                    sync_timers(ctx);
+                }
+                if h {
+                    ctx.suppress_next_char = true;
+                    handled = true;
+                }
+            });
+            if handled || (msg == WM_SYSKEYDOWN && matches!(vk, 0x12 | 0x79 | 0x20)) {
+                return LRESULT(0);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_SYSKEYUP => {
+            let vk = (wparam.0 & 0xFF) as u32;
+            if matches!(vk, 0x12 | 0x79 | 0x20) {
+                return LRESULT(0);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
         WM_CHAR => {
+            let mut skip = false;
+            with_ctx(|ctx| {
+                if ctx.suppress_next_char {
+                    ctx.suppress_next_char = false;
+                    skip = true;
+                }
+            });
+            if skip {
+                return LRESULT(0);
+            }
             if let Some(ch) = char::from_u32(wparam.0 as u32) {
                 if ch == '\x16' {
                     // Ctrl+V: Paste from Windows Clipboard into focused Quanamic input field!
@@ -2198,9 +2352,8 @@ unsafe extern "system" fn wnd_proc(
             if wparam.0 as i32 == services::power_suite::HOTKEY_QUICK_CMD_ID {
                 with_ctx(|ctx| {
                     let next_open = !ctx.ui.quick_cmd_open;
-                    let mut effects = Vec::new();
-                    ctx.ui.toggle_quick_command_bar(next_open, &mut effects);
                     if next_open {
+                        ctx.suppress_next_char = false;
                         if ctx.hidden_by_fullscreen {
                             ctx.hidden_by_fullscreen = false;
                         }
@@ -2213,16 +2366,20 @@ unsafe extern "system" fn wnd_proc(
                         }
                         unsafe {
                             let _ = ShowWindow(ctx.hwnd, SW_SHOWNOACTIVATE);
+                            let _ = SetWindowPos(
+                                ctx.hwnd,
+                                HWND_TOPMOST,
+                                0,
+                                0,
+                                0,
+                                0,
+                                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                            );
                         }
                     }
+                    let mut effects = Vec::new();
+                    ctx.ui.toggle_quick_command_bar(next_open, &mut effects);
                     apply_effects(ctx, effects);
-                    if next_open {
-                        unsafe {
-                            let _ = SetForegroundWindow(ctx.hwnd);
-                            let _ = SetActiveWindow(ctx.hwnd);
-                            let _ = SetFocus(ctx.hwnd);
-                        }
-                    }
                     sync_timers(ctx);
                 });
             }
@@ -2543,7 +2700,7 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_DESTROY => {
-            let _ = services::power_suite::set_global_quick_hotkey(hwnd, false);
+            let _ = services::power_suite::register_quick_hotkey(hwnd, false, 0, 0, false);
             PostQuitMessage(0);
             LRESULT(0)
         }
@@ -2707,8 +2864,17 @@ fn main() {
     ui_state.brightness_level = services::power_suite::query_monitor_brightness(hwnd);
     sync_quick_app_icons(&mut ui_state);
     ui_state.set_anchor(init_expand_up, init_align);
-    if initial_cfg.enable_quick_cmd_hotkey {
-        let _ = services::power_suite::set_global_quick_hotkey(hwnd, true);
+    let (hk_ok, active_mods, active_vk) = services::power_suite::register_quick_hotkey(
+        hwnd,
+        initial_cfg.enable_quick_cmd_hotkey,
+        initial_cfg.quick_cmd_mods,
+        initial_cfg.quick_cmd_vk,
+        true,
+    );
+    ui_state.quick_hotkey_ok = hk_ok;
+    if ui_state.config.quick_cmd_mods != active_mods || ui_state.config.quick_cmd_vk != active_vk {
+        ui_state.config.quick_cmd_mods = active_mods;
+        ui_state.config.quick_cmd_vk = active_vk;
     }
     let tray_icon = TrayIcon::new(hwnd, WM_APP_TRAY);
     tools::enable_file_drop(hwnd);
@@ -2790,6 +2956,8 @@ fn main() {
             last_caps_lock: unsafe { (GetKeyState(VK_CAPITAL.0 as i32) & 1) != 0 },
             picker_wait_release: false,
             picker_hold_start: None,
+            prev_fg_hwnd: None,
+            suppress_next_char: false,
             _tray: tray_icon,
             visible: true,
             hidden_by_fullscreen: false,
