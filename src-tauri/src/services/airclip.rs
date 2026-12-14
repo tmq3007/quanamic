@@ -315,6 +315,16 @@ impl AirClipController {
         }
     }
 
+    pub fn mark_external_clipboard_received(&self, text: &str) {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if let Ok(mut g) = self.shared.last_received_clip.lock() {
+            *g = (fnv1a_64(trimmed.as_bytes()), now_ms());
+        }
+    }
+
     pub fn should_auto_sync_clipboard(&self, text: &str) -> bool {
         let trimmed = text.trim();
         if trimmed.is_empty() || trimmed.len() > MAX_BODY_BYTES {

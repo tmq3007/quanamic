@@ -2924,6 +2924,18 @@ impl UiState {
                 self.execute_selected_quick_command(&mut effects);
             } else if field == FieldId::DDayInput {
                 self.submit_dday_draft(&mut effects);
+            } else if field == FieldId::BorderlessHost {
+                let host = format!("{}{}", self.edit_buffer, self.ime_comp)
+                    .trim()
+                    .to_string();
+                self.focused_field = None;
+                self.edit_buffer.clear();
+                self.ime_comp.clear();
+                effects.push(UiEffect::SetFocusable(false));
+                if !host.is_empty() {
+                    effects.push(UiEffect::BorderlessConnect(host));
+                    self.borderless_host_draft.clear();
+                }
             } else {
                 self.commit_focused_field(&mut effects);
                 effects.push(UiEffect::SetFocusable(false));
@@ -3078,7 +3090,6 @@ impl UiState {
             FieldId::DDayInput => self.dday_draft = combined,
             FieldId::CustomQrInput => self.custom_qr_draft = combined,
             FieldId::AirClipManualHost => self.airclip_manual_draft = combined,
-            FieldId::BorderlessKey => self.config.borderless_security_key = combined,
             FieldId::BorderlessHost => self.borderless_host_draft = combined,
             _ => {}
         }
@@ -3622,8 +3633,9 @@ impl UiState {
                 changed = false;
             }
             FieldId::BorderlessKey => {
-                if !raw.is_empty() {
-                    self.config.borderless_security_key = raw;
+                let norm = raw.trim().to_ascii_uppercase();
+                if !norm.is_empty() {
+                    self.config.borderless_security_key = norm;
                     effects.push(UiEffect::BorderlessSyncConfig);
                     changed = true;
                 } else {
@@ -3631,10 +3643,8 @@ impl UiState {
                 }
             }
             FieldId::BorderlessHost => {
-                if !raw.is_empty() {
-                    effects.push(UiEffect::BorderlessConnect(raw));
-                    self.borderless_host_draft.clear();
-                }
+                // Only preserve draft on blur — never auto-connect unless Enter or Connect button is pressed!
+                self.borderless_host_draft = raw;
                 changed = false;
             }
         }

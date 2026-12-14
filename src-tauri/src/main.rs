@@ -1036,6 +1036,10 @@ fn apply_effects(ctx: &mut AppContext, effects: Vec<UiEffect>) {
                 def.start_with_windows = false;
                 let _ = config::save_config(&def);
                 ctx.ui.config = def;
+                ctx.borderless_ctrl.stop();
+                ctx.ui.borderless_active_remote = None;
+                ctx.ui.borderless_status = None;
+                ctx.ui.borderless_peers = ctx.borderless_ctrl.peers_snapshot();
                 let (hk_ok, hk_m, hk_vk) = services::power_suite::register_quick_hotkey(
                     ctx.hwnd,
                     ctx.ui.config.enable_quick_cmd_hotkey,
@@ -1443,9 +1447,17 @@ fn apply_effects(ctx: &mut AppContext, effects: Vec<UiEffect>) {
                     ctx.ui.config.borderless_wrap_mouse,
                 );
                 if !ctx.ui.config.borderless_enabled {
-                    ctx.ui.config.borderless_enabled = true;
-                    let _ = ctx.borderless_ctrl.start(ctx.hwnd, WM_APP_BORDERLESS, true);
-                    let _ = config::save_config(&ctx.ui.config);
+                    match ctx.borderless_ctrl.start(ctx.hwnd, WM_APP_BORDERLESS, true) {
+                        Ok(_) => {
+                            ctx.ui.config.borderless_enabled = true;
+                            let _ = config::save_config(&ctx.ui.config);
+                        }
+                        Err(e) => {
+                            ctx.ui.borderless_status = Some((e.clone(), 2));
+                            ctx.ui.dirty = true;
+                            return;
+                        }
+                    }
                 }
                 ctx.ui.borderless_status = Some((format!("Connecting to {host}..."), 0));
                 ctx.ui.dirty = true;
@@ -1754,6 +1766,21 @@ unsafe extern "system" fn wnd_proc(
                     {
                         if let Some(ref clip) = clip_opt {
                             ctx.ui.on_paste_text(clip);
+                            if ctx.ui.focused_field == Some(ui::FieldId::BorderlessKey) {
+                                let norm = ctx.ui.edit_buffer.trim().to_ascii_uppercase();
+                                if !norm.is_empty() {
+                                    ctx.ui.config.borderless_security_key = norm.clone();
+                                    ctx.borderless_ctrl.configure(
+                                        &ctx.ui.config.airclip_device_id,
+                                        &ctx.ui.config.airclip_device_name,
+                                        &ctx.ui.config.borderless_security_key,
+                                        ctx.ui.config.borderless_remote_edge,
+                                        ctx.ui.config.borderless_wrap_mouse,
+                                    );
+                                    let _ = config::save_config(&ctx.ui.config);
+                                    ctx.ui.borderless_status = Some((format!("Key updated: {norm}"), 1));
+                                }
+                            }
                         }
                         ctx.suppress_next_char = true;
                         pasted = true;
@@ -1800,24 +1827,7 @@ unsafe extern "system" fn wnd_proc(
                 return LRESULT(0);
             }
             if let Some(ch) = char::from_u32(wparam.0 as u32) {
-                if ch == '\x16' {
-                    // Ctrl+V: Paste from Windows Clipboard into focused Quanamic input field!
-                    if let Some(clip) = tools::read_clipboard_text() {
-                        with_ctx(|ctx| {
-                            ctx.ui.on_paste_text(&clip);
-                            if ctx.ui.focused_field == Some(ui::FieldId::BorderlessKey) {
-                                ctx.borderless_ctrl.configure(
-                                    &ctx.ui.config.airclip_device_id,
-                                    &ctx.ui.config.airclip_device_name,
-                                    &ctx.ui.config.borderless_security_key,
-                                    ctx.ui.config.borderless_remote_edge,
-                                    ctx.ui.config.borderless_wrap_mouse,
-                                );
-                                let _ = config::save_config(&ctx.ui.config);
-                            }
-                        });
-                    }
-                } else if ch == '\x03' {
+                if ch == '\x03' {
                     // Ctrl+C: Copy current focused field buffer to Windows Clipboard
                     let mut to_copy = None;
                     with_ctx(|ctx| {
@@ -2029,7 +2039,7 @@ unsafe extern "system" fn wnd_proc(
                     }
                     if ctx.ui.config.borderless_enabled
                         && ctx.ui.config.borderless_share_clipboard
-                        && ctx.airclip_ctrl.should_auto_sync_clipboard(&text)
+                        && ctx.borderless_ctrl.should_sync_clipboard(&text)
                     {
                         ctx.borderless_ctrl.send_clipboard(&text);
                     }
@@ -2093,6 +2103,8 @@ unsafe extern "system" fn wnd_proc(
                             ctx.ui.dirty = true;
                         }
                         BorderlessEvent::ClipboardReceived { text, peer_name } => {
+                            ctx.airclip_ctrl.mark_external_clipboard_received(&text);
+                            ctx.borderless_ctrl.mark_clipboard_received(&text);
                             let _ = tools::write_clipboard_text(ctx.hwnd, &text);
                             ctx.airclip_ctrl.update_pc_clipboard(&text);
                             let preview: String = text.replace('\n', " ").chars().take(44).collect();
@@ -2127,16 +2139,12 @@ unsafe extern "system" fn wnd_proc(
                 for ev in events {
                     match ev {
                         AirClipEvent::ClipboardPush { text, sender } => {
+                            ctx.airclip_ctrl.mark_external_clipboard_received(&text);
+                            ctx.borderless_ctrl.mark_clipboard_received(&text);
                             let _ = tools::write_clipboard_text(ctx.hwnd, &text);
                             ctx.airclip_ctrl.update_pc_clipboard(&text);
                             let preview: String = text.replace('\n', " ").chars().take(44).collect();
-                            if ctx.ui.config.borderless_enabled
-                        && ctx.ui.config.borderless_share_clipboard
-                        && ctx.airclip_ctrl.should_auto_sync_clipboard(&text)
-                    {
-                        ctx.borderless_ctrl.send_clipboard(&text);
-                    }
-                    ctx.ui.on_clipboard_text(text);
+                            ctx.ui.on_clipboard_text(text);
                             ctx.ui.push_device_banner(
                                 "AirClip",
                                 &format!("{sender} -> PC"),
@@ -2279,13 +2287,7 @@ unsafe extern "system" fn wnd_proc(
                             let _ = tools::write_clipboard_text(ctx.hwnd, &text);
                             ctx.airclip_ctrl.update_pc_clipboard(&text);
                             let preview: String = text.replace('\n', " ").chars().take(48).collect();
-                            if ctx.ui.config.borderless_enabled
-                        && ctx.ui.config.borderless_share_clipboard
-                        && ctx.airclip_ctrl.should_auto_sync_clipboard(&text)
-                    {
-                        ctx.borderless_ctrl.send_clipboard(&text);
-                    }
-                    ctx.ui.on_clipboard_text(text);
+                            ctx.ui.on_clipboard_text(text);
                             ctx.ui.push_device_banner("Screen OCR", "Copied Text", &preview, "#38bdf8");
                             sounds::play_system_sound(SystemSound::Pick);
                         }
@@ -2312,13 +2314,7 @@ unsafe extern "system" fn wnd_proc(
                             let _ = tools::write_clipboard_text(ctx.hwnd, &text);
                             ctx.airclip_ctrl.update_pc_clipboard(&text);
                             let preview: String = text.replace('\n', " ").chars().take(48).collect();
-                            if ctx.ui.config.borderless_enabled
-                        && ctx.ui.config.borderless_share_clipboard
-                        && ctx.airclip_ctrl.should_auto_sync_clipboard(&text)
-                    {
-                        ctx.borderless_ctrl.send_clipboard(&text);
-                    }
-                    ctx.ui.on_clipboard_text(text);
+                            ctx.ui.on_clipboard_text(text);
                             ctx.ui.push_device_banner("QR Scanner", tr.qr_scan_done, &preview, "#34d399");
                             sounds::play_system_sound(SystemSound::Pick);
                         }

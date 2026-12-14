@@ -12,7 +12,7 @@
 use std::collections::HashSet;
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU16, AtomicU32, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU16, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -29,14 +29,46 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, DispatchMessageW, GetCursorPos, GetMessageW, GetSystemMetrics, PostMessageW,
-    PostThreadMessageW, SetCursorPos, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx,
-    HHOOK, KBDLLHOOKSTRUCT, MSG, MSLLHOOKSTRUCT, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
-    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_KEYUP,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
-    WM_XBUTTONDOWN, WM_XBUTTONUP,
+    CallNextHookEx, DispatchMessageW, GetCursorPos, GetMessageW, GetSystemMetrics, PeekMessageW,
+    PostMessageW, PostThreadMessageW, SetCursorPos, SetWindowsHookExW, TranslateMessage,
+    UnhookWindowsHookEx, HHOOK, KBDLLHOOKSTRUCT, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE, SM_CXSCREEN,
+    SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+    WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_QUIT,
+    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN, WM_XBUTTONUP,
 };
+
+#[link(name = "advapi32")]
+extern "system" {
+    #[link_name = "SystemFunction036"]
+    fn rtl_gen_random(buf: *mut u8, len: u32) -> u8;
+}
+
+static RNG_FALLBACK_CTR: AtomicU64 = AtomicU64::new(1);
+
+fn fill_csprng(buf: &mut [u8]) {
+    let ok = unsafe { rtl_gen_random(buf.as_mut_ptr(), buf.len() as u32) != 0 };
+    if !ok {
+        // Fallback only if OS RNG unexpectedly fails: SHA-256 over time + pid + monotonic counter
+        let mut offset = 0usize;
+        while offset < buf.len() {
+            let ctr = RNG_FALLBACK_CTR.fetch_add(1, Ordering::Relaxed);
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos();
+            let pid = std::process::id() as u64;
+            let mut mat = [0u8; 32];
+            mat[..16].copy_from_slice(&nanos.to_le_bytes());
+            mat[16..24].copy_from_slice(&pid.to_le_bytes());
+            mat[24..32].copy_from_slice(&ctr.to_le_bytes());
+            let h = sha256(&mat);
+            let n = (buf.len() - offset).min(32);
+            buf[offset..offset + n].copy_from_slice(&h[..n]);
+            offset += n;
+        }
+    }
+}
 
 pub const BORDERLESS_TCP_PORT: u16 = 47831;
 pub const BORDERLESS_UDP_PORT: u16 = 47832;
@@ -47,6 +79,9 @@ const MAX_FRAME_LEN: usize = 32 * 1024;
 const HEARTBEAT_INTERVAL_MS: u64 = 1500;
 const PEER_TTL_MS: u64 = 15_000;
 const EDGE_COOLDOWN_MS: u64 = 260;
+const CLIP_LOOP_WINDOW_MS: u64 = 4_000;
+const PARK_SETTLE_MAX_MS: u64 = 120;
+const PARK_JUMP_THRESHOLD_PX: i32 = 220;
 
 // Wire opcodes
 const OP_MOUSE_MOVE_REL: u8 = 0x01;
@@ -345,40 +380,59 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
 
 #[derive(Clone)]
 pub struct SessionCipher {
-    enc_key: [u8; 32],
-    mac_key: [u8; 32],
+    tx_enc_key: [u8; 32],
+    tx_mac_key: [u8; 32],
+    rx_enc_key: [u8; 32],
+    rx_mac_key: [u8; 32],
     tx_seq: u64,
     rx_seq: u64,
 }
 
 impl SessionCipher {
-    pub fn derive(security_key: &str, client_nonce: &[u8; 16], server_nonce: &[u8; 16]) -> Self {
+    /// Derives independent directional keys (`c2s` vs `s2c`) so client->server and server->client
+    /// streams never reuse the same CTR keystream block.
+    pub fn derive(
+        security_key: &str,
+        client_nonce: &[u8; 16],
+        server_nonce: &[u8; 16],
+        is_server: bool,
+    ) -> Self {
         let norm_key = security_key.trim().to_ascii_uppercase();
-        let mut seed_enc = Vec::with_capacity(3 + 32);
-        seed_enc.extend_from_slice(b"enc");
-        seed_enc.extend_from_slice(client_nonce);
-        seed_enc.extend_from_slice(server_nonce);
-
-        let mut seed_mac = Vec::with_capacity(3 + 32);
-        seed_mac.extend_from_slice(b"mac");
-        seed_mac.extend_from_slice(client_nonce);
-        seed_mac.extend_from_slice(server_nonce);
-
         let key_bytes = norm_key.as_bytes();
+        let derive_dir = |label: &[u8]| -> [u8; 32] {
+            let mut seed = Vec::with_capacity(label.len() + 32);
+            seed.extend_from_slice(label);
+            seed.extend_from_slice(client_nonce);
+            seed.extend_from_slice(server_nonce);
+            hmac_sha256(key_bytes, &seed)
+        };
+        let c2s_enc = derive_dir(b"c2s-enc");
+        let c2s_mac = derive_dir(b"c2s-mac");
+        let s2c_enc = derive_dir(b"s2c-enc");
+        let s2c_mac = derive_dir(b"s2c-mac");
+
+        let (tx_enc_key, tx_mac_key, rx_enc_key, rx_mac_key) = if is_server {
+            (s2c_enc, s2c_mac, c2s_enc, c2s_mac)
+        } else {
+            (c2s_enc, c2s_mac, s2c_enc, s2c_mac)
+        };
+
         Self {
-            enc_key: hmac_sha256(key_bytes, &seed_enc),
-            mac_key: hmac_sha256(key_bytes, &seed_mac),
+            tx_enc_key,
+            tx_mac_key,
+            rx_enc_key,
+            rx_mac_key,
             tx_seq: 1,
             rx_seq: 0,
         }
     }
 
-    fn keystream_xor(&self, seq: u64, data: &mut [u8]) {
+    fn keystream_xor(enc_key: &[u8; 32], seq: u64, data: &mut [u8]) {
         let mut blk: u32 = 0;
         let mut offset = 0usize;
         while offset < data.len() {
             let mut ctr = [0u8; 44];
-            ctr[..32].copy_from_slice(&self.enc_key);
+            ctr[..32].copy_from_slice(enc_key);
             ctr[32..40].copy_from_slice(&seq.to_le_bytes());
             ctr[40..44].copy_from_slice(&blk.to_le_bytes());
             let ks = sha256(&ctr);
@@ -391,11 +445,11 @@ impl SessionCipher {
         }
     }
 
-    fn frame_tag(&self, seq: u64, ciphertext: &[u8]) -> [u8; 8] {
+    fn frame_tag(mac_key: &[u8; 32], seq: u64, ciphertext: &[u8]) -> [u8; 8] {
         let mut m = Vec::with_capacity(8 + ciphertext.len());
         m.extend_from_slice(&seq.to_le_bytes());
         m.extend_from_slice(ciphertext);
-        let full = hmac_sha256(&self.mac_key, &m);
+        let full = hmac_sha256(mac_key, &m);
         let mut tag = [0u8; 8];
         tag.copy_from_slice(&full[..8]);
         tag
@@ -405,8 +459,8 @@ impl SessionCipher {
         let seq = self.tx_seq;
         self.tx_seq = self.tx_seq.wrapping_add(1);
         let mut ct = plaintext.to_vec();
-        self.keystream_xor(seq, &mut ct);
-        let tag = self.frame_tag(seq, &ct);
+        Self::keystream_xor(&self.tx_enc_key, seq, &mut ct);
+        let tag = Self::frame_tag(&self.tx_mac_key, seq, &ct);
         let mut out = Vec::with_capacity(2 + 8 + ct.len() + 8);
         out.extend_from_slice(&(ct.len() as u16).to_le_bytes());
         out.extend_from_slice(&seq.to_le_bytes());
@@ -419,49 +473,108 @@ impl SessionCipher {
         if seq <= self.rx_seq {
             return None; // replay protection
         }
-        let expected = self.frame_tag(seq, ciphertext);
+        let expected = Self::frame_tag(&self.rx_mac_key, seq, ciphertext);
         if !ct_eq(&expected, tag) {
             return None;
         }
         self.rx_seq = seq;
         let mut pt = ciphertext.to_vec();
-        self.keystream_xor(seq, &mut pt);
+        Self::keystream_xor(&self.rx_enc_key, seq, &mut pt);
         Some(pt)
     }
 }
 
-fn read_encrypted_frame(stream: &mut TcpStream, cipher: &mut SessionCipher) -> std::io::Result<Option<Vec<u8>>> {
-    let mut hdr = [0u8; 10];
-    if let Err(e) = stream.read_exact(&mut hdr) {
-        return Err(e);
-    }
-    let len = u16::from_le_bytes([hdr[0], hdr[1]]) as usize;
-    if len == 0 || len > MAX_FRAME_LEN {
-        return Ok(None);
-    }
-    let seq = u64::from_le_bytes([
-        hdr[2], hdr[3], hdr[4], hdr[5], hdr[6], hdr[7], hdr[8], hdr[9],
-    ]);
-    let mut ct = vec![0u8; len];
-    stream.read_exact(&mut ct)?;
-    let mut tag = [0u8; 8];
-    stream.read_exact(&mut tag)?;
-    Ok(cipher.open_frame(seq, &ct, &tag))
+#[derive(Debug, PartialEq, Eq)]
+enum FrameReadStatus {
+    Frame(Vec<u8>),
+    Timeout,
+    Eof,
+    ProtocolError,
 }
 
-/// Generates a human-friendly 16-character Security Key (`XXXX-XXXX-XXXX-XXXX`), matching PowerToys MWB UX.
+/// Stateful buffered TCP frame reader that NEVER loses partial bytes on `WouldBlock`/`TimedOut`
+/// and seamlessly extracts coalesced frames arriving in a single TCP segment.
+struct FrameReader {
+    buf: Vec<u8>,
+}
+
+impl FrameReader {
+    fn new() -> Self {
+        Self {
+            buf: Vec::with_capacity(1024),
+        }
+    }
+
+    fn try_extract(&mut self, cipher: &mut SessionCipher) -> Option<FrameReadStatus> {
+        if self.buf.len() < 10 {
+            return None;
+        }
+        let len = u16::from_le_bytes([self.buf[0], self.buf[1]]) as usize;
+        if len == 0 || len > MAX_FRAME_LEN {
+            return Some(FrameReadStatus::ProtocolError);
+        }
+        let total = 10 + len + 8;
+        if self.buf.len() < total {
+            return None;
+        }
+        let seq = u64::from_le_bytes([
+            self.buf[2],
+            self.buf[3],
+            self.buf[4],
+            self.buf[5],
+            self.buf[6],
+            self.buf[7],
+            self.buf[8],
+            self.buf[9],
+        ]);
+        let mut tag = [0u8; 8];
+        tag.copy_from_slice(&self.buf[10 + len..total]);
+        let opened = cipher.open_frame(seq, &self.buf[10..10 + len], &tag);
+        self.buf.drain(..total);
+        // Reclaim excess capacity if a large clipboard frame temporarily grew the buffer
+        if self.buf.is_empty() && self.buf.capacity() > 4096 {
+            self.buf.shrink_to(1024);
+        }
+        match opened {
+            Some(pt) => Some(FrameReadStatus::Frame(pt)),
+            None => Some(FrameReadStatus::ProtocolError),
+        }
+    }
+
+    fn poll_frame<R: Read>(&mut self, reader: &mut R, cipher: &mut SessionCipher) -> FrameReadStatus {
+        loop {
+            if let Some(st) = self.try_extract(cipher) {
+                return st;
+            }
+            let mut tmp = [0u8; 2048];
+            match reader.read(&mut tmp) {
+                Ok(0) => return FrameReadStatus::Eof,
+                Ok(n) => {
+                    self.buf.extend_from_slice(&tmp[..n]);
+                    if self.buf.len() > MAX_FRAME_LEN + 4096 {
+                        return FrameReadStatus::ProtocolError;
+                    }
+                }
+                Err(ref e)
+                    if e.kind() == std::io::ErrorKind::WouldBlock
+                        || e.kind() == std::io::ErrorKind::TimedOut =>
+                {
+                    return FrameReadStatus::Timeout;
+                }
+                Err(_) => return FrameReadStatus::Eof,
+            }
+        }
+    }
+}
+
+/// Generates a cryptographically random 16-character Security Key (`XXXX-XXXX-XXXX-XXXX`), matching PowerToys MWB UX.
 pub fn generate_security_key() -> String {
-    const ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
-    let mut seed = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos() as u64
-        ^ ((std::process::id() as u64) << 19);
+    const ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789"; // 32 chars (exact power of 2 -> zero modulo bias)
+    let mut rnd = [0u8; 16];
+    fill_csprng(&mut rnd);
     let mut raw = [0u8; 16];
-    for (i, slot) in raw.iter_mut().enumerate() {
-        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407 ^ i as u64);
-        let idx = ((seed >> 24) as usize) % ALPHABET.len();
-        *slot = ALPHABET[idx];
+    for (slot, b) in raw.iter_mut().zip(rnd.iter()) {
+        *slot = ALPHABET[(*b & 0x1F) as usize];
     }
     format!(
         "{}-{}-{}-{}",
@@ -473,17 +586,8 @@ pub fn generate_security_key() -> String {
 }
 
 fn generate_nonce_16() -> [u8; 16] {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let pid = std::process::id() as u64;
-    let mut material = [0u8; 24];
-    material[..16].copy_from_slice(&nanos.to_le_bytes());
-    material[16..24].copy_from_slice(&pid.to_le_bytes());
-    let h = sha256(&material);
     let mut out = [0u8; 16];
-    out.copy_from_slice(&h[..16]);
+    fill_csprng(&mut out);
     out
 }
 
@@ -577,7 +681,7 @@ fn handshake_as_server(
     let ok_bytes = serde_json::to_vec(&ok).map_err(|_| "Encode ok".to_string())?;
     write_len_prefixed(stream, &ok_bytes).map_err(|e| format!("Write ok: {e}"))?;
 
-    let cipher = SessionCipher::derive(security_key, &client_hello.nonce, &server_nonce);
+    let cipher = SessionCipher::derive(security_key, &client_hello.nonce, &server_nonce, true);
     Ok((
         client_hello.id,
         crate::services::airclip::sanitize_peer_name(&client_hello.name),
@@ -631,7 +735,7 @@ fn handshake_as_client(
         return Err("Server proof invalid".to_string());
     }
 
-    let cipher = SessionCipher::derive(security_key, &client_nonce, &server_hello.nonce);
+    let cipher = SessionCipher::derive(security_key, &client_nonce, &server_hello.nonce, false);
     Ok((
         server_hello.id,
         crate::services::airclip::sanitize_peer_name(&server_hello.name),
@@ -643,11 +747,64 @@ fn handshake_as_client(
 // 3. WIN32 LOW-LEVEL INPUT HOOK BRIDGE & SENDINPUT SYNTHESIS
 // ============================================================================
 
+const MOD_LCTRL: u8 = 0x01;
+const MOD_RCTRL: u8 = 0x02;
+const MOD_LALT: u8 = 0x04;
+const MOD_RALT: u8 = 0x08;
+const MOD_LSHIFT: u8 = 0x10;
+const MOD_RSHIFT: u8 = 0x20;
+
+fn modifier_bit_for_vk(vk: u16) -> u8 {
+    match vk {
+        x if x == VK_LCONTROL.0 => MOD_LCTRL,
+        x if x == VK_RCONTROL.0 => MOD_RCTRL,
+        x if x == VK_CONTROL.0 => MOD_LCTRL,
+        x if x == VK_LMENU.0 => MOD_LALT,
+        x if x == VK_RMENU.0 => MOD_RALT,
+        x if x == VK_MENU.0 => MOD_LALT,
+        x if x == VK_LSHIFT.0 => MOD_LSHIFT,
+        x if x == VK_RSHIFT.0 => MOD_RSHIFT,
+        _ => 0,
+    }
+}
+
+/// Pure testable helper for physical modifier tracking + emergency escape detection
+/// (`Ctrl + Alt + Home` or `Ctrl + Alt + Esc`) even when `WH_KEYBOARD_LL` swallows keys.
+fn update_mod_mask_and_check_escape(
+    tracked_mods: &AtomicU8,
+    vk: u16,
+    is_down: bool,
+    async_ctrl: bool,
+    async_alt: bool,
+    capturing_remote: bool,
+) -> bool {
+    let bit = modifier_bit_for_vk(vk);
+    if bit != 0 {
+        if is_down {
+            tracked_mods.fetch_or(bit, Ordering::AcqRel);
+        } else {
+            tracked_mods.fetch_and(!bit, Ordering::AcqRel);
+        }
+    }
+    if capturing_remote && is_down && (vk == VK_HOME.0 || vk == VK_ESCAPE.0) {
+        let m = tracked_mods.load(Ordering::Acquire);
+        let ctrl = async_ctrl || (m & (MOD_LCTRL | MOD_RCTRL)) != 0;
+        let alt = async_alt || (m & (MOD_LALT | MOD_RALT)) != 0;
+        return ctrl && alt;
+    }
+    false
+}
+
 struct HookRuntime {
     capturing_remote: AtomicBool,
+    awaiting_park_settle: AtomicBool,
+    park_armed_ms: AtomicU64,
+    tracked_mods: AtomicU8,
+    remote_pressed_mods: AtomicU8,
     remote_edge: AtomicU8, // EDGE_LEFT | EDGE_RIGHT | EDGE_TOP | EDGE_BOTTOM
     wrap_mouse: AtomicBool,
     peer_connected: AtomicBool,
+    hook_session_id: AtomicU64,
     park_x: AtomicI32,
     park_y: AtomicI32,
     last_transition_ms: Mutex<u64>,
@@ -661,9 +818,14 @@ fn hook_rt() -> &'static Arc<HookRuntime> {
     HOOK_RT.get_or_init(|| {
         Arc::new(HookRuntime {
             capturing_remote: AtomicBool::new(false),
+            awaiting_park_settle: AtomicBool::new(false),
+            park_armed_ms: AtomicU64::new(0),
+            tracked_mods: AtomicU8::new(0),
+            remote_pressed_mods: AtomicU8::new(0),
             remote_edge: AtomicU8::new(EDGE_RIGHT),
             wrap_mouse: AtomicBool::new(false),
             peer_connected: AtomicBool::new(false),
+            hook_session_id: AtomicU64::new(0),
             park_x: AtomicI32::new(640),
             park_y: AtomicI32::new(360),
             last_transition_ms: Mutex::new(0),
@@ -701,19 +863,41 @@ fn notify_hook_control_change(capturing: bool) {
     }
 }
 
+fn primary_screen_center() -> (i32, i32) {
+    unsafe {
+        let pw = GetSystemMetrics(SM_CXSCREEN).max(640);
+        let ph = GetSystemMetrics(SM_CYSCREEN).max(480);
+        (pw / 2, ph / 2)
+    }
+}
+
 fn transition_to_remote(edge: u8, norm_pos: u16) {
     let rt = hook_rt();
-    let (vx, vy, vw, vh) = virtual_screen_bounds();
-    let px = vx + vw / 2;
-    let py = vy + vh / 2;
+    // Always park on the PRIMARY monitor center (guaranteed valid monitor space even on L-shaped multi-monitor!)
+    let (target_x, target_y) = primary_screen_center();
+    let set_ok = unsafe { SetCursorPos(target_x, target_y).is_ok() };
+    let mut actual = POINT {
+        x: target_x,
+        y: target_y,
+    };
+    let got_pos = unsafe { GetCursorPos(&mut actual).is_ok() };
+    // If UIPI (e.g. elevated Admin foreground window) blocked SetCursorPos and cursor is still stuck near border,
+    // abort safely instead of entering a broken teleporting capture state.
+    if !set_ok && (!got_pos || (actual.x - target_x).abs() > 160 || (actual.y - target_y).abs() > 160) {
+        return;
+    }
+    let px = if got_pos { actual.x } else { target_x };
+    let py = if got_pos { actual.y } else { target_y };
+
+    let now = now_ms();
     rt.park_x.store(px, Ordering::Release);
     rt.park_y.store(py, Ordering::Release);
+    rt.park_armed_ms.store(now, Ordering::Release);
+    rt.awaiting_park_settle.store(true, Ordering::Release);
+    rt.remote_pressed_mods.store(0, Ordering::Release);
     rt.capturing_remote.store(true, Ordering::Release);
     if let Ok(mut t) = rt.last_transition_ms.try_lock() {
-        *t = now_ms();
-    }
-    unsafe {
-        let _ = SetCursorPos(px, py);
+        *t = now;
     }
     push_wire_nonblocking(WirePacket::ReleaseAllKeys);
     push_wire_nonblocking(WirePacket::EnterEdge {
@@ -725,6 +909,9 @@ fn transition_to_remote(edge: u8, norm_pos: u16) {
 
 fn release_remote_to_local(return_edge: Option<(u8, u16)>) {
     let rt = hook_rt();
+    rt.awaiting_park_settle.store(false, Ordering::Release);
+    rt.tracked_mods.store(0, Ordering::Release);
+    rt.remote_pressed_mods.store(0, Ordering::Release);
     let was = rt.capturing_remote.swap(false, Ordering::AcqRel);
     if let Ok(mut t) = rt.last_transition_ms.try_lock() {
         *t = now_ms();
@@ -745,6 +932,42 @@ fn release_remote_to_local(return_edge: Option<(u8, u16)>) {
             }
         }
         notify_hook_control_change(false);
+    }
+}
+
+/// Filters stale pre-park edge coordinates right after `SetCursorPos(px, py)` so the remote
+/// cursor never teleports ~960px on crossing the screen border.
+fn filter_parked_mouse_delta(
+    pt_x: i32,
+    pt_y: i32,
+    park_x: i32,
+    park_y: i32,
+    awaiting_settle: &AtomicBool,
+    armed_ms: u64,
+    now: u64,
+) -> Option<(i16, i16)> {
+    let raw_dx = pt_x - park_x;
+    let raw_dy = pt_y - park_y;
+    let elapsed = now.saturating_sub(armed_ms);
+
+    if awaiting_settle.load(Ordering::Acquire) {
+        if raw_dx.abs() > PARK_JUMP_THRESHOLD_PX || raw_dy.abs() > PARK_JUMP_THRESHOLD_PX {
+            if elapsed < PARK_SETTLE_MAX_MS {
+                return None; // Drop stale pre-park edge event!
+            }
+        }
+        awaiting_settle.store(false, Ordering::Release);
+        if raw_dx.abs() > PARK_JUMP_THRESHOLD_PX || raw_dy.abs() > PARK_JUMP_THRESHOLD_PX {
+            return None;
+        }
+    }
+
+    let dx = raw_dx.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+    let dy = raw_dy.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+    if dx == 0 && dy == 0 {
+        None
+    } else {
+        Some((dx, dy))
     }
 }
 
@@ -816,9 +1039,16 @@ unsafe extern "system" fn mouse_hook_proc(code: i32, wparam: WPARAM, lparam: LPA
         WM_MOUSEMOVE => {
             let px = rt.park_x.load(Ordering::Acquire);
             let py = rt.park_y.load(Ordering::Acquire);
-            let dx = (info.pt.x - px).clamp(i16::MIN as i32, i16::MAX as i32) as i16;
-            let dy = (info.pt.y - py).clamp(i16::MIN as i32, i16::MAX as i32) as i16;
-            if dx != 0 || dy != 0 {
+            let armed = rt.park_armed_ms.load(Ordering::Acquire);
+            if let Some((dx, dy)) = filter_parked_mouse_delta(
+                info.pt.x,
+                info.pt.y,
+                px,
+                py,
+                &rt.awaiting_park_settle,
+                armed,
+                now_ms(),
+            ) {
                 push_wire_nonblocking(WirePacket::MouseMoveRel { dx, dy });
             }
             return LRESULT(1);
@@ -882,23 +1112,44 @@ unsafe extern "system" fn kbd_hook_proc(code: i32, wparam: WPARAM, lparam: LPARA
     let rt = hook_rt();
     let msg = wparam.0 as u32;
     let is_down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
+    let is_up = msg == WM_KEYUP || msg == WM_SYSKEYUP;
     let vk = info.vkCode as u16;
+    let capturing = rt.capturing_remote.load(Ordering::Acquire);
 
-    // Guaranteed Anti-Lockout Emergency Escape: Ctrl + Alt + Home OR Ctrl + Alt + Esc
-    if is_down && (vk == VK_HOME.0 || vk == VK_ESCAPE.0) {
-        let ctrl = (GetAsyncKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
-        let alt = (GetAsyncKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0;
-        if ctrl && alt && rt.capturing_remote.load(Ordering::Acquire) {
-            release_remote_to_local(None);
-            return LRESULT(1);
-        }
+    // Track physical modifier keys directly inside WH_KEYBOARD_LL (because swallowed keys do not
+    // update Windows' GetAsyncKeyState!) and check Emergency Escape: Ctrl + Alt + Home / Esc.
+    let async_ctrl = (GetAsyncKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
+    let async_alt = (GetAsyncKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0;
+    if update_mod_mask_and_check_escape(
+        &rt.tracked_mods,
+        vk,
+        is_down,
+        async_ctrl,
+        async_alt,
+        capturing,
+    ) {
+        release_remote_to_local(None);
+        return LRESULT(1);
     }
 
-    if !rt.capturing_remote.load(Ordering::Acquire) {
+    if !capturing {
         return CallNextHookEx(HHOOK::default(), code, wparam, lparam);
     }
 
-    let is_up = msg == WM_KEYUP || msg == WM_SYSKEYUP;
+    // If a modifier was physically held BEFORE crossing the border and is now released in remote
+    // mode, let its KEYUP pass locally too so it cannot stick down on the local PC!
+    let mod_bit = modifier_bit_for_vk(vk);
+    if mod_bit != 0 {
+        if is_down {
+            rt.remote_pressed_mods.fetch_or(mod_bit, Ordering::AcqRel);
+        } else if is_up {
+            let prev = rt.remote_pressed_mods.fetch_and(!mod_bit, Ordering::AcqRel);
+            if (prev & mod_bit) == 0 {
+                return CallNextHookEx(HHOOK::default(), code, wparam, lparam);
+            }
+        }
+    }
+
     let is_ext = (info.flags.0 & 0x01) != 0;
     let mut flags = 0u8;
     if is_up {
@@ -919,7 +1170,7 @@ unsafe extern "system" fn kbd_hook_proc(code: i32, wparam: WPARAM, lparam: LPARA
 /// when the synthesized remote cursor crosses back over the return border toward the host PC.
 fn inject_wire_packet(
     pkt: &WirePacket,
-    held_keys: &mut HashSet<(u16, u16)>,
+    held_keys: &mut HashSet<(u16, u16, bool)>,
     return_edge_side: &mut Option<u8>,
 ) -> Option<(u8, u16)> {
     match pkt {
@@ -980,6 +1231,7 @@ fn inject_wire_packet(
                                 (f * 65535.0) as u16
                             }
                         };
+                        *return_edge_side = None;
                         return Some((opposite_edge(ret_edge), norm));
                     }
                 }
@@ -1044,9 +1296,9 @@ fn inject_wire_packet(
             let is_up = (*flags & 0x01) != 0;
             let is_ext = (*flags & 0x02) != 0;
             if is_up {
-                held_keys.remove(&(*vk, *scan));
+                held_keys.remove(&(*vk, *scan, is_ext));
             } else {
-                held_keys.insert((*vk, *scan));
+                held_keys.insert((*vk, *scan, is_ext));
             }
             let mut dw = KEYBD_EVENT_FLAGS(0);
             if is_up {
@@ -1080,40 +1332,48 @@ fn inject_wire_packet(
     }
 }
 
-fn release_held_keys_locally(held_keys: &mut HashSet<(u16, u16)>) {
+fn release_held_keys_locally(held_keys: &mut HashSet<(u16, u16, bool)>) {
     let mut inputs: Vec<INPUT> = Vec::with_capacity(held_keys.len() + 8);
-    for (vk, scan) in held_keys.drain() {
+    for (vk, scan, is_ext) in held_keys.drain() {
+        let mut dw = KEYEVENTF_KEYUP;
+        if is_ext {
+            dw |= KEYEVENTF_EXTENDEDKEY;
+        }
         inputs.push(INPUT {
             r#type: INPUT_KEYBOARD,
             Anonymous: INPUT_0 {
                 ki: KEYBDINPUT {
                     wVk: VIRTUAL_KEY(vk),
                     wScan: scan,
-                    dwFlags: KEYEVENTF_KEYUP,
+                    dwFlags: dw,
                     time: 0,
                     dwExtraInfo: 0,
                 },
             },
         });
     }
-    // Also guarantee all standard modifiers are released
-    for vk in [
-        VK_LCONTROL.0,
-        VK_RCONTROL.0,
-        VK_LSHIFT.0,
-        VK_RSHIFT.0,
-        VK_LMENU.0,
-        VK_RMENU.0,
-        VK_LWIN.0,
-        VK_RWIN.0,
+    // Also guarantee all standard modifiers are released (with proper extended flags for Right/Win keys)
+    for (vk, ext) in [
+        (VK_LCONTROL.0, false),
+        (VK_RCONTROL.0, true),
+        (VK_LSHIFT.0, false),
+        (VK_RSHIFT.0, false),
+        (VK_LMENU.0, false),
+        (VK_RMENU.0, true),
+        (VK_LWIN.0, true),
+        (VK_RWIN.0, true),
     ] {
+        let mut dw = KEYEVENTF_KEYUP;
+        if ext {
+            dw |= KEYEVENTF_EXTENDEDKEY;
+        }
         inputs.push(INPUT {
             r#type: INPUT_KEYBOARD,
             Anonymous: INPUT_0 {
                 ki: KEYBDINPUT {
                     wVk: VIRTUAL_KEY(vk),
                     wScan: 0,
-                    dwFlags: KEYEVENTF_KEYUP,
+                    dwFlags: dw,
                     time: 0,
                     dwExtraInfo: 0,
                 },
@@ -1143,6 +1403,7 @@ struct BorderlessBeacon {
 
 struct BorderlessShared {
     running: Arc<AtomicBool>,
+    gen_running: Arc<Mutex<Option<Arc<AtomicBool>>>>,
     tcp_port: Arc<AtomicU16>,
     udp_port: Arc<AtomicU16>,
     hook_tid: Arc<AtomicU32>,
@@ -1152,14 +1413,19 @@ struct BorderlessShared {
     peers: Arc<Mutex<Vec<BorderlessPeer>>>,
     events: Arc<Mutex<Vec<BorderlessEvent>>>,
     active_peer_name: Arc<Mutex<Option<String>>>,
+    active_peer_id: Arc<Mutex<Option<String>>>,
     session_tx: Arc<Mutex<Option<SyncSender<WirePacket>>>>,
+    session_lock: Arc<Mutex<()>>,
+    active_session_id: Arc<AtomicU64>,
     session_stop: Arc<AtomicBool>,
+    last_received_clip: Arc<Mutex<(u64, u64)>>,
 }
 
 impl Clone for BorderlessShared {
     fn clone(&self) -> Self {
         Self {
             running: self.running.clone(),
+            gen_running: self.gen_running.clone(),
             tcp_port: self.tcp_port.clone(),
             udp_port: self.udp_port.clone(),
             hook_tid: self.hook_tid.clone(),
@@ -1169,8 +1435,12 @@ impl Clone for BorderlessShared {
             peers: self.peers.clone(),
             events: self.events.clone(),
             active_peer_name: self.active_peer_name.clone(),
+            active_peer_id: self.active_peer_id.clone(),
             session_tx: self.session_tx.clone(),
+            session_lock: self.session_lock.clone(),
+            active_session_id: self.active_session_id.clone(),
             session_stop: self.session_stop.clone(),
+            last_received_clip: self.last_received_clip.clone(),
         }
     }
 }
@@ -1190,6 +1460,7 @@ impl BorderlessController {
         Self {
             shared: BorderlessShared {
                 running: Arc::new(AtomicBool::new(false)),
+                gen_running: Arc::new(Mutex::new(None)),
                 tcp_port: Arc::new(AtomicU16::new(0)),
                 udp_port: Arc::new(AtomicU16::new(0)),
                 hook_tid: Arc::new(AtomicU32::new(0)),
@@ -1199,8 +1470,12 @@ impl BorderlessController {
                 peers: Arc::new(Mutex::new(Vec::new())),
                 events: Arc::new(Mutex::new(Vec::new())),
                 active_peer_name: Arc::new(Mutex::new(None)),
+                active_peer_id: Arc::new(Mutex::new(None)),
                 session_tx: Arc::new(Mutex::new(None)),
+                session_lock: Arc::new(Mutex::new(())),
+                active_session_id: Arc::new(AtomicU64::new(0)),
                 session_stop: Arc::new(AtomicBool::new(false)),
+                last_received_clip: Arc::new(Mutex::new((0, 0))),
             },
         }
     }
@@ -1274,6 +1549,12 @@ impl BorderlessController {
             .local_addr()
             .map(|a| a.port())
             .unwrap_or(BORDERLESS_TCP_PORT);
+        let gen_run = Arc::new(AtomicBool::new(true));
+        if let Ok(mut g) = self.shared.gen_running.lock() {
+            if let Some(prev) = g.replace(gen_run.clone()) {
+                prev.store(false, Ordering::Release);
+            }
+        }
         self.shared.tcp_port.store(actual_port, Ordering::Release);
         self.shared.running.store(true, Ordering::Release);
         self.shared.session_stop.store(false, Ordering::Release);
@@ -1308,16 +1589,17 @@ impl BorderlessController {
         // 1. TCP Listener Thread
         {
             let st = self.shared.clone();
+            let gen_tcp = gen_run.clone();
             let _ = std::thread::Builder::new()
                 .name("quanamic-borderless-tcp".into())
                 .stack_size(256 * 1024)
                 .spawn(move || {
                     for incoming in listener.incoming() {
-                        if !st.running.load(Ordering::Acquire) {
+                        if !gen_tcp.load(Ordering::Acquire) {
                             break;
                         }
                         if let Ok(stream) = incoming {
-                            if !st.running.load(Ordering::Acquire) {
+                            if !gen_tcp.load(Ordering::Acquire) {
                                 break;
                             }
                             let peer_ip = stream
@@ -1341,14 +1623,19 @@ impl BorderlessController {
                                 });
                         }
                     }
-                    st.running.store(false, Ordering::Release);
-                    st.tcp_port.store(0, Ordering::Release);
+                    let _ = st.tcp_port.compare_exchange(
+                        actual_port,
+                        0,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    );
                 });
         }
 
         // 2. UDP Discovery Thread (0% idle CPU via kernel-blocked recv_from)
         {
             let st = self.shared.clone();
+            let gen_udp = gen_run.clone();
             if let Ok(sock) = UdpSocket::bind(("0.0.0.0", BORDERLESS_UDP_PORT))
                 .or_else(|_| UdpSocket::bind(("0.0.0.0", 0)))
             {
@@ -1362,16 +1649,19 @@ impl BorderlessController {
                     .stack_size(256 * 1024)
                     .spawn(move || {
                         let mut buf = [0u8; 512];
-                        while st.running.load(Ordering::Acquire) {
+                        while gen_udp.load(Ordering::Acquire) {
                             let Ok((n, src)) = sock.recv_from(&mut buf) else {
-                                if !st.running.load(Ordering::Acquire) {
+                                if !gen_udp.load(Ordering::Acquire) {
                                     break;
                                 }
                                 std::thread::sleep(Duration::from_millis(80));
                                 continue;
                             };
-                            if !st.running.load(Ordering::Acquire) || n < 8 {
+                            if !gen_udp.load(Ordering::Acquire) {
                                 break;
+                            }
+                            if n < 8 {
+                                continue;
                             }
                             let Ok(pkt) = serde_json::from_slice::<BorderlessBeacon>(&buf[..n]) else {
                                 continue;
@@ -1429,7 +1719,12 @@ impl BorderlessController {
                                 }
                             }
                         }
-                        st.udp_port.store(0, Ordering::Release);
+                        let _ = st.udp_port.compare_exchange(
+                            uport,
+                            0,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        );
                     });
             }
         }
@@ -1437,16 +1732,23 @@ impl BorderlessController {
         // 3. Dedicated Win32 Low-Level Input Hook Thread (skipped in headless unit tests)
         if install_hooks {
             let st = self.shared.clone();
+            let gen_hook = gen_run;
             let _ = std::thread::Builder::new()
                 .name("quanamic-borderless-hooks".into())
                 .stack_size(256 * 1024)
                 .spawn(move || unsafe {
+                    let mut msg = MSG::default();
+                    // Force Win32 message queue creation BEFORE publishing hook_tid so PostThreadMessageW(WM_QUIT) never races!
+                    let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
                     let tid = GetCurrentThreadId();
                     st.hook_tid.store(tid, Ordering::Release);
+                    if !gen_hook.load(Ordering::Acquire) {
+                        let _ = st.hook_tid.compare_exchange(tid, 0, Ordering::AcqRel, Ordering::Acquire);
+                        return;
+                    }
                     let mh = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook_proc), None, 0).ok();
                     let kh = SetWindowsHookExW(WH_KEYBOARD_LL, Some(kbd_hook_proc), None, 0).ok();
-                    let mut msg = MSG::default();
-                    while st.running.load(Ordering::Acquire) {
+                    while gen_hook.load(Ordering::Acquire) {
                         let r = GetMessageW(&mut msg, None, 0, 0).0;
                         if r <= 0 {
                             break;
@@ -1460,7 +1762,12 @@ impl BorderlessController {
                     if let Some(h) = kh {
                         let _ = UnhookWindowsHookEx(h);
                     }
-                    st.hook_tid.store(0, Ordering::Release);
+                    let _ = st.hook_tid.compare_exchange(
+                        tid,
+                        0,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    );
                 });
         }
 
@@ -1471,14 +1778,30 @@ impl BorderlessController {
     /// Cleanly stops Borderless KVM, unhooks Win32 hooks immediately, and releases any remote capture.
     pub fn stop(&self) {
         release_remote_to_local(None);
-        hook_rt().peer_connected.store(false, Ordering::Release);
-        if let Ok(mut tx) = hook_rt().tx.lock() {
-            *tx = None;
+        {
+            let _guard = self.shared.session_lock.lock();
+            self.shared.active_session_id.fetch_add(1, Ordering::AcqRel);
+            self.shared.session_stop.store(true, Ordering::Release);
+            hook_rt().hook_session_id.fetch_add(1, Ordering::AcqRel);
+            hook_rt().peer_connected.store(false, Ordering::Release);
+            if let Ok(mut tx) = hook_rt().tx.lock() {
+                *tx = None;
+            }
+            if let Ok(mut tx) = self.shared.session_tx.lock() {
+                *tx = None;
+            }
+            if let Ok(mut g) = self.shared.active_peer_name.lock() {
+                *g = None;
+            }
+            if let Ok(mut g) = self.shared.active_peer_id.lock() {
+                *g = None;
+            }
         }
-        if let Ok(mut tx) = self.shared.session_tx.lock() {
-            *tx = None;
+        if let Ok(mut g) = self.shared.gen_running.lock() {
+            if let Some(prev) = g.take() {
+                prev.store(false, Ordering::Release);
+            }
         }
-        self.shared.session_stop.store(true, Ordering::Release);
         if !self.shared.running.swap(false, Ordering::AcqRel) {
             return;
         }
@@ -1498,9 +1821,6 @@ impl BorderlessController {
             if let Ok(s) = UdpSocket::bind("127.0.0.1:0") {
                 let _ = s.send_to(b"0", ("127.0.0.1", uport));
             }
-        }
-        if let Ok(mut g) = self.shared.active_peer_name.lock() {
-            *g = None;
         }
         if let Ok(mut g) = self.shared.peers.lock() {
             for p in g.iter_mut() {
@@ -1614,6 +1934,27 @@ impl BorderlessController {
         release_remote_to_local(None);
     }
 
+    /// Records externally received clipboard text so Borderless never echoes it back.
+    pub fn mark_clipboard_received(&self, text: &str) {
+        record_received_clip(&self.shared.last_received_clip, text);
+    }
+
+    /// Returns `true` if `text` should be synced to the connected Borderless peer (suppressing ping-pong loops).
+    pub fn should_sync_clipboard(&self, text: &str) -> bool {
+        let trimmed = text.trim();
+        if trimmed.is_empty() || trimmed.len() > MAX_FRAME_LEN - 4 {
+            return false;
+        }
+        let h = fnv1a_64(trimmed.as_bytes());
+        let now = now_ms();
+        if let Ok(g) = self.shared.last_received_clip.lock() {
+            if g.0 == h && now.saturating_sub(g.1) < CLIP_LOOP_WINDOW_MS {
+                return false;
+            }
+        }
+        true
+    }
+
     /// Pushes local clipboard text across the active Borderless encrypted channel.
     pub fn send_clipboard(&self, text: &str) {
         let trimmed = text.trim();
@@ -1681,28 +2022,64 @@ fn run_session_loop(
     let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
 
     let (tx, rx) = mpsc::sync_channel::<WirePacket>(512);
-    if let Ok(mut g) = st.session_tx.lock() {
-        *g = Some(tx.clone());
-    }
-    if let Ok(mut g) = hook_rt().tx.lock() {
-        *g = Some(tx.clone());
-    }
-    hook_rt().peer_connected.store(true, Ordering::Release);
-    if let Ok(mut g) = st.active_peer_name.lock() {
-        *g = Some(peer_name.clone());
-    }
-    upsert_borderless_peer(
-        &st.peers,
-        BorderlessPeer {
-            device_id: peer_id.clone(),
-            name: peer_name.clone(),
-            ip: peer_ip.clone(),
-            port: peer_port,
-            connected: true,
-            manual: !as_server,
-            last_seen_ms: now_ms(),
-        },
-    );
+    let (my_sid, my_hook_sid) = {
+        let Ok(_act_guard) = st.session_lock.lock() else {
+            return;
+        };
+        if st.session_stop.load(Ordering::Acquire) || (as_server && !st.running.load(Ordering::Acquire)) {
+            return;
+        }
+        // Simultaneous-connect glare tie-breaker: if already connected to the SAME peer_id,
+        // deterministically keep the socket initiated by the lexicographically smaller device_id.
+        let same_peer_live = st
+            .active_peer_id
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .map(|aid| aid == peer_id)
+            .unwrap_or(false)
+            && st.session_tx.lock().map(|g| g.is_some()).unwrap_or(false);
+        if same_peer_live {
+            let keep_server = my_id > peer_id;
+            if as_server != keep_server {
+                return;
+            }
+        }
+
+        let sid = st.active_session_id.fetch_add(1, Ordering::AcqRel) + 1;
+        let hsid = hook_rt().hook_session_id.fetch_add(1, Ordering::AcqRel) + 1;
+        if let Ok(mut g) = st.session_tx.lock() {
+            *g = Some(tx.clone());
+        }
+        if let Ok(mut g) = hook_rt().tx.lock() {
+            *g = Some(tx.clone());
+        }
+        hook_rt().peer_connected.store(true, Ordering::Release);
+        if let Ok(mut g) = st.active_peer_name.lock() {
+            *g = Some(peer_name.clone());
+        }
+        if let Ok(mut g) = st.active_peer_id.lock() {
+            *g = Some(peer_id.clone());
+        }
+        if let Ok(mut peers) = st.peers.lock() {
+            for p in peers.iter_mut() {
+                p.connected = false;
+            }
+        }
+        upsert_borderless_peer(
+            &st.peers,
+            BorderlessPeer {
+                device_id: peer_id.clone(),
+                name: peer_name.clone(),
+                ip: peer_ip.clone(),
+                port: peer_port,
+                connected: true,
+                manual: !as_server,
+                last_seen_ms: now_ms(),
+            },
+        );
+        (sid, hsid)
+    };
     let snap = st.peers.lock().map(|g| g.clone()).unwrap_or_default();
     push_borderless_event(&st.events, BorderlessEvent::PeersUpdated(snap), hwnd, wm_notify);
     push_borderless_event(
@@ -1727,6 +2104,7 @@ fn run_session_loop(
             let mut last_hb = Instant::now();
             while alive_w.load(Ordering::Acquire)
                 && !st_w.session_stop.load(Ordering::Acquire)
+                && st_w.active_session_id.load(Ordering::Acquire) == my_sid
             {
                 match rx.recv_timeout(Duration::from_millis(400)) {
                     Ok(pkt) => {
@@ -1751,17 +2129,19 @@ fn run_session_loop(
             alive_w.store(false, Ordering::Release);
         });
 
-    // Reader loop: decrypts incoming frames and injects via SendInput (or handles ReturnEdge)
+    // Reader loop: stateful buffered FrameReader decrypts frames and injects via SendInput
     let mut rx_cipher = cipher;
-    let mut held_keys: HashSet<(u16, u16)> = HashSet::new();
+    let mut reader = FrameReader::new();
+    let mut held_keys: HashSet<(u16, u16, bool)> = HashSet::new();
     let mut return_edge_side: Option<u8> = None;
     let mut last_rx = Instant::now();
 
     while sess_alive.load(Ordering::Acquire)
         && !st.session_stop.load(Ordering::Acquire)
+        && st.active_session_id.load(Ordering::Acquire) == my_sid
     {
-        match read_encrypted_frame(&mut stream, &mut rx_cipher) {
-            Ok(Some(pt)) => {
+        match reader.poll_frame(&mut stream, &mut rx_cipher) {
+            FrameReadStatus::Frame(pt) => {
                 last_rx = Instant::now();
                 if let Some(pkt) = WirePacket::decode(&pt) {
                     match pkt {
@@ -1772,6 +2152,7 @@ fn run_session_loop(
                             release_remote_to_local(Some((return_edge, norm_pos)));
                         }
                         WirePacket::ClipboardSync { text } => {
+                            record_received_clip(&st.last_received_clip, &text);
                             push_borderless_event(
                                 &st.events,
                                 BorderlessEvent::ClipboardReceived {
@@ -1797,57 +2178,65 @@ fn run_session_loop(
                     }
                 }
             }
-            Ok(None) => {
-                // Invalid MAC / tampered frame -> drop session immediately
-                break;
-            }
-            Err(ref e)
-                if e.kind() == std::io::ErrorKind::WouldBlock
-                    || e.kind() == std::io::ErrorKind::TimedOut =>
-            {
+            FrameReadStatus::Timeout => {
                 if last_rx.elapsed() > Duration::from_secs(6) {
                     break;
                 }
             }
-            Err(_) => break,
+            FrameReadStatus::Eof | FrameReadStatus::ProtocolError => break,
         }
     }
 
-    // Fail-safe cleanup: ALWAYS release local capture and any held keys!
+    // Fail-safe cleanup: ALWAYS release local held keys; ONLY clear shared session state
+    // if a newer session hasn't already superseded this one (serialized via session_lock)!
     sess_alive.store(false, Ordering::Release);
     release_held_keys_locally(&mut held_keys);
-    release_remote_to_local(None);
-    hook_rt().peer_connected.store(false, Ordering::Release);
-    if let Ok(mut g) = st.session_tx.lock() {
-        *g = None;
-    }
-    if let Ok(mut g) = hook_rt().tx.lock() {
-        *g = None;
-    }
-    if let Ok(mut g) = st.active_peer_name.lock() {
-        *g = None;
-    }
-    if let Ok(mut g) = st.peers.lock() {
-        for p in g.iter_mut() {
-            if p.device_id == peer_id {
-                p.connected = false;
+    let is_still_current_ctrl = {
+        let _act_guard = st.session_lock.lock();
+        if hook_rt().hook_session_id.load(Ordering::Acquire) == my_hook_sid {
+            release_remote_to_local(None);
+            hook_rt().peer_connected.store(false, Ordering::Release);
+            if let Ok(mut g) = hook_rt().tx.lock() {
+                *g = None;
             }
         }
-    }
+        let still_ctrl = st.active_session_id.load(Ordering::Acquire) == my_sid;
+        if still_ctrl {
+            if let Ok(mut g) = st.session_tx.lock() {
+                *g = None;
+            }
+            if let Ok(mut g) = st.active_peer_name.lock() {
+                *g = None;
+            }
+            if let Ok(mut g) = st.active_peer_id.lock() {
+                *g = None;
+            }
+            if let Ok(mut g) = st.peers.lock() {
+                for p in g.iter_mut() {
+                    if p.device_id == peer_id {
+                        p.connected = false;
+                    }
+                }
+            }
+        }
+        still_ctrl
+    };
     if let Ok(h) = writer_handle {
         let _ = h.join();
     }
-    let snap = st.peers.lock().map(|g| g.clone()).unwrap_or_default();
-    push_borderless_event(&st.events, BorderlessEvent::PeersUpdated(snap), hwnd, wm_notify);
-    push_borderless_event(
-        &st.events,
-        BorderlessEvent::PeerDisconnected {
-            peer_name,
-            reason: "Disconnected".to_string(),
-        },
-        hwnd,
-        wm_notify,
-    );
+    if is_still_current_ctrl {
+        let snap = st.peers.lock().map(|g| g.clone()).unwrap_or_default();
+        push_borderless_event(&st.events, BorderlessEvent::PeersUpdated(snap), hwnd, wm_notify);
+        push_borderless_event(
+            &st.events,
+            BorderlessEvent::PeerDisconnected {
+                peer_name,
+                reason: "Disconnected".to_string(),
+            },
+            hwnd,
+            wm_notify,
+        );
+    }
 }
 
 pub fn parse_borderless_host(raw: &str) -> Option<(String, u16)> {
@@ -1863,6 +2252,25 @@ pub fn parse_borderless_host(raw: &str) -> Option<(String, u16)> {
         return None;
     }
     Some((ip_str, port))
+}
+
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+fn record_received_clip(slot: &Arc<Mutex<(u64, u64)>>, text: &str) {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    if let Ok(mut g) = slot.lock() {
+        *g = (fnv1a_64(trimmed.as_bytes()), now_ms());
+    }
 }
 
 fn now_ms() -> u64 {
@@ -1943,8 +2351,8 @@ mod tests {
     fn unit_session_cipher_seals_opens_and_blocks_tamper_and_replay() {
         let n_cli = [7u8; 16];
         let n_srv = [9u8; 16];
-        let mut tx = SessionCipher::derive("QN7K-9M2P-X4V8-R3T6", &n_cli, &n_srv);
-        let mut rx = SessionCipher::derive("QN7K-9M2P-X4V8-R3T6", &n_cli, &n_srv);
+        let mut tx = SessionCipher::derive("QN7K-9M2P-X4V8-R3T6", &n_cli, &n_srv, false);
+        let mut rx = SessionCipher::derive("qn7k-9m2p-x4v8-r3t6", &n_cli, &n_srv, true);
 
         let wire = WirePacket::KeyEvent {
             vk: 0x41,
@@ -1958,9 +2366,12 @@ mod tests {
         let ct = &frame[10..10 + len];
         let tag: [u8; 8] = frame[10 + len..18 + len].try_into().unwrap();
 
-        // Must decrypt cleanly once
+        // Must decrypt cleanly once on opposite direction (case-insensitive key)
         let pt = rx.open_frame(seq, ct, &tag).expect("valid frame");
         assert_eq!(pt, wire);
+
+        // Same-direction reflection (client frame fed back to client) must fail MAC!
+        assert!(tx.open_frame(seq, ct, &tag).is_none());
 
         // Replaying the same sequence must fail
         assert!(rx.open_frame(seq, ct, &tag).is_none());
@@ -1972,6 +2383,149 @@ mod tests {
         bad_ct[0] ^= 0x01;
         let tag2: [u8; 8] = frame2[10 + len..18 + len].try_into().unwrap();
         assert!(rx.open_frame(seq2, &bad_ct, &tag2).is_none());
+    }
+
+    #[test]
+    fn unit_frame_reader_handles_partial_timeouts_and_coalesced_frames() {
+        struct ChunkedReader {
+            steps: Vec<Result<Vec<u8>, std::io::ErrorKind>>,
+            idx: usize,
+        }
+        impl Read for ChunkedReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.idx >= self.steps.len() {
+                    return Ok(0);
+                }
+                let step = &self.steps[self.idx];
+                self.idx += 1;
+                match step {
+                    Ok(bytes) => {
+                        let n = bytes.len().min(buf.len());
+                        buf[..n].copy_from_slice(&bytes[..n]);
+                        Ok(n)
+                    }
+                    Err(kind) => Err(std::io::Error::new(*kind, "simulated jitter")),
+                }
+            }
+        }
+
+        let n_cli = [3u8; 16];
+        let n_srv = [5u8; 16];
+        let mut cli = SessionCipher::derive("TEST-FRAME-READER", &n_cli, &n_srv, false);
+        let mut srv = SessionCipher::derive("TEST-FRAME-READER", &n_cli, &n_srv, true);
+
+        let f1 = cli.seal_frame(&WirePacket::MouseMoveRel { dx: 12, dy: -7 }.encode());
+        let f2 = cli.seal_frame(&WirePacket::MouseButton { btn: 0, down: true }.encode());
+
+        // Split f1 across timeouts, then coalesce tail of f1 + full f2 in one read!
+        let mut tail_plus_f2 = f1[7..].to_vec();
+        tail_plus_f2.extend_from_slice(&f2);
+
+        let mut mock = ChunkedReader {
+            steps: vec![
+                Ok(f1[..3].to_vec()),
+                Err(std::io::ErrorKind::TimedOut),
+                Ok(f1[3..7].to_vec()),
+                Err(std::io::ErrorKind::WouldBlock),
+                Ok(tail_plus_f2),
+            ],
+            idx: 0,
+        };
+
+        let mut fr = FrameReader::new();
+        assert_eq!(fr.poll_frame(&mut mock, &mut srv), FrameReadStatus::Timeout);
+        assert_eq!(fr.poll_frame(&mut mock, &mut srv), FrameReadStatus::Timeout);
+
+        let FrameReadStatus::Frame(pt1) = fr.poll_frame(&mut mock, &mut srv) else {
+            panic!("expected frame 1 after partial timeouts");
+        };
+        assert_eq!(
+            WirePacket::decode(&pt1),
+            Some(WirePacket::MouseMoveRel { dx: 12, dy: -7 })
+        );
+
+        let FrameReadStatus::Frame(pt2) = fr.poll_frame(&mut mock, &mut srv) else {
+            panic!("expected coalesced frame 2 immediately from buffer");
+        };
+        assert_eq!(
+            WirePacket::decode(&pt2),
+            Some(WirePacket::MouseButton { btn: 0, down: true })
+        );
+    }
+
+    #[test]
+    fn unit_park_settle_drops_edge_teleport_and_passes_real_deltas() {
+        let awaiting = AtomicBool::new(true);
+        let armed = 10_000u64;
+        // Stale pre-park edge event (1919 vs park 960 -> +959px) 5ms after transition MUST be dropped
+        assert_eq!(
+            filter_parked_mouse_delta(1919, 540, 960, 540, &awaiting, armed, armed + 5),
+            None
+        );
+        assert!(awaiting.load(Ordering::Acquire));
+
+        // First real small movement near park center settles and forwards cleanly
+        assert_eq!(
+            filter_parked_mouse_delta(968, 536, 960, 540, &awaiting, armed, armed + 12),
+            Some((8, -4))
+        );
+        assert!(!awaiting.load(Ordering::Acquire));
+
+        // Subsequent fast flick passes through cleanly once settled
+        assert_eq!(
+            filter_parked_mouse_delta(1260, 540, 960, 540, &awaiting, armed, armed + 20),
+            Some((300, 0))
+        );
+    }
+
+    #[test]
+    fn unit_tracked_mods_emergency_escape_works_when_async_state_is_false() {
+        // Simulates real WH_KEYBOARD_LL where swallowed Ctrl & Alt return async_ctrl=false, async_alt=false!
+        let mods = AtomicU8::new(0);
+        assert!(!update_mod_mask_and_check_escape(&mods, VK_LCONTROL.0, true, false, false, true));
+        assert!(!update_mod_mask_and_check_escape(&mods, VK_LMENU.0, true, false, false, true));
+        // Pressing Home while both tracked modifiers are held MUST trigger escape even with async=false!
+        assert!(update_mod_mask_and_check_escape(&mods, VK_HOME.0, true, false, false, true));
+        // Also works with Esc
+        assert!(update_mod_mask_and_check_escape(&mods, VK_ESCAPE.0, true, false, false, true));
+        // Releasing Alt must prevent escape
+        assert!(!update_mod_mask_and_check_escape(&mods, VK_LMENU.0, false, false, false, true));
+        assert!(!update_mod_mask_and_check_escape(&mods, VK_HOME.0, true, false, false, true));
+    }
+
+    #[test]
+    fn unit_frame_reader_accepts_max_32kib_coalesced_frame() {
+        let n_cli = [11u8; 16];
+        let n_srv = [22u8; 16];
+        let mut cli = SessionCipher::derive("MAX-FRAME-KEY", &n_cli, &n_srv, false);
+        let mut srv = SessionCipher::derive("MAX-FRAME-KEY", &n_cli, &n_srv, true);
+
+        let huge_text = "A".repeat(MAX_FRAME_LEN - 4);
+        let f1 = cli.seal_frame(&WirePacket::ClipboardSync { text: huge_text.clone() }.encode());
+        let f2 = cli.seal_frame(&WirePacket::Heartbeat.encode());
+        let mut combined = f1;
+        combined.extend_from_slice(&f2);
+
+        let mut cursor = std::io::Cursor::new(combined);
+        let mut fr = FrameReader::new();
+        let FrameReadStatus::Frame(pt1) = fr.poll_frame(&mut cursor, &mut srv) else {
+            panic!("max-size coalesced clipboard frame must NOT trigger ProtocolError");
+        };
+        assert_eq!(WirePacket::decode(&pt1), Some(WirePacket::ClipboardSync { text: huge_text }));
+        let FrameReadStatus::Frame(pt2) = fr.poll_frame(&mut cursor, &mut srv) else {
+            panic!("coalesced heartbeat after max frame must decode cleanly");
+        };
+        assert_eq!(WirePacket::decode(&pt2), Some(WirePacket::Heartbeat));
+    }
+
+    #[test]
+    fn unit_csprng_nonces_and_keys_are_unique() {
+        let n1 = generate_nonce_16();
+        let n2 = generate_nonce_16();
+        assert_ne!(n1, n2, "CSPRNG nonces must never repeat on rapid consecutive calls");
+        let k1 = generate_security_key();
+        let k2 = generate_security_key();
+        assert_ne!(k1, k2, "CSPRNG security keys must be unique");
     }
 
     #[test]
@@ -2088,8 +2642,54 @@ mod tests {
             std::thread::sleep(Duration::from_millis(40));
         }
         assert!(got_clip, "Server must decrypt incoming Borderless clipboard packet");
+        assert!(
+            !server.should_sync_clipboard("Encrypted Borderless Hello!"),
+            "Anti-loop guard must suppress echoing received Borderless clipboard"
+        );
+        assert!(
+            server.should_sync_clipboard("Fresh local text"),
+            "Anti-loop guard must allow distinct local clipboard text"
+        );
 
+        // 3. Session replacement guard: a 2nd connection supersedes session 1 cleanly without losing state
+        let cli2 = BorderlessController::new();
+        cli2.configure("cli-id-2", "LAPTOP-CLI-2", key, EDGE_LEFT, false);
+        cli2.connect_to_peer(&format!("127.0.0.1:{port}"), HWND(std::ptr::null_mut()), 0);
+        let mut connected2 = false;
+        for _ in 0..40 {
+            for ev in cli2.take_events() {
+                if matches!(ev, BorderlessEvent::PeerConnected { .. }) {
+                    connected2 = true;
+                }
+            }
+            if connected2 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(40));
+        }
+        assert!(connected2, "Second client session should connect cleanly");
+        // Stop old session 1 -> MUST NOT wipe session 2 on server!
         good_cli.stop();
+        std::thread::sleep(Duration::from_millis(120));
+
+        cli2.send_clipboard("Session 2 still alive!");
+        let mut got_clip2 = false;
+        for _ in 0..40 {
+            for ev in server.take_events() {
+                if let BorderlessEvent::ClipboardReceived { text, .. } = ev {
+                    if text == "Session 2 still alive!" {
+                        got_clip2 = true;
+                    }
+                }
+            }
+            if got_clip2 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(40));
+        }
+        assert!(got_clip2, "Stopping old session must NOT kill superseded active session");
+
+        cli2.stop();
         server.stop();
     }
 }

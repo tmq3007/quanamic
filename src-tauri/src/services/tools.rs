@@ -230,7 +230,7 @@ pub fn read_clipboard_text() -> Option<String> {
             let ptr = GlobalLock(hglobal) as *const u16;
             if !ptr.is_null() {
                 let mut len = 0usize;
-                while len < 1024 && *ptr.add(len) != 0 {
+                while len < 32_768 && *ptr.add(len) != 0 {
                     len += 1;
                 }
                 if len > 0 {
