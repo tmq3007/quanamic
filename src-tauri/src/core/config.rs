@@ -120,6 +120,8 @@ pub struct AppConfig {
     pub borderless_remote_edge: u8, // 0=Left, 1=Right, 2=Top, 3=Bottom
     pub borderless_wrap_mouse: bool,
     pub borderless_share_clipboard: bool,
+    #[serde(default)]
+    pub borderless_last_peer: String,
 }
 
 impl Default for AppConfig {
@@ -257,6 +259,7 @@ impl Default for AppConfig {
             borderless_remote_edge: crate::services::borderless::EDGE_RIGHT,
             borderless_wrap_mouse: false,
             borderless_share_clipboard: true,
+            borderless_last_peer: String::new(),
         }
     }
 }

@@ -2,40 +2,56 @@
 //
 // Standalone, zero-dependency pure-Rust implementation inspired by Microsoft PowerToys Mouse Without Borders:
 // - 0.00% idle CPU & ZERO Win32 hooks installed when disabled.
-// - Dedicated Win32 low-level hook thread (`WH_MOUSE_LL` + `WH_KEYBOARD_LL`) with lock-free bounded channel
-//   so network I/O NEVER stalls Windows' 300ms LowLevelHooksTimeout.
+// - Dedicated high-priority Win32 low-level hook thread (`WH_MOUSE_LL` + `WH_KEYBOARD_LL`) with lock-free
+//   atomic delta coalescing so 1000Hz–8000Hz gaming mice NEVER flood Wi-Fi TCP or stall LowLevelHooksTimeout.
+// - 1:1 pixel-exact remote cursor injection (zero double pointer-acceleration lag) + UIPI-resilient virtual
+//   cursor tracking so elevated Admin windows on the remote PC NEVER trap the cursor.
+// - True multi-monitor & fractional High-DPI (125%/150%/175%) exterior border detection with anti-bounce
+//   edge hysteresis, symmetric bidirectional LayoutSync, multi-NIC LAN discovery, and Condvar auto-reconnect.
 // - Pure-Rust SHA-256 + HMAC-SHA256 challenge-response handshake & authenticated CTR stream encryption
 //   (Security Key is NEVER transmitted over the LAN; keystrokes/passwords stay encrypted end-to-end).
 // - Guaranteed anti-lockout escape hotkeys (`Ctrl + Alt + Home` or `Ctrl + Alt + Esc`) + automatic
-//   `ReleaseAllKeys` on every transition or disconnect so modifier keys NEVER get stuck.
+//   `ReleaseAllKeys` (keyboard + mouse buttons) on every transition or disconnect.
 
 use std::collections::HashSet;
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU16, AtomicU32, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{
+    AtomicBool, AtomicI32, AtomicU16, AtomicU32, AtomicU64, AtomicU8, Ordering,
+};
 use std::sync::mpsc::{self, SyncSender};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
-use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    MONITOR_DEFAULTTONULL, MONITOR_DEFAULTTOPRIMARY,
+};
+use windows::Win32::NetworkManagement::IpHelper::{GetIpAddrTable, MIB_IPADDRTABLE};
+use windows::Win32::System::Threading::{
+    GetCurrentThread, GetCurrentThreadId, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+    THREAD_PRIORITY_HIGHEST,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
-    KEYBD_EVENT_FLAGS, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, MOUSEEVENTF_HWHEEL,
-    MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP,
-    MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_WHEEL,
-    MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT, VIRTUAL_KEY, VK_CONTROL, VK_ESCAPE, VK_HOME,
-    VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN,
+    KEYBD_EVENT_FLAGS, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, MOUSEEVENTF_ABSOLUTE,
+    MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN,
+    MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
+    MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT,
+    VIRTUAL_KEY, VK_CONTROL, VK_ESCAPE, VK_HOME, VK_LBUTTON, VK_LCONTROL, VK_LMENU, VK_LSHIFT,
+    VK_LWIN, VK_MBUTTON, VK_MENU, VK_RBUTTON, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, DispatchMessageW, GetCursorPos, GetMessageW, GetSystemMetrics, PeekMessageW,
-    PostMessageW, PostThreadMessageW, SetCursorPos, SetWindowsHookExW, TranslateMessage,
-    UnhookWindowsHookEx, HHOOK, KBDLLHOOKSTRUCT, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE, SM_CXSCREEN,
-    SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
-    WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_QUIT,
-    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN, WM_XBUTTONUP,
+    CallNextHookEx, ClipCursor, DispatchMessageW, GetCursorPos, GetMessageW, GetSystemMetrics,
+    PeekMessageW, PostMessageW, PostThreadMessageW, SetCursorPos, SetWindowsHookExW,
+    TranslateMessage, UnhookWindowsHookEx, HHOOK, KBDLLHOOKSTRUCT, MSG, MSLLHOOKSTRUCT,
+    PM_NOREMOVE, SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN,
+    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_APP, WM_KEYDOWN,
+    WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN,
+    WM_SYSKEYUP, WM_XBUTTONDOWN, WM_XBUTTONUP,
 };
 
 #[link(name = "advapi32")]
@@ -73,15 +89,23 @@ fn fill_csprng(buf: &mut [u8]) {
 pub const BORDERLESS_TCP_PORT: u16 = 47831;
 pub const BORDERLESS_UDP_PORT: u16 = 47832;
 const BORDERLESS_MCAST: Ipv4Addr = Ipv4Addr::new(239, 255, 47, 83);
+const WM_HOOK_REFRESH: u32 = WM_APP + 41;
 
 const MAGIC_CHALLENGE: &[u8; 4] = b"QBL1";
 const MAX_FRAME_LEN: usize = 32 * 1024;
 const HEARTBEAT_INTERVAL_MS: u64 = 1500;
-const PEER_TTL_MS: u64 = 15_000;
-const EDGE_COOLDOWN_MS: u64 = 260;
+const SESSION_RX_TIMEOUT_SECS: u64 = 10;
+const PEER_TTL_MS: u64 = 20_000;
+const EDGE_COOLDOWN_MS: u64 = 200;
 const CLIP_LOOP_WINDOW_MS: u64 = 4_000;
 const PARK_SETTLE_MAX_MS: u64 = 120;
 const PARK_JUMP_THRESHOLD_PX: i32 = 220;
+const ENTRY_INSET_PX: i32 = 18;
+const EDGE_CROSS_EVENTS_REQUIRED: u8 = 2;
+const EDGE_CORNER_EXTRA_EVENTS: u8 = 3;
+const RETURN_GRACE_MS: u64 = 180;
+const RETURN_PUSH_GRACE_PX: i32 = 32;
+const RETURN_PUSH_NORMAL_PX: i32 = 8;
 
 // Wire opcodes
 const OP_MOUSE_MOVE_REL: u8 = 0x01;
@@ -93,6 +117,7 @@ const OP_RETURN_EDGE: u8 = 0x06;
 const OP_RELEASE_ALL_KEYS: u8 = 0x07;
 const OP_HEARTBEAT: u8 = 0x08;
 const OP_CLIPBOARD_SYNC: u8 = 0x09;
+const OP_LAYOUT_SYNC: u8 = 0x0A;
 
 // Edge identifiers: where the remote PC is positioned relative to the host PC
 pub const EDGE_LEFT: u8 = 0;
@@ -110,6 +135,30 @@ pub fn opposite_edge(edge: u8) -> u8 {
     }
 }
 
+/// Normalizes a Security Key so dashes, spaces, and case differences never cause false mismatches.
+pub fn normalize_security_key(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| !c.is_whitespace() && !c.is_control() && *c != '-')
+        .flat_map(|c| c.to_uppercase())
+        .collect()
+}
+
+/// Zero-knowledge 64-bit HMAC tag allowing LAN peers with identical keys to auto-connect safely
+/// without ever exposing or transmitting the Security Key.
+pub fn compute_key_fingerprint(security_key: &str) -> String {
+    let norm = normalize_security_key(security_key);
+    if norm.is_empty() {
+        return String::new();
+    }
+    let tag = hmac_sha256(norm.as_bytes(), b"quanamic-borderless-kf-v1");
+    let mut out = String::with_capacity(16);
+    for &b in &tag[..8] {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BorderlessPeer {
     pub device_id: String,
@@ -118,6 +167,7 @@ pub struct BorderlessPeer {
     pub port: u16,
     pub connected: bool,
     pub manual: bool,
+    pub key_match: bool,
     pub last_seen_ms: u64,
 }
 
@@ -127,6 +177,7 @@ pub enum BorderlessEvent {
     PeerConnected {
         peer_name: String,
         peer_ip: String,
+        peer_port: u16,
     },
     PeerDisconnected {
         peer_name: String,
@@ -134,6 +185,10 @@ pub enum BorderlessEvent {
     },
     ControlChanged {
         remote_peer_name: Option<String>,
+    },
+    LayoutSynced {
+        remote_edge: u8,
+        wrap_mouse: bool,
     },
     ClipboardReceived {
         text: String,
@@ -155,6 +210,7 @@ pub enum WirePacket {
     ReleaseAllKeys,
     Heartbeat,
     ClipboardSync { text: String },
+    LayoutSync { peer_edge: u8, wrap_mouse: bool },
 }
 
 impl WirePacket {
@@ -211,6 +267,14 @@ impl WirePacket {
                 out.extend_from_slice(&len.to_le_bytes());
                 out.extend_from_slice(&bytes[..len as usize]);
             }
+            WirePacket::LayoutSync {
+                peer_edge,
+                wrap_mouse,
+            } => {
+                out.push(OP_LAYOUT_SYNC);
+                out.push((*peer_edge).min(3));
+                out.push(u8::from(*wrap_mouse));
+            }
         }
         out
     }
@@ -253,6 +317,10 @@ impl WirePacket {
                 let text = String::from_utf8_lossy(&raw[3..3 + len]).to_string();
                 Some(WirePacket::ClipboardSync { text })
             }
+            OP_LAYOUT_SYNC if raw.len() == 3 => Some(WirePacket::LayoutSync {
+                peer_edge: raw[1].min(3),
+                wrap_mouse: raw[2] != 0,
+            }),
             _ => None,
         }
     }
@@ -397,7 +465,7 @@ impl SessionCipher {
         server_nonce: &[u8; 16],
         is_server: bool,
     ) -> Self {
-        let norm_key = security_key.trim().to_ascii_uppercase();
+        let norm_key = normalize_security_key(security_key);
         let key_bytes = norm_key.as_bytes();
         let derive_dir = |label: &[u8]| -> [u8; 32] {
             let mut seed = Vec::with_capacity(label.len() + 32);
@@ -456,17 +524,24 @@ impl SessionCipher {
     }
 
     pub fn seal_frame(&mut self, plaintext: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(2 + 8 + plaintext.len() + 8);
+        self.seal_frame_into(plaintext, &mut out);
+        out
+    }
+
+    pub fn seal_frame_into(&mut self, plaintext: &[u8], out: &mut Vec<u8>) {
         let seq = self.tx_seq;
         self.tx_seq = self.tx_seq.wrapping_add(1);
-        let mut ct = plaintext.to_vec();
-        Self::keystream_xor(&self.tx_enc_key, seq, &mut ct);
-        let tag = Self::frame_tag(&self.tx_mac_key, seq, &ct);
-        let mut out = Vec::with_capacity(2 + 8 + ct.len() + 8);
-        out.extend_from_slice(&(ct.len() as u16).to_le_bytes());
+        let start = out.len();
+        out.extend_from_slice(&(plaintext.len() as u16).to_le_bytes());
         out.extend_from_slice(&seq.to_le_bytes());
-        out.extend_from_slice(&ct);
+        let ct_start = out.len();
+        out.extend_from_slice(plaintext);
+        let ct_end = out.len();
+        Self::keystream_xor(&self.tx_enc_key, seq, &mut out[ct_start..ct_end]);
+        let tag = Self::frame_tag(&self.tx_mac_key, seq, &out[ct_start..ct_end]);
         out.extend_from_slice(&tag);
-        out
+        let _ = start;
     }
 
     pub fn open_frame(&mut self, seq: u64, ciphertext: &[u8], tag: &[u8; 8]) -> Option<Vec<u8>> {
@@ -599,12 +674,14 @@ fn generate_nonce_16() -> [u8; 16] {
 struct HandshakeHello {
     id: String,
     name: String,
+    #[serde(default)]
+    port: u16,
     nonce: [u8; 16],
     proof: [u8; 32],
 }
 
 fn compute_auth_proof(key: &str, label: &[u8], n1: &[u8; 16], n2: &[u8; 16]) -> [u8; 32] {
-    let norm_key = key.trim().to_ascii_uppercase();
+    let norm_key = normalize_security_key(key);
     let mut m = Vec::with_capacity(label.len() + 32);
     m.extend_from_slice(label);
     m.extend_from_slice(n1);
@@ -639,11 +716,13 @@ fn handshake_as_server(
     security_key: &str,
     my_id: &str,
     my_name: &str,
-) -> Result<(String, String, SessionCipher), String> {
+    my_port: u16,
+) -> Result<(String, String, u16, SessionCipher), String> {
     let server_nonce = generate_nonce_16();
     let challenge = HandshakeHello {
         id: my_id.to_string(),
         name: my_name.to_string(),
+        port: my_port,
         nonce: server_nonce,
         proof: [0u8; 32],
     };
@@ -675,6 +754,7 @@ fn handshake_as_server(
     let ok = HandshakeHello {
         id: my_id.to_string(),
         name: my_name.to_string(),
+        port: my_port,
         nonce: server_nonce,
         proof: server_proof,
     };
@@ -682,9 +762,15 @@ fn handshake_as_server(
     write_len_prefixed(stream, &ok_bytes).map_err(|e| format!("Write ok: {e}"))?;
 
     let cipher = SessionCipher::derive(security_key, &client_hello.nonce, &server_nonce, true);
+    let adv_port = if client_hello.port > 0 {
+        client_hello.port
+    } else {
+        BORDERLESS_TCP_PORT
+    };
     Ok((
         client_hello.id,
         crate::services::airclip::sanitize_peer_name(&client_hello.name),
+        adv_port,
         cipher,
     ))
 }
@@ -694,7 +780,9 @@ fn handshake_as_client(
     security_key: &str,
     my_id: &str,
     my_name: &str,
-) -> Result<(String, String, SessionCipher), String> {
+    my_port: u16,
+    fallback_peer_port: u16,
+) -> Result<(String, String, u16, SessionCipher), String> {
     let mut magic = [0u8; 4];
     stream
         .read_exact(&mut magic)
@@ -716,6 +804,7 @@ fn handshake_as_client(
     let auth = HandshakeHello {
         id: my_id.to_string(),
         name: my_name.to_string(),
+        port: my_port,
         nonce: client_nonce,
         proof,
     };
@@ -736,15 +825,275 @@ fn handshake_as_client(
     }
 
     let cipher = SessionCipher::derive(security_key, &client_nonce, &server_hello.nonce, false);
+    let adv_port = if server_hello.port > 0 {
+        server_hello.port
+    } else {
+        fallback_peer_port
+    };
     Ok((
         server_hello.id,
         crate::services::airclip::sanitize_peer_name(&server_hello.name),
+        adv_port,
         cipher,
     ))
 }
 
 // ============================================================================
-// 3. WIN32 LOW-LEVEL INPUT HOOK BRIDGE & SENDINPUT SYNTHESIS
+// 3. MULTI-MONITOR & HIGH-DPI EXTERIOR BORDER GEOMETRY + 1:1 CURSOR INJECTION
+// ============================================================================
+
+fn virtual_screen_bounds() -> (i32, i32, i32, i32) {
+    unsafe {
+        let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN).max(640);
+        let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN).max(480);
+        (vx, vy, vw, vh)
+    }
+}
+
+fn monitor_rect_for_point(pt: POINT) -> RECT {
+    unsafe {
+        let hmon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !hmon.is_invalid() && GetMonitorInfoW(hmon, &mut mi).as_bool() {
+            mi.rcMonitor
+        } else {
+            let pw = GetSystemMetrics(SM_CXSCREEN).max(640);
+            let ph = GetSystemMetrics(SM_CYSCREEN).max(480);
+            RECT {
+                left: 0,
+                top: 0,
+                right: pw,
+                bottom: ph,
+            }
+        }
+    }
+}
+
+fn primary_safe_park_point() -> (i32, i32) {
+    unsafe {
+        let hmon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !hmon.is_invalid() && GetMonitorInfoW(hmon, &mut mi).as_bool() {
+            let rc = mi.rcMonitor;
+            let w = (rc.right - rc.left).max(640);
+            let h = (rc.bottom - rc.top).max(480);
+            // Park at 50% width, 58% height: maximum unclamped headroom in all 4 directions
+            // AND safely away from top-center Dynamic Island & bottom taskbar!
+            (rc.left + w / 2, rc.top + (h * 58) / 100)
+        } else {
+            let pw = GetSystemMetrics(SM_CXSCREEN).max(640);
+            let ph = GetSystemMetrics(SM_CYSCREEN).max(480);
+            (pw / 2, (ph * 58) / 100)
+        }
+    }
+}
+
+#[inline]
+fn has_monitor_at(x: i32, y: i32) -> bool {
+    unsafe { !MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONULL).is_invalid() }
+}
+
+/// Checks if `pt` is pressed against a true exterior border of the desktop (never firing on internal
+/// seams between a PC's own dual monitors, while supporting L-shaped / unequal-height setups and
+/// fractional 125%/150%/175% DPI rounding via a 2px border tolerance).
+/// Returns `Some((effective_edge, norm_pos_0_65535, is_extreme_corner))`.
+fn detect_exterior_edge_hit(pt: POINT, target_edge: u8, wrap: bool) -> Option<(u8, u16, bool)> {
+    let rc = monitor_rect_for_point(pt);
+    let mw = (rc.right - rc.left).max(1);
+    let mh = (rc.bottom - rc.top).max(1);
+
+    let at_right = pt.x >= rc.right - 2 && !has_monitor_at(rc.right + 6, pt.y);
+    let at_left = pt.x <= rc.left + 1 && !has_monitor_at(rc.left - 6, pt.y);
+    let at_top = pt.y <= rc.top + 1 && !has_monitor_at(pt.x, rc.top - 6);
+    let at_bottom = pt.y >= rc.bottom - 2 && !has_monitor_at(pt.x, rc.bottom + 6);
+
+    let eff_edge = match target_edge {
+        EDGE_RIGHT => {
+            if at_right {
+                Some(EDGE_RIGHT)
+            } else if wrap && at_left {
+                Some(EDGE_LEFT)
+            } else {
+                None
+            }
+        }
+        EDGE_LEFT => {
+            if at_left {
+                Some(EDGE_LEFT)
+            } else if wrap && at_right {
+                Some(EDGE_RIGHT)
+            } else {
+                None
+            }
+        }
+        EDGE_TOP => {
+            if at_top {
+                Some(EDGE_TOP)
+            } else if wrap && at_bottom {
+                Some(EDGE_BOTTOM)
+            } else {
+                None
+            }
+        }
+        _ => {
+            if at_bottom {
+                Some(EDGE_BOTTOM)
+            } else if wrap && at_top {
+                Some(EDGE_TOP)
+            } else {
+                None
+            }
+        }
+    }?;
+
+    let corner = (pt.x <= rc.left + 10 || pt.x >= rc.right - 11)
+        && (pt.y <= rc.top + 10 || pt.y >= rc.bottom - 11);
+
+    let norm = match eff_edge {
+        EDGE_LEFT | EDGE_RIGHT => {
+            let f = ((pt.y - rc.top) as f32 / mh as f32).clamp(0.0, 1.0);
+            (f * 65535.0) as u16
+        }
+        _ => {
+            let f = ((pt.x - rc.left) as f32 / mw as f32).clamp(0.0, 1.0);
+            (f * 65535.0) as u16
+        }
+    };
+    Some((eff_edge, norm, corner))
+}
+
+/// Computes a guaranteed-visible pixel landing point `ENTRY_INSET_PX` inside the exterior monitor
+/// on `edge`, preventing dead-zone placement on non-rectangular multi-monitor desktops.
+fn landing_point_for_edge(edge: u8, norm_pos: u16) -> (i32, i32) {
+    let (vx, vy, vw, vh) = virtual_screen_bounds();
+    let f = (norm_pos as f32 / 65535.0).clamp(0.0, 1.0);
+    let probe = match edge {
+        EDGE_LEFT => POINT {
+            x: vx,
+            y: vy + (f * (vh - 1) as f32) as i32,
+        },
+        EDGE_RIGHT => POINT {
+            x: vx + vw - 1,
+            y: vy + (f * (vh - 1) as f32) as i32,
+        },
+        EDGE_TOP => POINT {
+            x: vx + (f * (vw - 1) as f32) as i32,
+            y: vy,
+        },
+        _ => POINT {
+            x: vx + (f * (vw - 1) as f32) as i32,
+            y: vy + vh - 1,
+        },
+    };
+    let rc = monitor_rect_for_point(probe);
+    let mw = (rc.right - rc.left).max(64);
+    let mh = (rc.bottom - rc.top).max(64);
+    let inset_x = ENTRY_INSET_PX.min(mw / 4);
+    let inset_y = ENTRY_INSET_PX.min(mh / 4);
+
+    match edge {
+        EDGE_LEFT => {
+            let y = rc.top + 10 + (f * (mh - 20).max(1) as f32) as i32;
+            (rc.left + inset_x, y.clamp(rc.top + 4, rc.bottom - 5))
+        }
+        EDGE_RIGHT => {
+            let y = rc.top + 10 + (f * (mh - 20).max(1) as f32) as i32;
+            (rc.right - 1 - inset_x, y.clamp(rc.top + 4, rc.bottom - 5))
+        }
+        EDGE_TOP => {
+            let x = rc.left + 10 + (f * (mw - 20).max(1) as f32) as i32;
+            (x.clamp(rc.left + 4, rc.right - 5), rc.top + inset_y)
+        }
+        _ => {
+            let x = rc.left + 10 + (f * (mw - 20).max(1) as f32) as i32;
+            (
+                x.clamp(rc.left + 4, rc.right - 5),
+                rc.bottom - 1 - inset_y,
+            )
+        }
+    }
+}
+
+/// Clamps candidate cursor motion `(prev_x, prev_y) -> (raw_nx, raw_ny)` across arbitrary multi-monitor
+/// topologies: seamlessly crosses internal monitor seams while sliding cleanly along exterior borders.
+fn clamp_to_desktop_monitors(prev_x: i32, prev_y: i32, raw_nx: i32, raw_ny: i32) -> (i32, i32) {
+    if has_monitor_at(raw_nx, raw_ny) {
+        return (raw_nx, raw_ny);
+    }
+    if has_monitor_at(raw_nx, prev_y) {
+        let rc = monitor_rect_for_point(POINT {
+            x: raw_nx,
+            y: prev_y,
+        });
+        return (raw_nx, raw_ny.clamp(rc.top, rc.bottom - 1));
+    }
+    if has_monitor_at(prev_x, raw_ny) {
+        let rc = monitor_rect_for_point(POINT {
+            x: prev_x,
+            y: raw_ny,
+        });
+        return (raw_nx.clamp(rc.left, rc.right - 1), raw_ny);
+    }
+    let rc = monitor_rect_for_point(POINT {
+        x: raw_nx,
+        y: raw_ny,
+    });
+    (
+        raw_nx.clamp(rc.left, rc.right - 1),
+        raw_ny.clamp(rc.top, rc.bottom - 1),
+    )
+}
+
+/// Pure testable mapping of pixel `(nx, ny)` into Win32 `0..=65535` virtual-desktop coordinates
+/// centered inside each pixel (`+ 32768`) so integer truncation hits the exact pixel 1:1.
+fn pixel_to_virtual_abs(nx: i32, ny: i32, vx: i32, vy: i32, vw: i32, vh: i32) -> (i32, i32) {
+    let abs_x = (((nx - vx) as i64 * 65536 + 32768) / (vw as i64).max(1)).clamp(0, 65535) as i32;
+    let abs_y = (((ny - vy) as i64 * 65536 + 32768) / (vh as i64).max(1)).clamp(0, 65535) as i32;
+    (abs_x, abs_y)
+}
+
+/// Moves the local cursor 1:1 to `(nx, ny)` without double Windows pointer-acceleration ballistics,
+/// driving full `WM_MOUSEMOVE` drag/hover input stream. Returns `false` if blocked by UIPI (Admin window).
+fn move_cursor_1to1(nx: i32, ny: i32) -> bool {
+    let (vx, vy, vw, vh) = virtual_screen_bounds();
+    let (abs_x, abs_y) = pixel_to_virtual_abs(nx, ny, vx, vy, vw, vh);
+    let input = INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 {
+            mi: MOUSEINPUT {
+                dx: abs_x,
+                dy: abs_y,
+                mouseData: 0,
+                dwFlags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    };
+    unsafe {
+        let sent = SendInput(&[input], std::mem::size_of::<INPUT>() as i32);
+        if sent == 0 {
+            return SetCursorPos(nx, ny).is_ok();
+        }
+        // Correct any >1px mixed-DPI SM_CXVIRTUALSCREEN rounding discrepancy
+        let mut pt = POINT::default();
+        if GetCursorPos(&mut pt).is_ok() && ((pt.x - nx).abs() > 1 || (pt.y - ny).abs() > 1) {
+            let _ = SetCursorPos(nx, ny);
+        }
+        true
+    }
+}
+
+// ============================================================================
+// 4. WIN32 LOW-LEVEL INPUT HOOK BRIDGE & SENDINPUT SYNTHESIS
 // ============================================================================
 
 const MOD_LCTRL: u8 = 0x01;
@@ -795,8 +1144,54 @@ fn update_mod_mask_and_check_escape(
     false
 }
 
+/// Lock-free atomic mouse delta coalescer shared between `WH_MOUSE_LL` producer and TCP TX consumer.
+pub struct AtomicMouseAccumulator {
+    pending_dx: AtomicI32,
+    pending_dy: AtomicI32,
+    wake_queued: AtomicBool,
+}
+
+impl AtomicMouseAccumulator {
+    pub const fn new() -> Self {
+        Self {
+            pending_dx: AtomicI32::new(0),
+            pending_dy: AtomicI32::new(0),
+            wake_queued: AtomicBool::new(false),
+        }
+    }
+
+    /// Accumulates `(dx, dy)` in ~5ns and returns `true` ONLY when the caller must push a single
+    /// wake sentinel into the bounded TX channel.
+    #[inline]
+    pub fn push_delta(&self, dx: i32, dy: i32) -> bool {
+        if dx == 0 && dy == 0 {
+            return false;
+        }
+        self.pending_dx.fetch_add(dx, Ordering::SeqCst);
+        self.pending_dy.fetch_add(dy, Ordering::SeqCst);
+        !self.wake_queued.swap(true, Ordering::SeqCst)
+    }
+
+    /// Atomically drains accumulated `(dx, dy)` before encoding a move or click/key packet.
+    #[inline]
+    pub fn take_delta(&self) -> (i32, i32) {
+        self.wake_queued.store(false, Ordering::SeqCst);
+        let dx = self.pending_dx.swap(0, Ordering::SeqCst);
+        let dy = self.pending_dy.swap(0, Ordering::SeqCst);
+        (dx, dy)
+    }
+
+    #[inline]
+    pub fn clear(&self) {
+        self.wake_queued.store(false, Ordering::SeqCst);
+        self.pending_dx.store(0, Ordering::SeqCst);
+        self.pending_dy.store(0, Ordering::SeqCst);
+    }
+}
+
 struct HookRuntime {
     capturing_remote: AtomicBool,
+    being_controlled: AtomicBool,
     awaiting_park_settle: AtomicBool,
     park_armed_ms: AtomicU64,
     tracked_mods: AtomicU8,
@@ -807,7 +1202,9 @@ struct HookRuntime {
     hook_session_id: AtomicU64,
     park_x: AtomicI32,
     park_y: AtomicI32,
-    last_transition_ms: Mutex<u64>,
+    edge_push_events: AtomicU8,
+    last_transition_ms: AtomicU64,
+    mouse_acc: AtomicMouseAccumulator,
     tx: Mutex<Option<SyncSender<WirePacket>>>,
     on_control_change: Mutex<Option<Box<dyn Fn(bool) + Send + Sync>>>,
 }
@@ -818,6 +1215,7 @@ fn hook_rt() -> &'static Arc<HookRuntime> {
     HOOK_RT.get_or_init(|| {
         Arc::new(HookRuntime {
             capturing_remote: AtomicBool::new(false),
+            being_controlled: AtomicBool::new(false),
             awaiting_park_settle: AtomicBool::new(false),
             park_armed_ms: AtomicU64::new(0),
             tracked_mods: AtomicU8::new(0),
@@ -828,21 +1226,23 @@ fn hook_rt() -> &'static Arc<HookRuntime> {
             hook_session_id: AtomicU64::new(0),
             park_x: AtomicI32::new(640),
             park_y: AtomicI32::new(360),
-            last_transition_ms: Mutex::new(0),
+            edge_push_events: AtomicU8::new(0),
+            last_transition_ms: AtomicU64::new(0),
+            mouse_acc: AtomicMouseAccumulator::new(),
             tx: Mutex::new(None),
             on_control_change: Mutex::new(None),
         })
     })
 }
 
-fn virtual_screen_bounds() -> (i32, i32, i32, i32) {
-    unsafe {
-        let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
-        let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
-        let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN).max(640);
-        let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN).max(480);
-        (vx, vy, vw, vh)
-    }
+/// Fast lock-free check used by `main.rs` to skip local Dynamic Island hover hit-testing while
+/// physical mouse/keyboard input is redirected to a remote Borderless PC.
+#[inline]
+pub fn is_capturing_remote() -> bool {
+    HOOK_RT
+        .get()
+        .map(|rt| rt.capturing_remote.load(Ordering::Relaxed))
+        .unwrap_or(false)
 }
 
 fn push_wire_nonblocking(pkt: WirePacket) {
@@ -863,42 +1263,47 @@ fn notify_hook_control_change(capturing: bool) {
     }
 }
 
-fn primary_screen_center() -> (i32, i32) {
+#[inline]
+fn any_local_mouse_button_down() -> bool {
     unsafe {
-        let pw = GetSystemMetrics(SM_CXSCREEN).max(640);
-        let ph = GetSystemMetrics(SM_CYSCREEN).max(480);
-        (pw / 2, ph / 2)
+        ((GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16
+            | GetAsyncKeyState(VK_RBUTTON.0 as i32) as u16
+            | GetAsyncKeyState(VK_MBUTTON.0 as i32) as u16)
+            & 0x8000)
+            != 0
     }
 }
 
 fn transition_to_remote(edge: u8, norm_pos: u16) {
     let rt = hook_rt();
-    // Always park on the PRIMARY monitor center (guaranteed valid monitor space even on L-shaped multi-monitor!)
-    let (target_x, target_y) = primary_screen_center();
-    let set_ok = unsafe { SetCursorPos(target_x, target_y).is_ok() };
+    // Release any lingering cursor clip rect and park safely inside primary monitor with huge 4-way headroom
+    let (target_x, target_y) = primary_safe_park_point();
+    unsafe {
+        let _ = ClipCursor(None);
+        let _ = SetCursorPos(target_x, target_y);
+    }
     let mut actual = POINT {
         x: target_x,
         y: target_y,
     };
     let got_pos = unsafe { GetCursorPos(&mut actual).is_ok() };
-    // If UIPI (e.g. elevated Admin foreground window) blocked SetCursorPos and cursor is still stuck near border,
-    // abort safely instead of entering a broken teleporting capture state.
-    if !set_ok && (!got_pos || (actual.x - target_x).abs() > 160 || (actual.y - target_y).abs() > 160) {
+    // Verify the cursor ACTUALLY moved near target_x/target_y (guards both UIPI denial and stubborn ClipCursor)
+    if !got_pos || (actual.x - target_x).abs() > 140 || (actual.y - target_y).abs() > 140 {
         return;
     }
-    let px = if got_pos { actual.x } else { target_x };
-    let py = if got_pos { actual.y } else { target_y };
 
     let now = now_ms();
-    rt.park_x.store(px, Ordering::Release);
-    rt.park_y.store(py, Ordering::Release);
+    rt.mouse_acc.clear();
+    rt.edge_push_events.store(0, Ordering::Release);
+    rt.being_controlled.store(false, Ordering::Release);
+    rt.park_x.store(actual.x, Ordering::Release);
+    rt.park_y.store(actual.y, Ordering::Release);
     rt.park_armed_ms.store(now, Ordering::Release);
     rt.awaiting_park_settle.store(true, Ordering::Release);
     rt.remote_pressed_mods.store(0, Ordering::Release);
+    rt.last_transition_ms.store(now, Ordering::Release);
     rt.capturing_remote.store(true, Ordering::Release);
-    if let Ok(mut t) = rt.last_transition_ms.try_lock() {
-        *t = now;
-    }
+
     push_wire_nonblocking(WirePacket::ReleaseAllKeys);
     push_wire_nonblocking(WirePacket::EnterEdge {
         from_edge: opposite_edge(edge),
@@ -910,23 +1315,16 @@ fn transition_to_remote(edge: u8, norm_pos: u16) {
 fn release_remote_to_local(return_edge: Option<(u8, u16)>) {
     let rt = hook_rt();
     rt.awaiting_park_settle.store(false, Ordering::Release);
+    rt.mouse_acc.clear();
+    rt.edge_push_events.store(0, Ordering::Release);
     rt.tracked_mods.store(0, Ordering::Release);
     rt.remote_pressed_mods.store(0, Ordering::Release);
     let was = rt.capturing_remote.swap(false, Ordering::AcqRel);
-    if let Ok(mut t) = rt.last_transition_ms.try_lock() {
-        *t = now_ms();
-    }
+    rt.last_transition_ms.store(now_ms(), Ordering::Release);
     if was {
         push_wire_nonblocking(WirePacket::ReleaseAllKeys);
-        let (vx, vy, vw, vh) = virtual_screen_bounds();
         if let Some((edge, norm)) = return_edge {
-            let f = (norm as f32) / 65535.0;
-            let (nx, ny) = match edge {
-                EDGE_LEFT => (vx + 6, vy + (f * (vh - 12) as f32) as i32 + 6),
-                EDGE_RIGHT => (vx + vw - 7, vy + (f * (vh - 12) as f32) as i32 + 6),
-                EDGE_TOP => (vx + (f * (vw - 12) as f32) as i32 + 6, vy + 6),
-                _ => (vx + (f * (vw - 12) as f32) as i32 + 6, vy + vh - 7),
-            };
+            let (nx, ny) = landing_point_for_edge(edge, norm);
             unsafe {
                 let _ = SetCursorPos(nx, ny);
             }
@@ -940,14 +1338,14 @@ fn release_remote_to_local(return_edge: Option<(u8, u16)>) {
 fn filter_parked_mouse_delta(
     pt_x: i32,
     pt_y: i32,
-    park_x: i32,
-    park_y: i32,
+    ref_x: i32,
+    ref_y: i32,
     awaiting_settle: &AtomicBool,
     armed_ms: u64,
     now: u64,
 ) -> Option<(i16, i16)> {
-    let raw_dx = pt_x - park_x;
-    let raw_dy = pt_y - park_y;
+    let raw_dx = pt_x - ref_x;
+    let raw_dy = pt_y - ref_y;
     let elapsed = now.saturating_sub(armed_ms);
 
     if awaiting_settle.load(Ordering::Acquire) {
@@ -985,71 +1383,83 @@ unsafe extern "system" fn mouse_hook_proc(code: i32, wparam: WPARAM, lparam: LPA
     let msg = wparam.0 as u32;
 
     if !rt.capturing_remote.load(Ordering::Acquire) {
-        // Local mode: check if cursor pushed into the configured screen border toward connected peer
+        // If user physically clicks locally, clear remote-controlled guard so this PC can initiate crossings freely
+        if matches!(msg, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN) {
+            rt.being_controlled.store(false, Ordering::Release);
+        }
+        // Local mode: check if cursor pushed into the configured exterior screen border toward connected peer
         if msg == WM_MOUSEMOVE && rt.peer_connected.load(Ordering::Acquire) {
-            let in_cooldown = rt
-                .last_transition_ms
-                .try_lock()
-                .map(|t| now_ms().saturating_sub(*t) < EDGE_COOLDOWN_MS)
-                .unwrap_or(false);
+            // Never hijack an active local window/scrollbar/text-selection drag, and prevent double-capture deadlock
+            if any_local_mouse_button_down() || rt.being_controlled.load(Ordering::Acquire) {
+                rt.edge_push_events.store(0, Ordering::Release);
+                return CallNextHookEx(HHOOK::default(), code, wparam, lparam);
+            }
+            let now = now_ms();
+            let in_cooldown =
+                now.saturating_sub(rt.last_transition_ms.load(Ordering::Acquire)) < EDGE_COOLDOWN_MS;
             if !in_cooldown {
-                let (vx, vy, vw, vh) = virtual_screen_bounds();
                 let edge = rt.remote_edge.load(Ordering::Acquire);
                 let wrap = rt.wrap_mouse.load(Ordering::Acquire);
-                let hit = match edge {
-                    EDGE_RIGHT => info.pt.x >= vx + vw - 1 || (wrap && info.pt.x <= vx),
-                    EDGE_LEFT => info.pt.x <= vx || (wrap && info.pt.x >= vx + vw - 1),
-                    EDGE_TOP => info.pt.y <= vy || (wrap && info.pt.y >= vy + vh - 1),
-                    _ => info.pt.y >= vy + vh - 1 || (wrap && info.pt.y <= vy),
-                };
-                if hit {
-                    let eff_edge = if wrap {
-                        if info.pt.x >= vx + vw - 1 {
-                            EDGE_RIGHT
-                        } else if info.pt.x <= vx {
-                            EDGE_LEFT
-                        } else if info.pt.y <= vy {
-                            EDGE_TOP
-                        } else {
-                            EDGE_BOTTOM
-                        }
+                if let Some((eff_edge, norm, is_corner)) =
+                    detect_exterior_edge_hit(info.pt, edge, wrap)
+                {
+                    let req = if is_corner {
+                        EDGE_CROSS_EVENTS_REQUIRED + EDGE_CORNER_EXTRA_EVENTS
                     } else {
-                        edge
+                        EDGE_CROSS_EVENTS_REQUIRED
                     };
-                    let norm = match eff_edge {
-                        EDGE_LEFT | EDGE_RIGHT => {
-                            let f = ((info.pt.y - vy) as f32 / vh.max(1) as f32).clamp(0.0, 1.0);
-                            (f * 65535.0) as u16
-                        }
-                        _ => {
-                            let f = ((info.pt.x - vx) as f32 / vw.max(1) as f32).clamp(0.0, 1.0);
-                            (f * 65535.0) as u16
-                        }
-                    };
-                    transition_to_remote(eff_edge, norm);
-                    return LRESULT(1);
+                    let prev = rt.edge_push_events.load(Ordering::Acquire);
+                    let cnt = prev.saturating_add(1);
+                    if cnt >= req {
+                        rt.edge_push_events.store(0, Ordering::Release);
+                        transition_to_remote(eff_edge, norm);
+                        return LRESULT(1);
+                    } else {
+                        rt.edge_push_events.store(cnt, Ordering::Release);
+                    }
+                } else {
+                    rt.edge_push_events.store(0, Ordering::Release);
                 }
             }
         }
         return CallNextHookEx(HHOOK::default(), code, wparam, lparam);
     }
 
-    // Remote capture mode: forward relative deltas & button/wheel events, swallow local action!
+    // Remote capture mode: forward coalesced relative deltas & button/wheel events, swallow local action!
     match msg {
         WM_MOUSEMOVE => {
             let px = rt.park_x.load(Ordering::Acquire);
             let py = rt.park_y.load(Ordering::Acquire);
+            let mut cur = POINT { x: px, y: py };
+            let got_cur = GetCursorPos(&mut cur).is_ok();
+            let ref_x = if got_cur { cur.x } else { px };
+            let ref_y = if got_cur { cur.y } else { py };
+            let now = now_ms();
             let armed = rt.park_armed_ms.load(Ordering::Acquire);
+
             if let Some((dx, dy)) = filter_parked_mouse_delta(
                 info.pt.x,
                 info.pt.y,
-                px,
-                py,
+                ref_x,
+                ref_y,
                 &rt.awaiting_park_settle,
                 armed,
-                now_ms(),
+                now,
             ) {
-                push_wire_nonblocking(WirePacket::MouseMoveRel { dx, dy });
+                if rt.mouse_acc.push_delta(dx as i32, dy as i32) {
+                    push_wire_nonblocking(WirePacket::MouseMoveRel { dx: 0, dy: 0 });
+                }
+            }
+
+            // If an external local app called SetCursorPos and drifted the hidden anchor >96px from park center,
+            // re-center immediately so Windows never clamps deltas against a local screen edge!
+            if got_cur
+                && !rt.awaiting_park_settle.load(Ordering::Acquire)
+                && ((cur.x - px).abs() > 96 || (cur.y - py).abs() > 96)
+            {
+                let _ = SetCursorPos(px, py);
+                rt.park_armed_ms.store(now, Ordering::Release);
+                rt.awaiting_park_settle.store(true, Ordering::Release);
             }
             return LRESULT(1);
         }
@@ -1058,7 +1468,10 @@ unsafe extern "system" fn mouse_hook_proc(code: i32, wparam: WPARAM, lparam: LPA
             return LRESULT(1);
         }
         WM_LBUTTONUP => {
-            push_wire_nonblocking(WirePacket::MouseButton { btn: 0, down: false });
+            push_wire_nonblocking(WirePacket::MouseButton {
+                btn: 0,
+                down: false,
+            });
             return LRESULT(1);
         }
         WM_RBUTTONDOWN => {
@@ -1066,7 +1479,10 @@ unsafe extern "system" fn mouse_hook_proc(code: i32, wparam: WPARAM, lparam: LPA
             return LRESULT(1);
         }
         WM_RBUTTONUP => {
-            push_wire_nonblocking(WirePacket::MouseButton { btn: 1, down: false });
+            push_wire_nonblocking(WirePacket::MouseButton {
+                btn: 1,
+                down: false,
+            });
             return LRESULT(1);
         }
         WM_MBUTTONDOWN => {
@@ -1074,7 +1490,10 @@ unsafe extern "system" fn mouse_hook_proc(code: i32, wparam: WPARAM, lparam: LPA
             return LRESULT(1);
         }
         WM_MBUTTONUP => {
-            push_wire_nonblocking(WirePacket::MouseButton { btn: 2, down: false });
+            push_wire_nonblocking(WirePacket::MouseButton {
+                btn: 2,
+                down: false,
+            });
             return LRESULT(1);
         }
         WM_XBUTTONDOWN | WM_XBUTTONUP => {
@@ -1166,79 +1585,174 @@ unsafe extern "system" fn kbd_hook_proc(code: i32, wparam: WPARAM, lparam: LPARA
     LRESULT(1)
 }
 
-/// Applies an incoming `WirePacket` locally via Win32 `SendInput`, returning `Some((return_edge, norm_pos))`
-/// when the synthesized remote cursor crosses back over the return border toward the host PC.
-fn inject_wire_packet(
-    pkt: &WirePacket,
-    held_keys: &mut HashSet<(u16, u16, bool)>,
-    return_edge_side: &mut Option<u8>,
-) -> Option<(u8, u16)> {
+/// UIPI-resilient 1:1 cursor & return-border tracker on the controlled PC.
+/// Even if an elevated Admin window (Task Manager, Admin Terminal, UAC app) blocks `SendInput`,
+/// virtual coordinates continue advancing so gliding to the border ALWAYS returns cleanly to the host PC!
+struct RemoteReceiverState {
+    cur_x: i32,
+    cur_y: i32,
+    initialized: bool,
+    last_send_ok: bool,
+    return_edge_side: Option<u8>,
+    entered_at_ms: u64,
+    return_push_px: i32,
+    held_keys: HashSet<(u16, u16, bool)>,
+    held_mouse_mask: u8,
+}
+
+impl RemoteReceiverState {
+    fn new() -> Self {
+        Self {
+            cur_x: 0,
+            cur_y: 0,
+            initialized: false,
+            last_send_ok: true,
+            return_edge_side: None,
+            entered_at_ms: 0,
+            return_push_px: 0,
+            held_keys: HashSet::new(),
+            held_mouse_mask: 0,
+        }
+    }
+}
+
+/// Pure testable return-border pressure evaluator: prevents `-7px` hand-stop bounce-back right
+/// after entering a screen (`RETURN_GRACE_MS`) and never breaks active mouse-button window drags.
+fn evaluate_return_push(
+    outward_push: i32,
+    accum_push: &mut i32,
+    elapsed_since_enter_ms: u64,
+    held_mouse_mask: u8,
+) -> bool {
+    if held_mouse_mask != 0 {
+        *accum_push = 0;
+        return false;
+    }
+    if outward_push <= 0 {
+        *accum_push = 0;
+        return false;
+    }
+    *accum_push = accum_push.saturating_add(outward_push);
+    let threshold = if elapsed_since_enter_ms < RETURN_GRACE_MS {
+        RETURN_PUSH_GRACE_PX
+    } else {
+        RETURN_PUSH_NORMAL_PX
+    };
+    if *accum_push >= threshold {
+        *accum_push = 0;
+        true
+    } else {
+        false
+    }
+}
+
+#[inline]
+fn outward_delta_for_edge(edge: u8, dx: i32, dy: i32) -> i32 {
+    match edge {
+        EDGE_LEFT => (-dx).max(0),
+        EDGE_RIGHT => dx.max(0),
+        EDGE_TOP => (-dy).max(0),
+        _ => dy.max(0),
+    }
+}
+
+fn inject_mouse_move_coalesced(dx: i32, dy: i32, rx_state: &mut RemoteReceiverState) -> Option<(u8, u16)> {
+    if dx == 0 && dy == 0 {
+        return None;
+    }
+    let rt = hook_rt();
+    rt.being_controlled.store(true, Ordering::Release);
+
+    if !rx_state.initialized {
+        let mut pt = POINT::default();
+        if unsafe { GetCursorPos(&mut pt) }.is_ok() {
+            rx_state.cur_x = pt.x;
+            rx_state.cur_y = pt.y;
+        } else {
+            let (cx, cy) = primary_safe_park_point();
+            rx_state.cur_x = cx;
+            rx_state.cur_y = cy;
+        }
+        rx_state.initialized = true;
+    } else if rx_state.last_send_ok {
+        // Keep virtual tracker synchronized with OS cursor whenever UIPI is not blocking
+        let mut pt = POINT::default();
+        if unsafe { GetCursorPos(&mut pt) }.is_ok()
+            && (pt.x - rx_state.cur_x).abs() <= 320
+            && (pt.y - rx_state.cur_y).abs() <= 320
+        {
+            rx_state.cur_x = pt.x;
+            rx_state.cur_y = pt.y;
+        }
+    }
+
+    let raw_nx = rx_state.cur_x.saturating_add(dx);
+    let raw_ny = rx_state.cur_y.saturating_add(dy);
+    let (nx, ny) = clamp_to_desktop_monitors(rx_state.cur_x, rx_state.cur_y, raw_nx, raw_ny);
+    rx_state.last_send_ok = move_cursor_1to1(nx, ny);
+    rx_state.cur_x = nx;
+    rx_state.cur_y = ny;
+
+    // Determine active return border (falls back to local remote_edge if EnterEdge preceded a quick reconnect)
+    let ret_edge = rx_state
+        .return_edge_side
+        .unwrap_or_else(|| rt.remote_edge.load(Ordering::Acquire));
+    let wrap = rt.wrap_mouse.load(Ordering::Acquire);
+
+    if let Some((hit_edge, norm, _)) =
+        detect_exterior_edge_hit(POINT { x: nx, y: ny }, ret_edge, wrap)
+    {
+        let outward = outward_delta_for_edge(hit_edge, dx, dy);
+        let elapsed = now_ms().saturating_sub(rx_state.entered_at_ms);
+        if evaluate_return_push(
+            outward,
+            &mut rx_state.return_push_px,
+            elapsed,
+            rx_state.held_mouse_mask,
+        ) {
+            rx_state.return_edge_side = None;
+            rt.being_controlled.store(false, Ordering::Release);
+            return Some((opposite_edge(hit_edge), norm));
+        }
+    } else {
+        rx_state.return_push_px = 0;
+    }
+    None
+}
+
+/// Applies an incoming non-move `WirePacket` locally via Win32 `SendInput`.
+fn inject_wire_packet(pkt: &WirePacket, rx_state: &mut RemoteReceiverState) -> Option<(u8, u16)> {
     match pkt {
         WirePacket::EnterEdge {
             from_edge,
             norm_pos,
         } => {
-            *return_edge_side = Some(*from_edge);
-            let (vx, vy, vw, vh) = virtual_screen_bounds();
-            let f = (*norm_pos as f32) / 65535.0;
-            let (x, y) = match *from_edge {
-                EDGE_LEFT => (vx + 6, vy + (f * (vh - 12) as f32) as i32 + 6),
-                EDGE_RIGHT => (vx + vw - 7, vy + (f * (vh - 12) as f32) as i32 + 6),
-                EDGE_TOP => (vx + (f * (vw - 12) as f32) as i32 + 6, vy + 6),
-                _ => (vx + (f * (vw - 12) as f32) as i32 + 6, vy + vh - 7),
-            };
-            unsafe {
-                let _ = SetCursorPos(x, y);
+            // Prevent mutual double-capture deadlock if both users pushed borders at the exact same ms
+            if hook_rt().capturing_remote.load(Ordering::Acquire) {
+                release_remote_to_local(None);
             }
+            hook_rt().being_controlled.store(true, Ordering::Release);
+            let edge = (*from_edge).min(3);
+            let (lx, ly) = landing_point_for_edge(edge, *norm_pos);
+            rx_state.last_send_ok = move_cursor_1to1(lx, ly);
+            rx_state.cur_x = lx;
+            rx_state.cur_y = ly;
+            rx_state.initialized = true;
+            rx_state.return_edge_side = Some(edge);
+            rx_state.entered_at_ms = now_ms();
+            rx_state.return_push_px = 0;
             None
         }
         WirePacket::MouseMoveRel { dx, dy } => {
-            let input = INPUT {
-                r#type: INPUT_MOUSE,
-                Anonymous: INPUT_0 {
-                    mi: MOUSEINPUT {
-                        dx: *dx as i32,
-                        dy: *dy as i32,
-                        mouseData: 0,
-                        dwFlags: MOUSEEVENTF_MOVE,
-                        time: 0,
-                        dwExtraInfo: 0,
-                    },
-                },
-            };
-            unsafe {
-                SendInput(&[input], std::mem::size_of::<INPUT>() as i32);
-            }
-            // Check if cursor pushed back into the return border!
-            if let Some(ret_edge) = *return_edge_side {
-                let mut pt = POINT::default();
-                if unsafe { GetCursorPos(&mut pt) }.is_ok() {
-                    let (vx, vy, vw, vh) = virtual_screen_bounds();
-                    let hit = match ret_edge {
-                        EDGE_LEFT => pt.x <= vx && *dx < 0,
-                        EDGE_RIGHT => pt.x >= vx + vw - 1 && *dx > 0,
-                        EDGE_TOP => pt.y <= vy && *dy < 0,
-                        _ => pt.y >= vy + vh - 1 && *dy > 0,
-                    };
-                    if hit {
-                        let norm = match ret_edge {
-                            EDGE_LEFT | EDGE_RIGHT => {
-                                let f = ((pt.y - vy) as f32 / vh.max(1) as f32).clamp(0.0, 1.0);
-                                (f * 65535.0) as u16
-                            }
-                            _ => {
-                                let f = ((pt.x - vx) as f32 / vw.max(1) as f32).clamp(0.0, 1.0);
-                                (f * 65535.0) as u16
-                            }
-                        };
-                        *return_edge_side = None;
-                        return Some((opposite_edge(ret_edge), norm));
-                    }
-                }
-            }
-            None
+            inject_mouse_move_coalesced(*dx as i32, *dy as i32, rx_state)
         }
         WirePacket::MouseButton { btn, down } => {
+            let bit = 1u8 << (*btn).min(4);
+            if *down {
+                rx_state.held_mouse_mask |= bit;
+            } else {
+                rx_state.held_mouse_mask &= !bit;
+            }
             let (flags, data) = match (*btn, *down) {
                 (0, true) => (MOUSEEVENTF_LEFTDOWN, 0u32),
                 (0, false) => (MOUSEEVENTF_LEFTUP, 0),
@@ -1296,9 +1810,9 @@ fn inject_wire_packet(
             let is_up = (*flags & 0x01) != 0;
             let is_ext = (*flags & 0x02) != 0;
             if is_up {
-                held_keys.remove(&(*vk, *scan, is_ext));
+                rx_state.held_keys.remove(&(*vk, *scan, is_ext));
             } else {
-                held_keys.insert((*vk, *scan, is_ext));
+                rx_state.held_keys.insert((*vk, *scan, is_ext));
             }
             let mut dw = KEYBD_EVENT_FLAGS(0);
             if is_up {
@@ -1325,15 +1839,48 @@ fn inject_wire_packet(
             None
         }
         WirePacket::ReleaseAllKeys => {
-            release_held_keys_locally(held_keys);
+            release_held_inputs_locally(&mut rx_state.held_keys, &mut rx_state.held_mouse_mask);
             None
         }
         _ => None,
     }
 }
 
-fn release_held_keys_locally(held_keys: &mut HashSet<(u16, u16, bool)>) {
-    let mut inputs: Vec<INPUT> = Vec::with_capacity(held_keys.len() + 8);
+fn release_held_inputs_locally(
+    held_keys: &mut HashSet<(u16, u16, bool)>,
+    held_mouse_mask: &mut u8,
+) {
+    let mut inputs: Vec<INPUT> = Vec::with_capacity(held_keys.len() + 13);
+
+    // Release any remote mouse buttons held down across transition/disconnect
+    let mm = *held_mouse_mask;
+    *held_mouse_mask = 0;
+    if mm != 0 {
+        for (bit, flags, data) in [
+            (0x01u8, MOUSEEVENTF_LEFTUP, 0u32),
+            (0x02u8, MOUSEEVENTF_RIGHTUP, 0u32),
+            (0x04u8, MOUSEEVENTF_MIDDLEUP, 0u32),
+            (0x08u8, MOUSEEVENTF_XUP, 1u32),
+            (0x10u8, MOUSEEVENTF_XUP, 2u32),
+        ] {
+            if (mm & bit) != 0 {
+                inputs.push(INPUT {
+                    r#type: INPUT_MOUSE,
+                    Anonymous: INPUT_0 {
+                        mi: MOUSEINPUT {
+                            dx: 0,
+                            dy: 0,
+                            mouseData: data,
+                            dwFlags: flags,
+                            time: 0,
+                            dwExtraInfo: 0,
+                        },
+                    },
+                });
+            }
+        }
+    }
+
     for (vk, scan, is_ext) in held_keys.drain() {
         let mut dw = KEYEVENTF_KEYUP;
         if is_ext {
@@ -1352,7 +1899,7 @@ fn release_held_keys_locally(held_keys: &mut HashSet<(u16, u16, bool)>) {
             },
         });
     }
-    // Also guarantee all standard modifiers are released (with proper extended flags for Right/Win keys)
+    // Guarantee all standard modifiers are released (with proper extended flags for Right/Win keys)
     for (vk, ext) in [
         (VK_LCONTROL.0, false),
         (VK_RCONTROL.0, true),
@@ -1388,7 +1935,56 @@ fn release_held_keys_locally(held_keys: &mut HashSet<(u16, u16, bool)>) {
 }
 
 // ============================================================================
-// 4. BORDERLESS CONTROLLER (LIFECYCLE, DISCOVERY, TCP SESSION)
+// 5. MULTI-NIC LAN ENUMERATION (WSL2 / HYPER-V / VPN / WIFI SAFE DISCOVERY)
+// ============================================================================
+
+/// Enumerates all active non-loopback IPv4 `(interface_ip, directed_subnet_broadcast)` pairs via
+/// Win32 `GetIpAddrTable` so LAN discovery works across Wi-Fi, Ethernet, Tailscale/ZeroTier/Radmin
+/// even when WSL2, Hyper-V, Docker, or VPN virtual adapters hijack the default `0.0.0.0` route!
+fn enumerate_local_ipv4_interfaces() -> Vec<(Ipv4Addr, Option<Ipv4Addr>)> {
+    let mut out: Vec<(Ipv4Addr, Option<Ipv4Addr>)> = Vec::new();
+    unsafe {
+        let mut size: u32 = 0;
+        let _ = GetIpAddrTable(None, &mut size, false);
+        if size >= std::mem::size_of::<MIB_IPADDRTABLE>() as u32 && size <= 256 * 1024 {
+            let mut raw = vec![0u8; size as usize];
+            let tbl = raw.as_mut_ptr() as *mut MIB_IPADDRTABLE;
+            if GetIpAddrTable(Some(tbl), &mut size, false) == 0 {
+                let count = ((*tbl).dwNumEntries as usize).min(64);
+                let rows = std::slice::from_raw_parts((*tbl).table.as_ptr(), count);
+                for r in rows {
+                    let ip = Ipv4Addr::from(r.dwAddr.to_ne_bytes());
+                    if ip.is_loopback() || ip.is_unspecified() || ip.octets()[0] == 169 {
+                        continue;
+                    }
+                    let mask_u32 = u32::from_be_bytes(r.dwMask.to_ne_bytes());
+                    let ip_u32 = u32::from_be_bytes(ip.octets());
+                    let bcast = if mask_u32 != 0 && mask_u32 != u32::MAX {
+                        Some(Ipv4Addr::from(((ip_u32 & mask_u32) | !mask_u32).to_be_bytes()))
+                    } else {
+                        let o = ip.octets();
+                        Some(Ipv4Addr::new(o[0], o[1], o[2], 255))
+                    };
+                    if !out.iter().any(|(existing, _)| *existing == ip) {
+                        out.push((ip, bcast));
+                    }
+                }
+            }
+        }
+    }
+    if out.is_empty() {
+        if let Some(s) = crate::services::airclip::detect_local_ipv4() {
+            if let Ok(ip) = s.parse::<Ipv4Addr>() {
+                let o = ip.octets();
+                out.push((ip, Some(Ipv4Addr::new(o[0], o[1], o[2], 255))));
+            }
+        }
+    }
+    out
+}
+
+// ============================================================================
+// 6. BORDERLESS CONTROLLER (LIFECYCLE, DISCOVERY, AUTO-RECONNECT, TCP SESSION)
 // ============================================================================
 
 #[derive(Serialize, Deserialize)]
@@ -1399,6 +1995,8 @@ struct BorderlessBeacon {
     id: String,
     name: String,
     port: u16,
+    #[serde(default)]
+    kf: String,
 }
 
 struct BorderlessShared {
@@ -1407,9 +2005,12 @@ struct BorderlessShared {
     tcp_port: Arc<AtomicU16>,
     udp_port: Arc<AtomicU16>,
     hook_tid: Arc<AtomicU32>,
+    local_edge: Arc<AtomicU8>,
+    local_wrap: Arc<AtomicBool>,
     device_id: Arc<Mutex<String>>,
     device_name: Arc<Mutex<String>>,
     security_key: Arc<Mutex<String>>,
+    last_peer_host: Arc<Mutex<String>>,
     peers: Arc<Mutex<Vec<BorderlessPeer>>>,
     events: Arc<Mutex<Vec<BorderlessEvent>>>,
     active_peer_name: Arc<Mutex<Option<String>>>,
@@ -1418,6 +2019,8 @@ struct BorderlessShared {
     session_lock: Arc<Mutex<()>>,
     active_session_id: Arc<AtomicU64>,
     session_stop: Arc<AtomicBool>,
+    auto_dial_busy: Arc<AtomicBool>,
+    sup_wake: Arc<(Mutex<u64>, Condvar)>,
     last_received_clip: Arc<Mutex<(u64, u64)>>,
 }
 
@@ -1429,9 +2032,12 @@ impl Clone for BorderlessShared {
             tcp_port: self.tcp_port.clone(),
             udp_port: self.udp_port.clone(),
             hook_tid: self.hook_tid.clone(),
+            local_edge: self.local_edge.clone(),
+            local_wrap: self.local_wrap.clone(),
             device_id: self.device_id.clone(),
             device_name: self.device_name.clone(),
             security_key: self.security_key.clone(),
+            last_peer_host: self.last_peer_host.clone(),
             peers: self.peers.clone(),
             events: self.events.clone(),
             active_peer_name: self.active_peer_name.clone(),
@@ -1440,7 +2046,36 @@ impl Clone for BorderlessShared {
             session_lock: self.session_lock.clone(),
             active_session_id: self.active_session_id.clone(),
             session_stop: self.session_stop.clone(),
+            auto_dial_busy: self.auto_dial_busy.clone(),
+            sup_wake: self.sup_wake.clone(),
             last_received_clip: self.last_received_clip.clone(),
+        }
+    }
+}
+
+impl BorderlessShared {
+    #[inline]
+    fn is_session_connected(&self) -> bool {
+        self.session_tx
+            .lock()
+            .map(|g| g.is_some())
+            .unwrap_or(false)
+    }
+
+    fn wake_supervisor(&self) {
+        let (lock, cvar) = &*self.sup_wake;
+        if let Ok(mut g) = lock.lock() {
+            *g = g.wrapping_add(1);
+            cvar.notify_all();
+        }
+    }
+
+    fn request_hook_refresh(&self) {
+        let tid = self.hook_tid.load(Ordering::Acquire);
+        if tid > 0 {
+            unsafe {
+                let _ = PostThreadMessageW(tid, WM_HOOK_REFRESH, WPARAM(0), LPARAM(0));
+            }
         }
     }
 }
@@ -1464,9 +2099,12 @@ impl BorderlessController {
                 tcp_port: Arc::new(AtomicU16::new(0)),
                 udp_port: Arc::new(AtomicU16::new(0)),
                 hook_tid: Arc::new(AtomicU32::new(0)),
+                local_edge: Arc::new(AtomicU8::new(EDGE_RIGHT)),
+                local_wrap: Arc::new(AtomicBool::new(false)),
                 device_id: Arc::new(Mutex::new(crate::services::airclip::generate_device_id())),
                 device_name: Arc::new(Mutex::new(crate::services::airclip::default_device_name())),
                 security_key: Arc::new(Mutex::new(generate_security_key())),
+                last_peer_host: Arc::new(Mutex::new(String::new())),
                 peers: Arc::new(Mutex::new(Vec::new())),
                 events: Arc::new(Mutex::new(Vec::new())),
                 active_peer_name: Arc::new(Mutex::new(None)),
@@ -1475,6 +2113,8 @@ impl BorderlessController {
                 session_lock: Arc::new(Mutex::new(())),
                 active_session_id: Arc::new(AtomicU64::new(0)),
                 session_stop: Arc::new(AtomicBool::new(false)),
+                auto_dial_busy: Arc::new(AtomicBool::new(false)),
+                sup_wake: Arc::new((Mutex::new(0), Condvar::new())),
                 last_received_clip: Arc::new(Mutex::new((0, 0))),
             },
         }
@@ -1499,15 +2139,47 @@ impl BorderlessController {
                 *g = clean;
             }
         }
+        let mut key_changed = false;
         if let Ok(mut g) = self.shared.security_key.lock() {
             let clean = security_key.trim().to_ascii_uppercase();
-            if !clean.is_empty() {
+            if !clean.is_empty() && *g != clean {
                 *g = clean;
+                key_changed = true;
             }
         }
+        let edge_clamped = remote_edge.min(3);
+        self.shared.local_edge.store(edge_clamped, Ordering::Release);
+        self.shared.local_wrap.store(wrap_mouse, Ordering::Release);
         let rt = hook_rt();
-        rt.remote_edge.store(remote_edge, Ordering::Release);
+        rt.remote_edge.store(edge_clamped, Ordering::Release);
         rt.wrap_mouse.store(wrap_mouse, Ordering::Release);
+        if key_changed && self.shared.running.load(Ordering::Acquire) {
+            self.probe_peers();
+            self.shared.wake_supervisor();
+        }
+    }
+
+    pub fn set_last_peer(&self, host_or_ip: &str) {
+        if let Some((ip, port)) = parse_borderless_host(host_or_ip) {
+            if let Ok(mut g) = self.shared.last_peer_host.lock() {
+                *g = format!("{ip}:{port}");
+            }
+        }
+    }
+
+    /// Pushes symmetric complementary edge placement to the currently connected peer so changing
+    /// layout on EITHER machine aligns both PCs immediately.
+    pub fn push_layout_to_peer(&self) {
+        let my_edge = self.shared.local_edge.load(Ordering::Acquire);
+        let my_wrap = self.shared.local_wrap.load(Ordering::Acquire);
+        if let Ok(g) = self.shared.session_tx.lock() {
+            if let Some(ref tx) = *g {
+                let _ = tx.try_send(WirePacket::LayoutSync {
+                    peer_edge: opposite_edge(my_edge),
+                    wrap_mouse: my_wrap,
+                });
+            }
+        }
     }
 
     #[allow(dead_code)]
@@ -1536,7 +2208,7 @@ impl BorderlessController {
             .unwrap_or_default()
     }
 
-    /// Starts Borderless KVM server, UDP discovery, and dedicated Win32 input hook thread.
+    /// Starts Borderless KVM server, multi-NIC UDP discovery, Condvar reconnect supervisor, and Win32 hook thread.
     pub fn start(&self, hwnd: HWND, wm_notify: u32, install_hooks: bool) -> Result<u16, String> {
         if self.shared.running.load(Ordering::Acquire) {
             return Ok(self.shared.tcp_port.load(Ordering::Acquire));
@@ -1560,8 +2232,8 @@ impl BorderlessController {
         self.shared.session_stop.store(false, Ordering::Release);
 
         let hwnd_raw = hwnd.0 as isize;
-        // Wire control-change callback for HUD updates
-        {
+        // Wire control-change callback for HUD updates (only in live window mode)
+        if install_hooks {
             let shared_cb = self.shared.clone();
             if let Ok(mut g) = hook_rt().on_control_change.lock() {
                 *g = Some(Box::new(move |capturing| {
@@ -1616,6 +2288,8 @@ impl BorderlessController {
                                         peer_ip,
                                         BORDERLESS_TCP_PORT,
                                         true,
+                                        false,
+                                        install_hooks,
                                         st_s,
                                         HWND(hwnd_raw as *mut _),
                                         wm_notify,
@@ -1632,8 +2306,8 @@ impl BorderlessController {
                 });
         }
 
-        // 2. UDP Discovery Thread (0% idle CPU via kernel-blocked recv_from)
-        {
+        // 2. Multi-NIC UDP Discovery Thread (0% idle CPU via kernel-blocked recv_from)
+        if install_hooks {
             let st = self.shared.clone();
             let gen_udp = gen_run.clone();
             if let Ok(sock) = UdpSocket::bind(("0.0.0.0", BORDERLESS_UDP_PORT))
@@ -1643,12 +2317,15 @@ impl BorderlessController {
                 st.udp_port.store(uport, Ordering::Release);
                 let _ = sock.set_broadcast(true);
                 let _ = sock.join_multicast_v4(&BORDERLESS_MCAST, &Ipv4Addr::UNSPECIFIED);
+                for (if_ip, _) in enumerate_local_ipv4_interfaces() {
+                    let _ = sock.join_multicast_v4(&BORDERLESS_MCAST, &if_ip);
+                }
 
                 let _ = std::thread::Builder::new()
                     .name("quanamic-borderless-udp".into())
                     .stack_size(256 * 1024)
                     .spawn(move || {
-                        let mut buf = [0u8; 512];
+                        let mut buf = [0u8; 768];
                         while gen_udp.load(Ordering::Acquire) {
                             let Ok((n, src)) = sock.recv_from(&mut buf) else {
                                 if !gen_udp.load(Ordering::Acquire) {
@@ -1663,7 +2340,8 @@ impl BorderlessController {
                             if n < 8 {
                                 continue;
                             }
-                            let Ok(pkt) = serde_json::from_slice::<BorderlessBeacon>(&buf[..n]) else {
+                            let Ok(pkt) = serde_json::from_slice::<BorderlessBeacon>(&buf[..n])
+                            else {
                                 continue;
                             };
                             if pkt.q != "borderless" || pkt.v != 1 || pkt.id.is_empty() {
@@ -1677,27 +2355,64 @@ impl BorderlessController {
                                 std::net::IpAddr::V4(v4) => v4.to_string(),
                                 _ => continue,
                             };
+                            let my_kf = st
+                                .security_key
+                                .lock()
+                                .map(|k| compute_key_fingerprint(&k))
+                                .unwrap_or_default();
+                            let key_match = !my_kf.is_empty() && pkt.kf == my_kf;
+
                             if pkt.port > 0 {
+                                let already_conn = st
+                                    .active_peer_id
+                                    .lock()
+                                    .ok()
+                                    .and_then(|g| g.clone())
+                                    .map(|aid| aid == pkt.id)
+                                    .unwrap_or(false)
+                                    && st.is_session_connected();
                                 let changed = upsert_borderless_peer(
                                     &st.peers,
                                     BorderlessPeer {
                                         device_id: pkt.id.clone(),
-                                        name: crate::services::airclip::sanitize_peer_name(&pkt.name),
-                                        ip: src_ip,
+                                        name: crate::services::airclip::sanitize_peer_name(
+                                            &pkt.name,
+                                        ),
+                                        ip: src_ip.clone(),
                                         port: pkt.port,
-                                        connected: false,
+                                        connected: already_conn,
                                         manual: false,
+                                        key_match,
                                         last_seen_ms: now_ms(),
                                     },
                                 );
                                 if changed {
-                                    let snap = st.peers.lock().map(|g| g.clone()).unwrap_or_default();
+                                    let snap =
+                                        st.peers.lock().map(|g| g.clone()).unwrap_or_default();
                                     push_borderless_event(
                                         &st.events,
                                         BorderlessEvent::PeersUpdated(snap),
                                         HWND(hwnd_raw as *mut _),
                                         wm_notify,
                                     );
+                                }
+
+                                // Instant zero-click auto-connect when both PCs share the same Security Key!
+                                // Smaller device_id initiates immediately; larger device_id falls back via supervisor
+                                // 2s later if asymmetric Windows Public/Private firewall blocked the reverse direction.
+                                if key_match && !st.is_session_connected() {
+                                    if my_id < pkt.id {
+                                        try_auto_dial_peer(
+                                            &st,
+                                            &src_ip,
+                                            pkt.port,
+                                            install_hooks,
+                                            hwnd_raw,
+                                            wm_notify,
+                                        );
+                                    } else {
+                                        st.wake_supervisor();
+                                    }
                                 }
                             }
                             if pkt.t == "probe" {
@@ -1713,6 +2428,7 @@ impl BorderlessController {
                                     id: my_id,
                                     name: my_name,
                                     port: st.tcp_port.load(Ordering::Acquire),
+                                    kf: my_kf,
                                 };
                                 if let Ok(bytes) = serde_json::to_vec(&reply) {
                                     let _ = sock.send_to(&bytes, src);
@@ -1729,29 +2445,56 @@ impl BorderlessController {
             }
         }
 
-        // 3. Dedicated Win32 Low-Level Input Hook Thread (skipped in headless unit tests)
+        // 3. Dedicated High-Priority Win32 Low-Level Input Hook Thread (skipped in headless unit tests)
         if install_hooks {
             let st = self.shared.clone();
-            let gen_hook = gen_run;
+            let gen_hook = gen_run.clone();
             let _ = std::thread::Builder::new()
                 .name("quanamic-borderless-hooks".into())
                 .stack_size(256 * 1024)
                 .spawn(move || unsafe {
+                    // Elevate thread priority so 100% CPU background loads NEVER cause Windows to silently
+                    // evict WH_MOUSE_LL / WH_KEYBOARD_LL via LowLevelHooksTimeout!
+                    let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+
                     let mut msg = MSG::default();
-                    // Force Win32 message queue creation BEFORE publishing hook_tid so PostThreadMessageW(WM_QUIT) never races!
+                    // Force Win32 message queue creation BEFORE publishing hook_tid so PostThreadMessageW never races!
                     let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
                     let tid = GetCurrentThreadId();
                     st.hook_tid.store(tid, Ordering::Release);
                     if !gen_hook.load(Ordering::Acquire) {
-                        let _ = st.hook_tid.compare_exchange(tid, 0, Ordering::AcqRel, Ordering::Acquire);
+                        let _ = st.hook_tid.compare_exchange(
+                            tid,
+                            0,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        );
                         return;
                     }
-                    let mh = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook_proc), None, 0).ok();
-                    let kh = SetWindowsHookExW(WH_KEYBOARD_LL, Some(kbd_hook_proc), None, 0).ok();
+                    let mut mh =
+                        SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook_proc), None, 0).ok();
+                    let mut kh =
+                        SetWindowsHookExW(WH_KEYBOARD_LL, Some(kbd_hook_proc), None, 0).ok();
                     while gen_hook.load(Ordering::Acquire) {
                         let r = GetMessageW(&mut msg, None, 0, 0).0;
                         if r <= 0 {
                             break;
+                        }
+                        if msg.message == WM_HOOK_REFRESH {
+                            // Resurrect hooks cleanly after UAC / Win+L secure desktop or reconnect
+                            if let Some(h) = mh.take() {
+                                let _ = UnhookWindowsHookEx(h);
+                            }
+                            if let Some(h) = kh.take() {
+                                let _ = UnhookWindowsHookEx(h);
+                            }
+                            hook_rt().tracked_mods.store(0, Ordering::Release);
+                            hook_rt().edge_push_events.store(0, Ordering::Release);
+                            mh =
+                                SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook_proc), None, 0).ok();
+                            kh =
+                                SetWindowsHookExW(WH_KEYBOARD_LL, Some(kbd_hook_proc), None, 0).ok();
+                            continue;
                         }
                         let _ = TranslateMessage(&msg);
                         DispatchMessageW(&msg);
@@ -1771,7 +2514,80 @@ impl BorderlessController {
                 });
         }
 
-        self.probe_peers();
+        // 4. Zero-Idle-CPU Condvar Auto-Reconnect Supervisor (sleeps in kernel while connected!)
+        if install_hooks {
+            let st = self.shared.clone();
+            let gen_sup = gen_run;
+            let _ = std::thread::Builder::new()
+                .name("quanamic-borderless-sup".into())
+                .stack_size(256 * 1024)
+                .spawn(move || {
+                    let mut disconn_ticks = 0u32;
+                    while gen_sup.load(Ordering::Acquire) {
+                        if st.is_session_connected() {
+                            disconn_ticks = 0;
+                            // 0.00% CPU while connected: block completely on Condvar until disconnect or stop!
+                            let (lock, cvar) = &*st.sup_wake;
+                            if let Ok(g) = lock.lock() {
+                                let _guard = cvar.wait_while(g, |_| {
+                                    gen_sup.load(Ordering::Acquire) && st.is_session_connected()
+                                });
+                            }
+                            continue;
+                        }
+
+                        // Disconnected: probe LAN & attempt quiet single-flight reconnect
+                        send_udp_probe_packets(&st);
+                        let wait_ms = if disconn_ticks == 0 { 900 } else { 3200 };
+                        {
+                            let (lock, cvar) = &*st.sup_wake;
+                            if let Ok(g) = lock.lock() {
+                                let _guard = cvar.wait_timeout(g, Duration::from_millis(wait_ms));
+                            }
+                        }
+                        if !gen_sup.load(Ordering::Acquire) || st.is_session_connected() {
+                            continue;
+                        }
+                        disconn_ticks = disconn_ticks.saturating_add(1);
+
+                        // Priority 1: Discovered LAN peer with matching Security Key fingerprint
+                        let candidate = st.peers.lock().ok().and_then(|list| {
+                            list.iter()
+                                .find(|p| p.key_match && !p.connected)
+                                .map(|p| (p.ip.clone(), p.port))
+                        });
+                        if let Some((ip, port)) = candidate {
+                            try_auto_dial_peer(
+                                &st,
+                                &ip,
+                                port,
+                                install_hooks,
+                                hwnd_raw,
+                                wm_notify,
+                            );
+                        } else if let Some((ip, port)) = st
+                            .last_peer_host
+                            .lock()
+                            .ok()
+                            .and_then(|h| parse_borderless_host(&h))
+                        {
+                            // Priority 2: Persisted last connected peer IP (works even on AP-isolated / multicast-filtered Wi-Fi!)
+                            try_auto_dial_peer(
+                                &st,
+                                &ip,
+                                port,
+                                install_hooks,
+                                hwnd_raw,
+                                wm_notify,
+                            );
+                        }
+                    }
+                });
+        }
+
+        if install_hooks {
+            self.probe_peers();
+        }
         Ok(actual_port)
     }
 
@@ -1784,6 +2600,8 @@ impl BorderlessController {
             self.shared.session_stop.store(true, Ordering::Release);
             hook_rt().hook_session_id.fetch_add(1, Ordering::AcqRel);
             hook_rt().peer_connected.store(false, Ordering::Release);
+            hook_rt().being_controlled.store(false, Ordering::Release);
+            hook_rt().mouse_acc.clear();
             if let Ok(mut tx) = hook_rt().tx.lock() {
                 *tx = None;
             }
@@ -1802,6 +2620,7 @@ impl BorderlessController {
                 prev.store(false, Ordering::Release);
             }
         }
+        self.shared.wake_supervisor();
         if !self.shared.running.swap(false, Ordering::AcqRel) {
             return;
         }
@@ -1830,48 +2649,16 @@ impl BorderlessController {
     }
 
     pub fn probe_peers(&self) {
-        let my_id = self.shared.device_id.lock().map(|g| g.clone()).unwrap_or_default();
-        let my_name = self
-            .shared
-            .device_name
-            .lock()
-            .map(|g| g.clone())
-            .unwrap_or_else(|_| "Windows-PC".to_string());
-        let port = self.shared.tcp_port.load(Ordering::Acquire);
-        let pkt = BorderlessBeacon {
-            q: "borderless".to_string(),
-            t: "probe".to_string(),
-            v: 1,
-            id: my_id,
-            name: my_name,
-            port,
-        };
-        let Ok(bytes) = serde_json::to_vec(&pkt) else {
-            return;
-        };
+        let st = self.shared.clone();
         let _ = std::thread::Builder::new()
             .name("quanamic-borderless-probe".into())
             .stack_size(128 * 1024)
             .spawn(move || {
-                let Ok(sock) = UdpSocket::bind("0.0.0.0:0") else {
-                    return;
-                };
-                let _ = sock.set_broadcast(true);
-                let _ = sock.send_to(&bytes, ("255.255.255.255", BORDERLESS_UDP_PORT));
-                let _ = sock.send_to(&bytes, (BORDERLESS_MCAST, BORDERLESS_UDP_PORT));
-                if let Some(ip) = crate::services::airclip::detect_local_ipv4() {
-                    if let Ok(v4) = ip.parse::<Ipv4Addr>() {
-                        let o = v4.octets();
-                        let _ = sock.send_to(
-                            &bytes,
-                            (Ipv4Addr::new(o[0], o[1], o[2], 255), BORDERLESS_UDP_PORT),
-                        );
-                    }
-                }
+                send_udp_probe_packets(&st);
             });
     }
 
-    /// Connects to a remote Borderless peer by `IP` or `IP:Port`.
+    /// Connects to a remote Borderless peer by `IP` or `IP:Port` (explicit user-initiated dial).
     pub fn connect_to_peer(&self, host_or_ip: &str, hwnd: HWND, wm_notify: u32) {
         let Some((ip, port)) = parse_borderless_host(host_or_ip) else {
             push_borderless_event(
@@ -1884,7 +2671,11 @@ impl BorderlessController {
             );
             return;
         };
+        if let Ok(mut g) = self.shared.last_peer_host.lock() {
+            *g = format!("{ip}:{port}");
+        }
         self.shared.session_stop.store(false, Ordering::Release);
+        let bind_global_hooks = !hwnd.0.is_null() || self.shared.hook_tid.load(Ordering::Acquire) > 0;
         let st = self.shared.clone();
         let hwnd_raw = hwnd.0 as isize;
         let _ = std::thread::Builder::new()
@@ -1902,6 +2693,8 @@ impl BorderlessController {
                             ip,
                             port,
                             false,
+                            true,
+                            bind_global_hooks,
                             st,
                             HWND(hwnd_raw as *mut _),
                             wm_notify,
@@ -1923,6 +2716,7 @@ impl BorderlessController {
 
     /// Immediately jumps control onto the connected remote PC (e.g. from Studio button).
     pub fn switch_to_remote_now(&self) {
+        self.shared.request_hook_refresh();
         if hook_rt().peer_connected.load(Ordering::Acquire) {
             let edge = hook_rt().remote_edge.load(Ordering::Acquire);
             transition_to_remote(edge, 32768);
@@ -1977,11 +2771,121 @@ impl Drop for BorderlessController {
     }
 }
 
+fn send_udp_probe_packets(st: &BorderlessShared) {
+    let my_id = st.device_id.lock().map(|g| g.clone()).unwrap_or_default();
+    let my_name = st
+        .device_name
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_else(|_| "Windows-PC".to_string());
+    let my_kf = st
+        .security_key
+        .lock()
+        .map(|k| compute_key_fingerprint(&k))
+        .unwrap_or_default();
+    let port = st.tcp_port.load(Ordering::Acquire);
+    let pkt = BorderlessBeacon {
+        q: "borderless".to_string(),
+        t: "probe".to_string(),
+        v: 1,
+        id: my_id,
+        name: my_name,
+        port,
+        kf: my_kf,
+    };
+    let Ok(bytes) = serde_json::to_vec(&pkt) else {
+        return;
+    };
+    if let Ok(sock) = UdpSocket::bind("0.0.0.0:0") {
+        let _ = sock.set_broadcast(true);
+        let _ = sock.send_to(&bytes, ("255.255.255.255", BORDERLESS_UDP_PORT));
+        let _ = sock.send_to(&bytes, (BORDERLESS_MCAST, BORDERLESS_UDP_PORT));
+    }
+    // Also probe out EVERY physical/VPN IPv4 interface directly so WSL2 / Hyper-V / Docker virtual
+    // switches never swallow `0.0.0.0` broadcasts!
+    for (if_ip, bcast_opt) in enumerate_local_ipv4_interfaces() {
+        if let Ok(if_sock) = UdpSocket::bind((if_ip, 0)) {
+            let _ = if_sock.set_broadcast(true);
+            let _ = if_sock.send_to(&bytes, (BORDERLESS_MCAST, BORDERLESS_UDP_PORT));
+            if let Some(bcast) = bcast_opt {
+                let _ = if_sock.send_to(&bytes, (bcast, BORDERLESS_UDP_PORT));
+            }
+        }
+    }
+}
+
+fn try_auto_dial_peer(
+    st: &BorderlessShared,
+    ip: &str,
+    port: u16,
+    bind_global_hooks: bool,
+    hwnd_raw: isize,
+    wm_notify: u32,
+) {
+    if st.is_session_connected()
+        || !st.running.load(Ordering::Acquire)
+        || st
+            .auto_dial_busy
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+    {
+        return;
+    }
+    let st_c = st.clone();
+    let ip_s = ip.to_string();
+    let _ = std::thread::Builder::new()
+        .name("quanamic-borderless-autodial".into())
+        .stack_size(256 * 1024)
+        .spawn(move || {
+            let addr: Option<SocketAddr> = format!("{ip_s}:{port}").parse().ok();
+            let stream_opt =
+                addr.and_then(|a| TcpStream::connect_timeout(&a, Duration::from_millis(2200)).ok());
+            st_c.auto_dial_busy.store(false, Ordering::Release);
+            if let Some(stream) = stream_opt {
+                if !st_c.is_session_connected() && st_c.running.load(Ordering::Acquire) {
+                    run_session_loop(
+                        stream,
+                        ip_s,
+                        port,
+                        false,
+                        false, // quiet background auto-connect: never spam error banners on transient LAN blips
+                        bind_global_hooks,
+                        st_c,
+                        HWND(hwnd_raw as *mut _),
+                        wm_notify,
+                    );
+                }
+            }
+        });
+}
+
+fn append_coalesced_move_frames(
+    mut dx: i32,
+    mut dy: i32,
+    tx_cipher: &mut SessionCipher,
+    write_buf: &mut Vec<u8>,
+) {
+    while dx != 0 || dy != 0 {
+        let step_x = dx.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+        let step_y = dy.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+        dx -= step_x as i32;
+        dy -= step_y as i32;
+        let pkt = WirePacket::MouseMoveRel {
+            dx: step_x,
+            dy: step_y,
+        };
+        tx_cipher.seal_frame_into(&pkt.encode(), write_buf);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn run_session_loop(
     mut stream: TcpStream,
     peer_ip: String,
     peer_port: u16,
     as_server: bool,
+    report_handshake_errors: bool,
+    bind_global_hooks: bool,
     st: BorderlessShared,
     hwnd: HWND,
     wm_notify: u32,
@@ -1990,43 +2894,59 @@ fn run_session_loop(
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
 
-    let key = st.security_key.lock().map(|g| g.clone()).unwrap_or_default();
+    let key = st
+        .security_key
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default();
     let my_id = st.device_id.lock().map(|g| g.clone()).unwrap_or_default();
     let my_name = st
         .device_name
         .lock()
         .map(|g| g.clone())
         .unwrap_or_else(|_| "Windows-PC".to_string());
+    let my_port = st.tcp_port.load(Ordering::Acquire);
 
     let hs = if as_server {
-        handshake_as_server(&mut stream, &key, &my_id, &my_name)
+        handshake_as_server(&mut stream, &key, &my_id, &my_name, my_port)
     } else {
-        handshake_as_client(&mut stream, &key, &my_id, &my_name)
+        handshake_as_client(&mut stream, &key, &my_id, &my_name, my_port, peer_port)
     };
-    let (peer_id, peer_name, cipher) = match hs {
+    let (peer_id, peer_name, actual_peer_port, cipher) = match hs {
         Ok(v) => v,
         Err(msg) => {
-            push_borderless_event(
-                &st.events,
-                BorderlessEvent::Error { message: msg },
-                hwnd,
-                wm_notify,
-            );
+            if report_handshake_errors || !as_server {
+                if report_handshake_errors {
+                    push_borderless_event(
+                        &st.events,
+                        BorderlessEvent::Error { message: msg },
+                        hwnd,
+                        wm_notify,
+                    );
+                }
+            }
             return;
         }
     };
 
+    if peer_id == my_id {
+        return;
+    }
+
     let Ok(mut write_stream) = stream.try_clone() else {
         return;
     };
+    let _ = write_stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
 
-    let (tx, rx) = mpsc::sync_channel::<WirePacket>(512);
+    let (tx, rx) = mpsc::sync_channel::<WirePacket>(1024);
     let (my_sid, my_hook_sid) = {
         let Ok(_act_guard) = st.session_lock.lock() else {
             return;
         };
-        if st.session_stop.load(Ordering::Acquire) || (as_server && !st.running.load(Ordering::Acquire)) {
+        if st.session_stop.load(Ordering::Acquire)
+            || (as_server && !st.running.load(Ordering::Acquire))
+        {
             return;
         }
         // Simultaneous-connect glare tie-breaker: if already connected to the SAME peer_id,
@@ -2047,19 +2967,30 @@ fn run_session_loop(
         }
 
         let sid = st.active_session_id.fetch_add(1, Ordering::AcqRel) + 1;
-        let hsid = hook_rt().hook_session_id.fetch_add(1, Ordering::AcqRel) + 1;
+        let hsid = if bind_global_hooks {
+            let h = hook_rt().hook_session_id.fetch_add(1, Ordering::AcqRel) + 1;
+            hook_rt().mouse_acc.clear();
+            hook_rt().being_controlled.store(false, Ordering::Release);
+            if let Ok(mut g) = hook_rt().tx.lock() {
+                *g = Some(tx.clone());
+            }
+            hook_rt().peer_connected.store(true, Ordering::Release);
+            h
+        } else {
+            0
+        };
+
         if let Ok(mut g) = st.session_tx.lock() {
             *g = Some(tx.clone());
         }
-        if let Ok(mut g) = hook_rt().tx.lock() {
-            *g = Some(tx.clone());
-        }
-        hook_rt().peer_connected.store(true, Ordering::Release);
         if let Ok(mut g) = st.active_peer_name.lock() {
             *g = Some(peer_name.clone());
         }
         if let Ok(mut g) = st.active_peer_id.lock() {
             *g = Some(peer_id.clone());
+        }
+        if let Ok(mut g) = st.last_peer_host.lock() {
+            *g = format!("{peer_ip}:{actual_peer_port}");
         }
         if let Ok(mut peers) = st.peers.lock() {
             for p in peers.iter_mut() {
@@ -2072,27 +3003,50 @@ fn run_session_loop(
                 device_id: peer_id.clone(),
                 name: peer_name.clone(),
                 ip: peer_ip.clone(),
-                port: peer_port,
+                port: actual_peer_port,
                 connected: true,
                 manual: !as_server,
+                key_match: true,
                 last_seen_ms: now_ms(),
             },
         );
         (sid, hsid)
     };
+
+    if bind_global_hooks {
+        st.request_hook_refresh();
+    }
+    st.wake_supervisor();
+
+    // Client pushes its configured layout so the server automatically adopts the complementary opposite border!
+    if !as_server {
+        let my_edge = st.local_edge.load(Ordering::Acquire);
+        let my_wrap = st.local_wrap.load(Ordering::Acquire);
+        let _ = tx.try_send(WirePacket::LayoutSync {
+            peer_edge: opposite_edge(my_edge),
+            wrap_mouse: my_wrap,
+        });
+    }
+
     let snap = st.peers.lock().map(|g| g.clone()).unwrap_or_default();
-    push_borderless_event(&st.events, BorderlessEvent::PeersUpdated(snap), hwnd, wm_notify);
+    push_borderless_event(
+        &st.events,
+        BorderlessEvent::PeersUpdated(snap),
+        hwnd,
+        wm_notify,
+    );
     push_borderless_event(
         &st.events,
         BorderlessEvent::PeerConnected {
             peer_name: peer_name.clone(),
             peer_ip: peer_ip.clone(),
+            peer_port: actual_peer_port,
         },
         hwnd,
         wm_notify,
     );
 
-    // Writer thread: seals & flushes packets with TCP_NODELAY + periodic heartbeats
+    // High-priority Writer thread: drains atomic coalesced mouse deltas + batches ready packets into 1 TCP write!
     let sess_alive = Arc::new(AtomicBool::new(true));
     let alive_w = sess_alive.clone();
     let st_w = st.clone();
@@ -2101,18 +3055,74 @@ fn run_session_loop(
         .name("quanamic-borderless-tx".into())
         .stack_size(256 * 1024)
         .spawn(move || {
+            unsafe {
+                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+            }
             let mut last_hb = Instant::now();
+            let mut write_buf: Vec<u8> = Vec::with_capacity(512);
+
+            let encode_one = |pkt: WirePacket,
+                              use_global_acc: bool,
+                              cipher: &mut SessionCipher,
+                              out: &mut Vec<u8>| {
+                match pkt {
+                    WirePacket::MouseMoveRel { dx, dy } => {
+                        let (mut sx, mut sy) = (dx as i32, dy as i32);
+                        if use_global_acc {
+                            let (ax, ay) = hook_rt().mouse_acc.take_delta();
+                            sx += ax;
+                            sy += ay;
+                        }
+                        append_coalesced_move_frames(sx, sy, cipher, out);
+                    }
+                    WirePacket::EnterEdge { .. } => {
+                        if use_global_acc {
+                            hook_rt().mouse_acc.clear();
+                        }
+                        cipher.seal_frame_into(&pkt.encode(), out);
+                    }
+                    other => {
+                        // Flush any accumulated mouse delta BEFORE click/key/wheel/return so causal pixel order is 100% exact!
+                        if use_global_acc && !matches!(other, WirePacket::Heartbeat) {
+                            let (ax, ay) = hook_rt().mouse_acc.take_delta();
+                            append_coalesced_move_frames(ax, ay, cipher, out);
+                        }
+                        cipher.seal_frame_into(&other.encode(), out);
+                    }
+                }
+            };
+
             while alive_w.load(Ordering::Acquire)
                 && !st_w.session_stop.load(Ordering::Acquire)
                 && st_w.active_session_id.load(Ordering::Acquire) == my_sid
             {
                 match rx.recv_timeout(Duration::from_millis(400)) {
-                    Ok(pkt) => {
-                        let frame = tx_cipher.seal_frame(&pkt.encode());
-                        if write_stream.write_all(&frame).is_err() {
-                            break;
+                    Ok(first_pkt) => {
+                        write_buf.clear();
+                        encode_one(first_pkt, bind_global_hooks, &mut tx_cipher, &mut write_buf);
+                        // Opportunistically batch any burst frames already waiting in channel (0ms wait!)
+                        for _ in 0..48 {
+                            match rx.try_recv() {
+                                Ok(next_pkt) => {
+                                    encode_one(
+                                        next_pkt,
+                                        bind_global_hooks,
+                                        &mut tx_cipher,
+                                        &mut write_buf,
+                                    );
+                                }
+                                Err(_) => break,
+                            }
                         }
-                        last_hb = Instant::now();
+                        if !write_buf.is_empty() {
+                            if write_stream.write_all(&write_buf).is_err() {
+                                break;
+                            }
+                            last_hb = Instant::now();
+                        }
+                        if write_buf.capacity() > 8192 {
+                            write_buf.shrink_to(512);
+                        }
                     }
                     Err(mpsc::RecvTimeoutError::Timeout) => {
                         if last_hb.elapsed().as_millis() as u64 >= HEARTBEAT_INTERVAL_MS {
@@ -2129,73 +3139,149 @@ fn run_session_loop(
             alive_w.store(false, Ordering::Release);
         });
 
-    // Reader loop: stateful buffered FrameReader decrypts frames and injects via SendInput
+    // High-priority Reader loop: coalesces back-to-back buffered move frames and injects 1:1 via SendInput
+    unsafe {
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+    }
     let mut rx_cipher = cipher;
     let mut reader = FrameReader::new();
-    let mut held_keys: HashSet<(u16, u16, bool)> = HashSet::new();
-    let mut return_edge_side: Option<u8> = None;
+    let mut rx_state = RemoteReceiverState::new();
+    let mut pending_pkt: Option<WirePacket> = None;
+    let mut rx_failed = false;
     let mut last_rx = Instant::now();
 
     while sess_alive.load(Ordering::Acquire)
         && !st.session_stop.load(Ordering::Acquire)
         && st.active_session_id.load(Ordering::Acquire) == my_sid
+        && !rx_failed
     {
-        match reader.poll_frame(&mut stream, &mut rx_cipher) {
-            FrameReadStatus::Frame(pt) => {
-                last_rx = Instant::now();
-                if let Some(pkt) = WirePacket::decode(&pt) {
-                    match pkt {
-                        WirePacket::ReturnEdge {
-                            return_edge,
-                            norm_pos,
-                        } => {
-                            release_remote_to_local(Some((return_edge, norm_pos)));
-                        }
-                        WirePacket::ClipboardSync { text } => {
-                            record_received_clip(&st.last_received_clip, &text);
-                            push_borderless_event(
-                                &st.events,
-                                BorderlessEvent::ClipboardReceived {
-                                    text,
-                                    peer_name: peer_name.clone(),
-                                },
-                                hwnd,
-                                wm_notify,
-                            );
-                        }
-                        WirePacket::Heartbeat => {}
-                        other => {
-                            if let Some((ret_edge, norm)) =
-                                inject_wire_packet(&other, &mut held_keys, &mut return_edge_side)
-                            {
-                                release_held_keys_locally(&mut held_keys);
-                                let _ = tx.try_send(WirePacket::ReturnEdge {
-                                    return_edge: ret_edge,
-                                    norm_pos: norm,
-                                });
+        let next_pkt = if let Some(p) = pending_pkt.take() {
+            Some(p)
+        } else {
+            match reader.poll_frame(&mut stream, &mut rx_cipher) {
+                FrameReadStatus::Frame(pt) => {
+                    last_rx = Instant::now();
+                    WirePacket::decode(&pt)
+                }
+                FrameReadStatus::Timeout => {
+                    if last_rx.elapsed() > Duration::from_secs(SESSION_RX_TIMEOUT_SECS) {
+                        break;
+                    }
+                    None
+                }
+                FrameReadStatus::Eof | FrameReadStatus::ProtocolError => break,
+            }
+        };
+
+        let Some(pkt) = next_pkt else {
+            continue;
+        };
+
+        match pkt {
+            WirePacket::ReturnEdge {
+                return_edge,
+                norm_pos,
+            } => {
+                release_remote_to_local(Some((return_edge, norm_pos)));
+            }
+            WirePacket::LayoutSync {
+                peer_edge,
+                wrap_mouse,
+            } => {
+                let clean_edge = peer_edge.min(3);
+                st.local_edge.store(clean_edge, Ordering::Release);
+                st.local_wrap.store(wrap_mouse, Ordering::Release);
+                if bind_global_hooks {
+                    hook_rt().remote_edge.store(clean_edge, Ordering::Release);
+                    hook_rt().wrap_mouse.store(wrap_mouse, Ordering::Release);
+                }
+                push_borderless_event(
+                    &st.events,
+                    BorderlessEvent::LayoutSynced {
+                        remote_edge: clean_edge,
+                        wrap_mouse,
+                    },
+                    hwnd,
+                    wm_notify,
+                );
+            }
+            WirePacket::ClipboardSync { text } => {
+                record_received_clip(&st.last_received_clip, &text);
+                push_borderless_event(
+                    &st.events,
+                    BorderlessEvent::ClipboardReceived {
+                        text,
+                        peer_name: peer_name.clone(),
+                    },
+                    hwnd,
+                    wm_notify,
+                );
+            }
+            WirePacket::Heartbeat => {}
+            WirePacket::MouseMoveRel { dx, dy } => {
+                // Coalesce any additional MouseMoveRel frames ALREADY buffered in `reader.buf`
+                // so a burst of coalesced TCP segments executes 1 SendInput instead of N!
+                let mut sum_dx = dx as i32;
+                let mut sum_dy = dy as i32;
+                while let Some(st_extra) = reader.try_extract(&mut rx_cipher) {
+                    match st_extra {
+                        FrameReadStatus::Frame(pt_extra) => {
+                            last_rx = Instant::now();
+                            if let Some(p_extra) = WirePacket::decode(&pt_extra) {
+                                if let WirePacket::MouseMoveRel { dx: ndx, dy: ndy } = p_extra {
+                                    sum_dx += ndx as i32;
+                                    sum_dy += ndy as i32;
+                                } else {
+                                    pending_pkt = Some(p_extra);
+                                    break;
+                                }
                             }
+                        }
+                        _ => {
+                            rx_failed = true;
+                            break;
                         }
                     }
                 }
-            }
-            FrameReadStatus::Timeout => {
-                if last_rx.elapsed() > Duration::from_secs(6) {
-                    break;
+                if let Some((ret_edge, norm)) =
+                    inject_mouse_move_coalesced(sum_dx, sum_dy, &mut rx_state)
+                {
+                    release_held_inputs_locally(
+                        &mut rx_state.held_keys,
+                        &mut rx_state.held_mouse_mask,
+                    );
+                    let _ = tx.try_send(WirePacket::ReturnEdge {
+                        return_edge: ret_edge,
+                        norm_pos: norm,
+                    });
                 }
             }
-            FrameReadStatus::Eof | FrameReadStatus::ProtocolError => break,
+            other => {
+                if let Some((ret_edge, norm)) = inject_wire_packet(&other, &mut rx_state) {
+                    release_held_inputs_locally(
+                        &mut rx_state.held_keys,
+                        &mut rx_state.held_mouse_mask,
+                    );
+                    let _ = tx.try_send(WirePacket::ReturnEdge {
+                        return_edge: ret_edge,
+                        norm_pos: norm,
+                    });
+                }
+            }
         }
     }
 
-    // Fail-safe cleanup: ALWAYS release local held keys; ONLY clear shared session state
-    // if a newer session hasn't already superseded this one (serialized via session_lock)!
+    // Fail-safe cleanup: ALWAYS release local held keys & mouse buttons; ONLY clear shared session
+    // state if a newer session hasn't already superseded this one (serialized via session_lock)!
     sess_alive.store(false, Ordering::Release);
-    release_held_keys_locally(&mut held_keys);
+    release_held_inputs_locally(&mut rx_state.held_keys, &mut rx_state.held_mouse_mask);
     let is_still_current_ctrl = {
         let _act_guard = st.session_lock.lock();
-        if hook_rt().hook_session_id.load(Ordering::Acquire) == my_hook_sid {
+        if bind_global_hooks && hook_rt().hook_session_id.load(Ordering::Acquire) == my_hook_sid {
             release_remote_to_local(None);
             hook_rt().peer_connected.store(false, Ordering::Release);
+            hook_rt().being_controlled.store(false, Ordering::Release);
+            hook_rt().mouse_acc.clear();
             if let Ok(mut g) = hook_rt().tx.lock() {
                 *g = None;
             }
@@ -2225,13 +3311,20 @@ fn run_session_loop(
         let _ = h.join();
     }
     if is_still_current_ctrl {
+        // Wake Condvar supervisor immediately so automatic reconnection begins right away!
+        st.wake_supervisor();
         let snap = st.peers.lock().map(|g| g.clone()).unwrap_or_default();
-        push_borderless_event(&st.events, BorderlessEvent::PeersUpdated(snap), hwnd, wm_notify);
+        push_borderless_event(
+            &st.events,
+            BorderlessEvent::PeersUpdated(snap),
+            hwnd,
+            wm_notify,
+        );
         push_borderless_event(
             &st.events,
             BorderlessEvent::PeerDisconnected {
                 peer_name,
-                reason: "Disconnected".to_string(),
+                reason: "Disconnected — auto-reconnecting...".to_string(),
             },
             hwnd,
             wm_notify,
@@ -2310,12 +3403,15 @@ fn upsert_borderless_peer(
     if let Some(ex) = list.iter_mut().find(|p| p.device_id == incoming.device_id) {
         let changed = ex.name != incoming.name
             || ex.ip != incoming.ip
-            || ex.connected != incoming.connected;
+            || ex.port != incoming.port
+            || ex.connected != incoming.connected
+            || ex.key_match != incoming.key_match;
         ex.name = incoming.name;
         ex.ip = incoming.ip;
         ex.port = incoming.port;
         ex.connected = incoming.connected;
         ex.manual = ex.manual || incoming.manual;
+        ex.key_match = incoming.key_match;
         ex.last_seen_ms = incoming.last_seen_ms;
         changed || list.len() != before
     } else {
@@ -2348,11 +3444,27 @@ mod tests {
     }
 
     #[test]
+    fn unit_security_key_normalization_and_fingerprint_accept_dashes_spaces_case() {
+        let k1 = "QN7K-9M2P-X4V8-R3T6";
+        let k2 = "qn7k 9m2p x4v8 r3t6";
+        let k3 = "qn7k9m2px4v8r3t6";
+        assert_eq!(normalize_security_key(k1), "QN7K9M2PX4V8R3T6");
+        assert_eq!(normalize_security_key(k2), "QN7K9M2PX4V8R3T6");
+        assert_eq!(normalize_security_key(k3), "QN7K9M2PX4V8R3T6");
+        assert_eq!(compute_key_fingerprint(k1), compute_key_fingerprint(k2));
+        assert_eq!(compute_key_fingerprint(k1), compute_key_fingerprint(k3));
+        assert_ne!(
+            compute_key_fingerprint(k1),
+            compute_key_fingerprint("QN7K-9M2P-X4V8-R3T7")
+        );
+    }
+
+    #[test]
     fn unit_session_cipher_seals_opens_and_blocks_tamper_and_replay() {
         let n_cli = [7u8; 16];
         let n_srv = [9u8; 16];
         let mut tx = SessionCipher::derive("QN7K-9M2P-X4V8-R3T6", &n_cli, &n_srv, false);
-        let mut rx = SessionCipher::derive("qn7k-9m2p-x4v8-r3t6", &n_cli, &n_srv, true);
+        let mut rx = SessionCipher::derive("qn7k 9m2p x4v8 r3t6", &n_cli, &n_srv, true);
 
         let wire = WirePacket::KeyEvent {
             vk: 0x41,
@@ -2366,7 +3478,7 @@ mod tests {
         let ct = &frame[10..10 + len];
         let tag: [u8; 8] = frame[10 + len..18 + len].try_into().unwrap();
 
-        // Must decrypt cleanly once on opposite direction (case-insensitive key)
+        // Must decrypt cleanly once on opposite direction (flexible dash/space/case key)
         let pt = rx.open_frame(seq, ct, &tag).expect("valid frame");
         assert_eq!(pt, wire);
 
@@ -2383,6 +3495,52 @@ mod tests {
         bad_ct[0] ^= 0x01;
         let tag2: [u8; 8] = frame2[10 + len..18 + len].try_into().unwrap();
         assert!(rx.open_frame(seq2, &bad_ct, &tag2).is_none());
+    }
+
+    #[test]
+    fn unit_atomic_mouse_accumulator_coalesces_high_rate_bursts_without_loss() {
+        let acc = AtomicMouseAccumulator::new();
+        // First delta requests a single channel wake token
+        assert!(acc.push_delta(4, -2));
+        // 1,000 subsequent 1000Hz deltas coalesce in-place WITHOUT queueing duplicate channel tokens
+        for _ in 0..1000 {
+            assert!(!acc.push_delta(3, 1));
+        }
+        assert_eq!(acc.take_delta(), (3004, 998));
+        // Next movement after drain requests a fresh wake token cleanly
+        assert!(acc.push_delta(-10, 5));
+        assert_eq!(acc.take_delta(), (-10, 5));
+    }
+
+    #[test]
+    fn unit_virtual_abs_pixel_mapping_is_exact_1to1_at_all_boundaries() {
+        for &(vw, vh) in &[(1920, 1080), (2560, 1440), (3840, 2160), (4480, 1440)] {
+            for px in [0, 1, vw / 2, vw - 2, vw - 1] {
+                let (abs_x, _) = pixel_to_virtual_abs(px, 0, 0, 0, vw, vh);
+                let back_trunc = ((abs_x as i64 * vw as i64) / 65536) as i32;
+                let back_muldiv =
+                    (((abs_x as i64 * (vw - 1) as i64) + 32767) / 65535) as i32;
+                assert_eq!(back_trunc, px, "truncation mismatch at vw={vw}, px={px}");
+                assert_eq!(back_muldiv, px, "muldiv mismatch at vw={vw}, px={px}");
+            }
+        }
+    }
+
+    #[test]
+    fn unit_return_push_hysteresis_blocks_bounce_and_drag_hijack() {
+        let mut accum = 0;
+        // 1. Right after crossing (elapsed 20ms < 180ms), a -7px hand deceleration rebound MUST NOT bounce back!
+        assert!(!evaluate_return_push(7, &mut accum, 20, 0));
+        // Moving inward resets accumulated push
+        assert!(!evaluate_return_push(0, &mut accum, 30, 0));
+        assert_eq!(accum, 0);
+
+        // 2. While dragging a window (left mouse button held: mask = 0x01), hitting the edge MUST NOT hijack drag!
+        assert!(!evaluate_return_push(45, &mut accum, 500, 0x01));
+
+        // 3. After 180ms grace with buttons released, a crisp >=8px push returns smoothly!
+        assert!(!evaluate_return_push(5, &mut accum, 250, 0));
+        assert!(evaluate_return_push(5, &mut accum, 255, 0));
     }
 
     #[test]
@@ -2417,7 +3575,6 @@ mod tests {
         let f1 = cli.seal_frame(&WirePacket::MouseMoveRel { dx: 12, dy: -7 }.encode());
         let f2 = cli.seal_frame(&WirePacket::MouseButton { btn: 0, down: true }.encode());
 
-        // Split f1 across timeouts, then coalesce tail of f1 + full f2 in one read!
         let mut tail_plus_f2 = f1[7..].to_vec();
         tail_plus_f2.extend_from_slice(&f2);
 
@@ -2457,21 +3614,18 @@ mod tests {
     fn unit_park_settle_drops_edge_teleport_and_passes_real_deltas() {
         let awaiting = AtomicBool::new(true);
         let armed = 10_000u64;
-        // Stale pre-park edge event (1919 vs park 960 -> +959px) 5ms after transition MUST be dropped
         assert_eq!(
             filter_parked_mouse_delta(1919, 540, 960, 540, &awaiting, armed, armed + 5),
             None
         );
         assert!(awaiting.load(Ordering::Acquire));
 
-        // First real small movement near park center settles and forwards cleanly
         assert_eq!(
             filter_parked_mouse_delta(968, 536, 960, 540, &awaiting, armed, armed + 12),
             Some((8, -4))
         );
         assert!(!awaiting.load(Ordering::Acquire));
 
-        // Subsequent fast flick passes through cleanly once settled
         assert_eq!(
             filter_parked_mouse_delta(1260, 540, 960, 540, &awaiting, armed, armed + 20),
             Some((300, 0))
@@ -2480,17 +3634,55 @@ mod tests {
 
     #[test]
     fn unit_tracked_mods_emergency_escape_works_when_async_state_is_false() {
-        // Simulates real WH_KEYBOARD_LL where swallowed Ctrl & Alt return async_ctrl=false, async_alt=false!
         let mods = AtomicU8::new(0);
-        assert!(!update_mod_mask_and_check_escape(&mods, VK_LCONTROL.0, true, false, false, true));
-        assert!(!update_mod_mask_and_check_escape(&mods, VK_LMENU.0, true, false, false, true));
-        // Pressing Home while both tracked modifiers are held MUST trigger escape even with async=false!
-        assert!(update_mod_mask_and_check_escape(&mods, VK_HOME.0, true, false, false, true));
-        // Also works with Esc
-        assert!(update_mod_mask_and_check_escape(&mods, VK_ESCAPE.0, true, false, false, true));
-        // Releasing Alt must prevent escape
-        assert!(!update_mod_mask_and_check_escape(&mods, VK_LMENU.0, false, false, false, true));
-        assert!(!update_mod_mask_and_check_escape(&mods, VK_HOME.0, true, false, false, true));
+        assert!(!update_mod_mask_and_check_escape(
+            &mods,
+            VK_LCONTROL.0,
+            true,
+            false,
+            false,
+            true
+        ));
+        assert!(!update_mod_mask_and_check_escape(
+            &mods,
+            VK_LMENU.0,
+            true,
+            false,
+            false,
+            true
+        ));
+        assert!(update_mod_mask_and_check_escape(
+            &mods,
+            VK_HOME.0,
+            true,
+            false,
+            false,
+            true
+        ));
+        assert!(update_mod_mask_and_check_escape(
+            &mods,
+            VK_ESCAPE.0,
+            true,
+            false,
+            false,
+            true
+        ));
+        assert!(!update_mod_mask_and_check_escape(
+            &mods,
+            VK_LMENU.0,
+            false,
+            false,
+            false,
+            true
+        ));
+        assert!(!update_mod_mask_and_check_escape(
+            &mods,
+            VK_HOME.0,
+            true,
+            false,
+            false,
+            true
+        ));
     }
 
     #[test]
@@ -2501,7 +3693,12 @@ mod tests {
         let mut srv = SessionCipher::derive("MAX-FRAME-KEY", &n_cli, &n_srv, true);
 
         let huge_text = "A".repeat(MAX_FRAME_LEN - 4);
-        let f1 = cli.seal_frame(&WirePacket::ClipboardSync { text: huge_text.clone() }.encode());
+        let f1 = cli.seal_frame(
+            &WirePacket::ClipboardSync {
+                text: huge_text.clone(),
+            }
+            .encode(),
+        );
         let f2 = cli.seal_frame(&WirePacket::Heartbeat.encode());
         let mut combined = f1;
         combined.extend_from_slice(&f2);
@@ -2511,7 +3708,10 @@ mod tests {
         let FrameReadStatus::Frame(pt1) = fr.poll_frame(&mut cursor, &mut srv) else {
             panic!("max-size coalesced clipboard frame must NOT trigger ProtocolError");
         };
-        assert_eq!(WirePacket::decode(&pt1), Some(WirePacket::ClipboardSync { text: huge_text }));
+        assert_eq!(
+            WirePacket::decode(&pt1),
+            Some(WirePacket::ClipboardSync { text: huge_text })
+        );
         let FrameReadStatus::Frame(pt2) = fr.poll_frame(&mut cursor, &mut srv) else {
             panic!("coalesced heartbeat after max frame must decode cleanly");
         };
@@ -2522,7 +3722,10 @@ mod tests {
     fn unit_csprng_nonces_and_keys_are_unique() {
         let n1 = generate_nonce_16();
         let n2 = generate_nonce_16();
-        assert_ne!(n1, n2, "CSPRNG nonces must never repeat on rapid consecutive calls");
+        assert_ne!(
+            n1, n2,
+            "CSPRNG nonces must never repeat on rapid consecutive calls"
+        );
         let k1 = generate_security_key();
         let k2 = generate_security_key();
         assert_ne!(k1, k2, "CSPRNG security keys must be unique");
@@ -2555,6 +3758,10 @@ mod tests {
             WirePacket::ClipboardSync {
                 text: "Xin chào Borderless KVM!".to_string(),
             },
+            WirePacket::LayoutSync {
+                peer_edge: EDGE_BOTTOM,
+                wrap_mouse: true,
+            },
         ];
         for p in packets {
             let enc = p.encode();
@@ -2581,9 +3788,10 @@ mod tests {
     }
 
     #[test]
-    fn integration_borderless_authenticated_handshake_and_clipboard() {
+    fn integration_borderless_authenticated_handshake_layout_sync_and_clipboard() {
         let key = "TEST-KEY1-2345-6789";
         let server = BorderlessController::new();
+        // Both start with EDGE_RIGHT (the default on 2 fresh machines!)
         server.configure("srv-id", "DESKTOP-SRV", key, EDGE_RIGHT, false);
         let port = server
             .start(HWND(std::ptr::null_mut()), 0, false)
@@ -2607,9 +3815,9 @@ mod tests {
         }
         assert!(saw_err, "Wrong Security Key must fail handshake");
 
-        // 2. Correct key must connect & deliver encrypted clipboard frame
+        // 2. Correct key without dashes ("testkey123456789") must connect & automatically sync server layout to EDGE_LEFT!
         let good_cli = BorderlessController::new();
-        good_cli.configure("cli-id", "LAPTOP-CLI", key, EDGE_LEFT, false);
+        good_cli.configure("cli-id", "LAPTOP-CLI", "testkey123456789", EDGE_RIGHT, true);
         good_cli.connect_to_peer(&format!("127.0.0.1:{port}"), HWND(std::ptr::null_mut()), 0);
         let mut connected = false;
         for _ in 0..40 {
@@ -2626,22 +3834,42 @@ mod tests {
         }
         assert!(connected, "Matching Security Key must establish encrypted session");
 
+        // Server MUST automatically receive complementary LayoutSynced { remote_edge: EDGE_LEFT, wrap_mouse: true }!
         good_cli.send_clipboard("Encrypted Borderless Hello!");
         let mut got_clip = false;
+        let mut got_layout = false;
         for _ in 0..40 {
             for ev in server.take_events() {
-                if let BorderlessEvent::ClipboardReceived { text, peer_name } = ev {
-                    assert_eq!(text, "Encrypted Borderless Hello!");
-                    assert_eq!(peer_name, "LAPTOP-CLI");
-                    got_clip = true;
+                match ev {
+                    BorderlessEvent::LayoutSynced {
+                        remote_edge,
+                        wrap_mouse,
+                    } => {
+                        assert_eq!(remote_edge, EDGE_LEFT);
+                        assert!(wrap_mouse);
+                        got_layout = true;
+                    }
+                    BorderlessEvent::ClipboardReceived { text, peer_name } => {
+                        assert_eq!(text, "Encrypted Borderless Hello!");
+                        assert_eq!(peer_name, "LAPTOP-CLI");
+                        got_clip = true;
+                    }
+                    _ => {}
                 }
             }
-            if got_clip {
+            if got_clip && got_layout {
                 break;
             }
             std::thread::sleep(Duration::from_millis(40));
         }
-        assert!(got_clip, "Server must decrypt incoming Borderless clipboard packet");
+        assert!(
+            got_layout,
+            "Server must automatically adopt complementary opposite border via LayoutSync"
+        );
+        assert!(
+            got_clip,
+            "Server must decrypt incoming Borderless clipboard packet"
+        );
         assert!(
             !server.should_sync_clipboard("Encrypted Borderless Hello!"),
             "Anti-loop guard must suppress echoing received Borderless clipboard"
@@ -2649,6 +3877,32 @@ mod tests {
         assert!(
             server.should_sync_clipboard("Fresh local text"),
             "Anti-loop guard must allow distinct local clipboard text"
+        );
+
+        // Live layout update from server -> client must push complementary edge back cleanly
+        server.configure("srv-id", "DESKTOP-SRV", key, EDGE_TOP, false);
+        server.push_layout_to_peer();
+        let mut cli_got_layout = false;
+        for _ in 0..40 {
+            for ev in good_cli.take_events() {
+                if let BorderlessEvent::LayoutSynced {
+                    remote_edge,
+                    wrap_mouse,
+                } = ev
+                {
+                    assert_eq!(remote_edge, EDGE_BOTTOM);
+                    assert!(!wrap_mouse);
+                    cli_got_layout = true;
+                }
+            }
+            if cli_got_layout {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(40));
+        }
+        assert!(
+            cli_got_layout,
+            "Live layout change on server must sync opposite edge to client"
         );
 
         // 3. Session replacement guard: a 2nd connection supersedes session 1 cleanly without losing state
@@ -2668,7 +3922,6 @@ mod tests {
             std::thread::sleep(Duration::from_millis(40));
         }
         assert!(connected2, "Second client session should connect cleanly");
-        // Stop old session 1 -> MUST NOT wipe session 2 on server!
         good_cli.stop();
         std::thread::sleep(Duration::from_millis(120));
 
@@ -2687,7 +3940,10 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(40));
         }
-        assert!(got_clip2, "Stopping old session must NOT kill superseded active session");
+        assert!(
+            got_clip2,
+            "Stopping old session must NOT kill superseded active session"
+        );
 
         cli2.stop();
         server.stop();

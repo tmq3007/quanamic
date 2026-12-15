@@ -195,6 +195,7 @@ pub enum WidgetAction {
     ToggleAirClipAutoSync,
     BorderlessToggle,
     BorderlessNewKey,
+    BorderlessCopyKey,
     BorderlessPasteKey,
     BorderlessSetEdge(u8),
     BorderlessToggleWrap,
@@ -358,6 +359,7 @@ pub enum UiEffect {
     AirClipSyncIdentity,
     BorderlessToggle(bool),
     BorderlessSyncConfig,
+    BorderlessPushLayout,
     BorderlessScanPeers,
     BorderlessConnect(String),
     BorderlessPasteKey,
@@ -649,6 +651,7 @@ impl UiState {
         hardware: HardwareProfile,
         cleaner_snapshot: CleanerSnapshot,
     ) -> Self {
+        let init_bl_host = config.borderless_last_peer.clone();
         let mut s = Self {
             config,
             hardware,
@@ -689,7 +692,7 @@ impl UiState {
             airclip_transfer: None,
             borderless_peers: Vec::new(),
             borderless_active_remote: None,
-            borderless_host_draft: String::new(),
+            borderless_host_draft: init_bl_host,
             borderless_status: None,
             dev_ports: Vec::new(),
             ocr_stage: 0,
@@ -2273,17 +2276,26 @@ impl UiState {
                     effects.push(UiEffect::BorderlessSyncConfig);
                     effects.push(UiEffect::SaveConfig);
                 }
+                WidgetAction::BorderlessCopyKey => {
+                    let key = self.config.borderless_security_key.clone();
+                    self.clip_copied_flash = Some((
+                        key.clone(),
+                        Instant::now() + std::time::Duration::from_millis(1200),
+                    ));
+                    effects.push(UiEffect::CopyTextToClipboard(key));
+                    effects.push(UiEffect::PlaySound(SystemSound::Pick));
+                }
                 WidgetAction::BorderlessPasteKey => {
                     effects.push(UiEffect::BorderlessPasteKey);
                 }
                 WidgetAction::BorderlessSetEdge(edge) => {
                     self.config.borderless_remote_edge = edge.min(3);
-                    effects.push(UiEffect::BorderlessSyncConfig);
+                    effects.push(UiEffect::BorderlessPushLayout);
                     effects.push(UiEffect::SaveConfig);
                 }
                 WidgetAction::BorderlessToggleWrap => {
                     self.config.borderless_wrap_mouse = !self.config.borderless_wrap_mouse;
-                    effects.push(UiEffect::BorderlessSyncConfig);
+                    effects.push(UiEffect::BorderlessPushLayout);
                     effects.push(UiEffect::SaveConfig);
                 }
                 WidgetAction::BorderlessToggleClip => {
@@ -2309,8 +2321,8 @@ impl UiState {
                     }
                     let host = self.borderless_host_draft.trim().to_string();
                     if !host.is_empty() {
+                        self.borderless_host_draft = host.clone();
                         effects.push(UiEffect::BorderlessConnect(host));
-                        self.borderless_host_draft.clear();
                     }
                 }
                 WidgetAction::BorderlessSwitchRemote => {
@@ -2482,6 +2494,9 @@ impl UiState {
                     self.audio_picker_open = false;
                     self.quick_launcher_open = false;
                     self.scroll_y = 0.0;
+                    if self.studio_tab == StudioTab::Borderless && self.config.borderless_enabled {
+                        effects.push(UiEffect::BorderlessScanPeers);
+                    }
                 }
                 WidgetAction::CloseStudio => {
                     self.settings_open = false;
@@ -2502,6 +2517,9 @@ impl UiState {
                     self.studio_tab = tab;
                     self.quick_editor_open = false;
                     self.scroll_y = 0.0;
+                    if tab == StudioTab::Borderless && self.config.borderless_enabled {
+                        effects.push(UiEffect::BorderlessScanPeers);
+                    }
                 }
                 WidgetAction::TrimRam => effects.push(UiEffect::TrimRam),
                 WidgetAction::ResetConfig => effects.push(UiEffect::ResetConfig),
@@ -2933,8 +2951,8 @@ impl UiState {
                 self.ime_comp.clear();
                 effects.push(UiEffect::SetFocusable(false));
                 if !host.is_empty() {
+                    self.borderless_host_draft = host.clone();
                     effects.push(UiEffect::BorderlessConnect(host));
-                    self.borderless_host_draft.clear();
                 }
             } else {
                 self.commit_focused_field(&mut effects);
@@ -13623,7 +13641,7 @@ impl UiState {
         if hit_vis(copy_r) {
             self.widgets.push(HitItem {
                 rect: copy_r,
-                action: WidgetAction::ClipboardCopy(self.config.borderless_security_key.clone()),
+                action: WidgetAction::BorderlessCopyKey,
             });
         }
 
@@ -13745,61 +13763,112 @@ impl UiState {
             }
         }
 
-        // Visual Monitor Preview Box
+        // Visual Monitor Preview Box (adapts to Horizontal Left/Right and Vertical Top/Bottom)
         let mon_y = lay_card.y + 54.0;
         let mon_h = 38.0;
-        let mon_w = 112.0;
-        let gap = 26.0;
         let cx_mid = lay_card.x + lay_card.w * 0.5;
-        let (left_lbl, right_lbl, left_is_local) = if self.config.borderless_remote_edge == EDGE_LEFT {
-            (tr.bl_remote_pc, tr.bl_this_pc, false)
+        if matches!(self.config.borderless_remote_edge, EDGE_TOP | EDGE_BOTTOM) {
+            let v_w = 136.0;
+            let v_h = 16.0;
+            let v_gap = 6.0;
+            let (top_lbl, bot_lbl, top_is_local) = if self.config.borderless_remote_edge == EDGE_TOP {
+                (tr.bl_remote_pc, tr.bl_this_pc, false)
+            } else {
+                (tr.bl_this_pc, tr.bl_remote_pc, true)
+            };
+            let mt = RectF { x: cx_mid - v_w * 0.5, y: mon_y, w: v_w, h: v_h };
+            let mb = RectF { x: cx_mid - v_w * 0.5, y: mon_y + v_h + v_gap, w: v_w, h: v_h };
+            r.fill_rounded_rect(
+                mt.x,
+                mt.y,
+                mt.w,
+                mt.h,
+                5.0,
+                if top_is_local { accent.with_alpha(0.24) } else { Rgba::u8(52, 211, 153, 0.18) },
+            );
+            r.draw_rounded_rect(
+                mt.x,
+                mt.y,
+                mt.w,
+                mt.h,
+                5.0,
+                1.2,
+                if top_is_local { accent.with_alpha(0.75) } else { Rgba::u8(52, 211, 153, 0.55) },
+            );
+            r.draw_text(top_lbl, mt.x, mt.y, mt.w, mt.h, family, 8.4 * fscale, 700, Rgba::new(1.0, 1.0, 1.0, 0.95), TextAlign::Center, crisp);
+
+            r.fill_rounded_rect(
+                mb.x,
+                mb.y,
+                mb.w,
+                mb.h,
+                5.0,
+                if !top_is_local { accent.with_alpha(0.24) } else { Rgba::u8(52, 211, 153, 0.18) },
+            );
+            r.draw_rounded_rect(
+                mb.x,
+                mb.y,
+                mb.w,
+                mb.h,
+                5.0,
+                1.2,
+                if !top_is_local { accent.with_alpha(0.75) } else { Rgba::u8(52, 211, 153, 0.55) },
+            );
+            r.draw_text(bot_lbl, mb.x, mb.y, mb.w, mb.h, family, 8.4 * fscale, 700, Rgba::new(1.0, 1.0, 1.0, 0.95), TextAlign::Center, crisp);
+            r.fill_circle(cx_mid, mon_y + v_h + v_gap * 0.5, 2.3, Rgba::u8(52, 211, 153, 1.0));
         } else {
-            (tr.bl_this_pc, tr.bl_remote_pc, true)
-        };
-        let ml = RectF { x: cx_mid - gap * 0.5 - mon_w, y: mon_y, w: mon_w, h: mon_h };
-        let mr = RectF { x: cx_mid + gap * 0.5, y: mon_y, w: mon_w, h: mon_h };
-        r.fill_rounded_rect(
-            ml.x,
-            ml.y,
-            ml.w,
-            ml.h,
-            8.0,
-            if left_is_local { accent.with_alpha(0.24) } else { Rgba::u8(52, 211, 153, 0.18) },
-        );
-        r.draw_rounded_rect(
-            ml.x,
-            ml.y,
-            ml.w,
-            ml.h,
-            8.0,
-            1.2,
-            if left_is_local { accent.with_alpha(0.75) } else { Rgba::u8(52, 211, 153, 0.55) },
-        );
-        r.draw_text(left_lbl, ml.x, ml.y, ml.w, ml.h, family, 9.2 * fscale, 700, Rgba::new(1.0, 1.0, 1.0, 0.95), TextAlign::Center, crisp);
+            let mon_w = 112.0;
+            let gap = 26.0;
+            let (left_lbl, right_lbl, left_is_local) = if self.config.borderless_remote_edge == EDGE_LEFT {
+                (tr.bl_remote_pc, tr.bl_this_pc, false)
+            } else {
+                (tr.bl_this_pc, tr.bl_remote_pc, true)
+            };
+            let ml = RectF { x: cx_mid - gap * 0.5 - mon_w, y: mon_y, w: mon_w, h: mon_h };
+            let mr = RectF { x: cx_mid + gap * 0.5, y: mon_y, w: mon_w, h: mon_h };
+            r.fill_rounded_rect(
+                ml.x,
+                ml.y,
+                ml.w,
+                ml.h,
+                8.0,
+                if left_is_local { accent.with_alpha(0.24) } else { Rgba::u8(52, 211, 153, 0.18) },
+            );
+            r.draw_rounded_rect(
+                ml.x,
+                ml.y,
+                ml.w,
+                ml.h,
+                8.0,
+                1.2,
+                if left_is_local { accent.with_alpha(0.75) } else { Rgba::u8(52, 211, 153, 0.55) },
+            );
+            r.draw_text(left_lbl, ml.x, ml.y, ml.w, ml.h, family, 9.2 * fscale, 700, Rgba::new(1.0, 1.0, 1.0, 0.95), TextAlign::Center, crisp);
 
-        r.fill_rounded_rect(
-            mr.x,
-            mr.y,
-            mr.w,
-            mr.h,
-            8.0,
-            if !left_is_local { accent.with_alpha(0.24) } else { Rgba::u8(52, 211, 153, 0.18) },
-        );
-        r.draw_rounded_rect(
-            mr.x,
-            mr.y,
-            mr.w,
-            mr.h,
-            8.0,
-            1.2,
-            if !left_is_local { accent.with_alpha(0.75) } else { Rgba::u8(52, 211, 153, 0.55) },
-        );
-        r.draw_text(right_lbl, mr.x, mr.y, mr.w, mr.h, family, 9.2 * fscale, 700, Rgba::new(1.0, 1.0, 1.0, 0.95), TextAlign::Center, crisp);
+            r.fill_rounded_rect(
+                mr.x,
+                mr.y,
+                mr.w,
+                mr.h,
+                8.0,
+                if !left_is_local { accent.with_alpha(0.24) } else { Rgba::u8(52, 211, 153, 0.18) },
+            );
+            r.draw_rounded_rect(
+                mr.x,
+                mr.y,
+                mr.w,
+                mr.h,
+                8.0,
+                1.2,
+                if !left_is_local { accent.with_alpha(0.75) } else { Rgba::u8(52, 211, 153, 0.55) },
+            );
+            r.draw_text(right_lbl, mr.x, mr.y, mr.w, mr.h, family, 9.2 * fscale, 700, Rgba::new(1.0, 1.0, 1.0, 0.95), TextAlign::Center, crisp);
 
-        // Crossing arrow between screens
-        let ay = mon_y + mon_h * 0.5;
-        r.draw_line(ml.x + ml.w + 4.0, ay, mr.x - 4.0, ay, 1.6, Rgba::u8(52, 211, 153, 0.95));
-        r.fill_circle(cx_mid, ay, 2.8, Rgba::u8(52, 211, 153, 1.0));
+            // Crossing arrow between screens
+            let ay = mon_y + mon_h * 0.5;
+            r.draw_line(ml.x + ml.w + 4.0, ay, mr.x - 4.0, ay, 1.6, Rgba::u8(52, 211, 153, 0.95));
+            r.fill_circle(cx_mid, ay, 2.8, Rgba::u8(52, 211, 153, 1.0));
+        }
         *y += 110.0;
 
         // 4. LAN Borderless PCs + Manual IP Connect

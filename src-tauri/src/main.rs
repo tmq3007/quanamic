@@ -1404,6 +1404,8 @@ fn apply_effects(ctx: &mut AppContext, effects: Vec<UiEffect>) {
                     ctx.ui.config.borderless_remote_edge,
                     ctx.ui.config.borderless_wrap_mouse,
                 );
+                ctx.borderless_ctrl
+                    .set_last_peer(&ctx.ui.config.borderless_last_peer);
                 if enable {
                     match ctx.borderless_ctrl.start(ctx.hwnd, WM_APP_BORDERLESS, true) {
                         Ok(_) => {
@@ -1430,6 +1432,16 @@ fn apply_effects(ctx: &mut AppContext, effects: Vec<UiEffect>) {
                     ctx.ui.config.borderless_remote_edge,
                     ctx.ui.config.borderless_wrap_mouse,
                 );
+            }
+            UiEffect::BorderlessPushLayout => {
+                ctx.borderless_ctrl.configure(
+                    &ctx.ui.config.airclip_device_id,
+                    &ctx.ui.config.airclip_device_name,
+                    &ctx.ui.config.borderless_security_key,
+                    ctx.ui.config.borderless_remote_edge,
+                    ctx.ui.config.borderless_wrap_mouse,
+                );
+                ctx.borderless_ctrl.push_layout_to_peer();
             }
             UiEffect::BorderlessScanPeers => {
                 if ctx.ui.config.borderless_enabled {
@@ -1517,6 +1529,9 @@ unsafe extern "system" fn wnd_proc(
 ) -> LRESULT {
     match msg {
         WM_INPUT => {
+            if services::borderless::is_capturing_remote() {
+                return DefWindowProcW(hwnd, msg, wparam, lparam);
+            }
             with_ctx(|ctx| {
                 ctx.last_raw_input_at = Instant::now();
                 let caps_now = unsafe { (GetKeyState(VK_CAPITAL.0 as i32) & 1) != 0 };
@@ -2060,7 +2075,22 @@ unsafe extern "system" fn wnd_proc(
                         BorderlessEvent::PeerConnected {
                             peer_name,
                             peer_ip,
+                            peer_port,
                         } => {
+                            let saved_host =
+                                if peer_port == services::borderless::BORDERLESS_TCP_PORT {
+                                    peer_ip.clone()
+                                } else {
+                                    format!("{peer_ip}:{peer_port}")
+                                };
+                            if ctx.ui.config.borderless_last_peer != saved_host {
+                                ctx.ui.config.borderless_last_peer = saved_host.clone();
+                                ctx.borderless_ctrl.set_last_peer(&saved_host);
+                                let _ = config::save_config(&ctx.ui.config);
+                            }
+                            if ctx.ui.borderless_host_draft.is_empty() {
+                                ctx.ui.borderless_host_draft = saved_host;
+                            }
                             ctx.ui.borderless_status =
                                 Some((format!("Connected: {peer_name} ({peer_ip})"), 1));
                             ctx.ui.push_device_banner(
@@ -2101,6 +2131,20 @@ unsafe extern "system" fn wnd_proc(
                                 ctx.ui.borderless_status = None;
                             }
                             ctx.ui.dirty = true;
+                        }
+                        BorderlessEvent::LayoutSynced {
+                            remote_edge,
+                            wrap_mouse,
+                        } => {
+                            let edge_clamped = remote_edge.min(3);
+                            if ctx.ui.config.borderless_remote_edge != edge_clamped
+                                || ctx.ui.config.borderless_wrap_mouse != wrap_mouse
+                            {
+                                ctx.ui.config.borderless_remote_edge = edge_clamped;
+                                ctx.ui.config.borderless_wrap_mouse = wrap_mouse;
+                                let _ = config::save_config(&ctx.ui.config);
+                                ctx.ui.dirty = true;
+                            }
                         }
                         BorderlessEvent::ClipboardReceived { text, peer_name } => {
                             ctx.airclip_ctrl.mark_external_clipboard_received(&text);
@@ -2544,20 +2588,24 @@ unsafe extern "system" fn wnd_proc(
                         }
                     }
                 } else if wparam.0 == TIMER_FALLBACK_HIT_ID {
-                    // Hybrid in-game / Admin-window hover guard:
-                    // If WM_INPUT is actively delivering events (normal desktop), stay relaxed at 120ms.
-                    // If WM_INPUT is blocked by a game (exclusive Raw Input / anti-cheat / Admin UIPI),
-                    // GetCursorPos still works -> boost to 16ms (60Hz) for crisp in-game hover!
-                    let raw_silent = ctx.last_raw_input_at.elapsed().as_millis() >= 150;
-                    if raw_silent || ctx.cursor_in_halo || ctx.ui.hovered {
-                        let moved = evaluate_hover_from_cursor(ctx, true);
-                        if raw_silent && (moved || ctx.cursor_in_halo || ctx.ui.hovered) {
-                            set_hover_guard_ms(ctx, 16);
+                    if services::borderless::is_capturing_remote() {
+                        set_hover_guard_ms(ctx, 350);
+                    } else {
+                        // Hybrid in-game / Admin-window hover guard:
+                        // If WM_INPUT is actively delivering events (normal desktop), stay relaxed at 120ms.
+                        // If WM_INPUT is blocked by a game (exclusive Raw Input / anti-cheat / Admin UIPI),
+                        // GetCursorPos still works -> boost to 16ms (60Hz) for crisp in-game hover!
+                        let raw_silent = ctx.last_raw_input_at.elapsed().as_millis() >= 150;
+                        if raw_silent || ctx.cursor_in_halo || ctx.ui.hovered {
+                            let moved = evaluate_hover_from_cursor(ctx, true);
+                            if raw_silent && (moved || ctx.cursor_in_halo || ctx.ui.hovered) {
+                                set_hover_guard_ms(ctx, 16);
+                            } else {
+                                set_hover_guard_ms(ctx, 350);
+                            }
                         } else {
                             set_hover_guard_ms(ctx, 350);
                         }
-                    } else {
-                        set_hover_guard_ms(ctx, 350);
                     }
                 }
             });
@@ -2905,6 +2953,7 @@ fn main() {
         initial_cfg.borderless_remote_edge,
         initial_cfg.borderless_wrap_mouse,
     );
+    borderless_ctrl.set_last_peer(&initial_cfg.borderless_last_peer);
     if initial_cfg.borderless_enabled {
         let _ = borderless_ctrl.start(hwnd, WM_APP_BORDERLESS, true);
     }
