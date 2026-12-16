@@ -57,7 +57,7 @@ pub trait CleanupProvider: Send + Sync {
         validator: &CleanupSafetyValidator,
         is_elevated: bool,
         cancel: &AtomicBool,
-        seen_paths: &mut HashSet<String>,
+        seen_paths: &mut HashSet<u64>,
     ) -> ProviderScanOutput;
 
     fn clean(
@@ -104,11 +104,42 @@ struct DirWalkConfig<'a> {
     max_preview_candidates: usize,
 }
 
+/// Zero-allocation case-insensitive 64-bit FNV-1a path hash (avoids allocating 100,000+ heap `String`s during Deep Clean!).
+fn hash_path_ci(path: &Path) -> u64 {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for mut u in path.as_os_str().encode_wide() {
+            if (b'A' as u16..=b'Z' as u16).contains(&u) {
+                u += 32;
+            } else if u == b'/' as u16 {
+                u = b'\\' as u16;
+            }
+            h ^= (u & 0xFF) as u64;
+            h = h.wrapping_mul(0x0100_0000_01b3);
+            h ^= (u >> 8) as u64;
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        h
+    }
+    #[cfg(not(windows))]
+    {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for b in path.to_string_lossy().bytes() {
+            let lo = b.to_ascii_lowercase();
+            h ^= lo as u64;
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        h
+    }
+}
+
 fn scan_directories_safe(
     cfg: &DirWalkConfig<'_>,
     validator: &CleanupSafetyValidator,
     cancel: &AtomicBool,
-    seen_paths: &mut HashSet<String>,
+    seen_paths: &mut HashSet<u64>,
 ) -> ProviderScanOutput {
     let mut out = ProviderScanOutput::empty(ScanStatus::Completed);
     let mut stack: Vec<PathBuf> = Vec::new();
@@ -216,25 +247,28 @@ fn scan_directories_safe(
 
             match validator.validate_target(&path, cfg.roots, cfg.enforce_age) {
                 Ok(valid_meta) => {
-                    let dedup_key = path.to_string_lossy().to_ascii_lowercase();
-                    if !seen_paths.insert(dedup_key) {
+                    if !seen_paths.insert(hash_path_ci(&path)) {
                         continue;
                     }
                     let size = valid_meta.len();
                     out.file_count += 1;
                     out.total_bytes = out.total_bytes.saturating_add(size);
                     out.reclaimable_bytes = out.reclaimable_bytes.saturating_add(size);
-                    let file_name = path
-                        .file_name()
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .unwrap_or_default();
                     if cfg.max_preview_candidates == 0 {
+                        let file_name = path
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_default();
                         out.candidates.push(CleanupCandidate {
                             path,
                             file_name,
                             size_bytes: size,
                         });
                     } else if out.candidates.len() < cfg.max_preview_candidates {
+                        let file_name = path
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_default();
                         out.candidates.push(CleanupCandidate {
                             path,
                             file_name,
@@ -247,6 +281,10 @@ fn scan_directories_safe(
                         .min_by_key(|(_, c)| c.size_bytes)
                     {
                         if size > min_item.size_bytes {
+                            let file_name = path
+                                .file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_default();
                             out.candidates[min_idx] = CleanupCandidate {
                                 path,
                                 file_name,
@@ -279,6 +317,8 @@ fn scan_directories_safe(
     out
 }
 
+/// Streaming O(depth)-memory directory cleanup: validates and removes eligible files directly during
+/// traversal without buffering hundreds of thousands of `CleanupCandidate` paths in RAM!
 fn clean_directories_safe(
     category_id: CleanupCategoryId,
     cfg: &DirWalkConfig<'_>,
@@ -289,89 +329,137 @@ fn clean_directories_safe(
     on_progress: &mut dyn FnMut(&CleanupProgress),
 ) -> CategoryExecutionResult {
     let mut res = CategoryExecutionResult::new(category_id);
-    let mut seen = HashSet::new();
-    let scan_out = scan_directories_safe(
-        &DirWalkConfig {
-            roots: cfg.roots,
-            recursive: cfg.recursive,
-            enforce_age: cfg.enforce_age,
-            filename_prefix_ci: cfg.filename_prefix_ci,
-            max_preview_candidates: 0,
-        },
-        validator,
-        cancel,
-        &mut seen,
-    );
-
     if cancel.load(Ordering::Relaxed) {
         return res;
     }
 
     progress.active_category = Some(category_id);
-    progress.total_items = progress.total_items.saturating_add(scan_out.candidates.len() as u64);
     on_progress(progress);
 
-    let mut visited_dirs: Vec<PathBuf> = Vec::new();
+    let mut seen: HashSet<u64> = HashSet::new();
+    let mut stack: Vec<PathBuf> = Vec::new();
+    let mut visited_dirs: HashSet<PathBuf> = HashSet::new();
     let mut since_report = 0u64;
 
-    for cand in &scan_out.candidates {
+    for root in cfg.roots {
+        if cancel.load(Ordering::Relaxed) {
+            return res;
+        }
+        if !root.exists() {
+            continue;
+        }
+        if validator
+            .validate_directory_for_traversal(root, cfg.roots)
+            .is_ok()
+        {
+            stack.push(root.clone());
+        }
+    }
+
+    while let Some(dir) = stack.pop() {
         if cancel.load(Ordering::Relaxed) {
             break;
         }
-        // Respect individual files unchecked by the user in the File Inspector / Confirmation list.
-        if excluded_files.contains(&cand.path) {
-            res.record_outcome(FileActionOutcome::Skipped, 0);
-            progress.processed_items += 1;
-            progress.skipped_files += 1;
+        let Ok(entries) = fs::read_dir(&dir) else {
             continue;
-        }
-        // Mandatory pre-delete revalidation (TOCTOU race mitigation).
-        let outcome_and_bytes = match validator.validate_target(&cand.path, cfg.roots, cfg.enforce_age) {
-            Ok(meta) => {
-                let actual_size = meta.len();
-                match fs::remove_file(&cand.path) {
-                    Ok(()) => {
-                        if let Some(p) = cand.path.parent() {
-                            visited_dirs.push(p.to_path_buf());
-                        }
-                        (FileActionOutcome::Deleted, actual_size)
-                    }
-                    Err(e) => (classify_io_error(&e), 0),
-                }
-            }
-            Err(outcome) => (outcome, 0),
         };
 
-        res.record_outcome(outcome_and_bytes.0, outcome_and_bytes.1);
-        progress.processed_items += 1;
-        match outcome_and_bytes.0 {
-            FileActionOutcome::Deleted => {
-                progress.deleted_files += 1;
-                progress.actual_freed_bytes = progress
-                    .actual_freed_bytes
-                    .saturating_add(outcome_and_bytes.1);
+        for entry_res in entries {
+            if cancel.load(Ordering::Relaxed) {
+                break;
             }
-            FileActionOutcome::Failed => progress.failed_files += 1,
-            _ => progress.skipped_files += 1,
-        }
+            let Ok(entry) = entry_res else {
+                continue;
+            };
+            let path = entry.path();
+            if CleanupSafetyValidator::is_reparse_point(&path) {
+                continue;
+            }
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.is_dir() {
+                if cfg.recursive
+                    && validator
+                        .validate_directory_for_traversal(&path, cfg.roots)
+                        .is_ok()
+                {
+                    visited_dirs.insert(path.clone());
+                    stack.push(path);
+                }
+                continue;
+            }
+            if !meta.is_file() {
+                continue;
+            }
+            if let Some(prefix) = cfg.filename_prefix_ci {
+                let matches_prefix = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_ascii_lowercase().starts_with(prefix))
+                    .unwrap_or(false);
+                if !matches_prefix {
+                    continue;
+                }
+            }
 
-        since_report += 1;
-        if since_report >= 16 {
-            since_report = 0;
-            on_progress(progress);
+            let Ok(valid_meta) = validator.validate_target(&path, cfg.roots, cfg.enforce_age) else {
+                continue;
+            };
+            if !seen.insert(hash_path_ci(&path)) {
+                continue;
+            }
+
+            progress.total_items += 1;
+            if excluded_files.contains(&path) {
+                res.record_outcome(FileActionOutcome::Skipped, 0);
+                progress.processed_items += 1;
+                progress.skipped_files += 1;
+                continue;
+            }
+
+            let actual_size = valid_meta.len();
+            let outcome_and_bytes = match fs::remove_file(&path) {
+                Ok(()) => {
+                    if cfg.recursive {
+                        if let Some(p) = path.parent() {
+                            visited_dirs.insert(p.to_path_buf());
+                        }
+                    }
+                    (FileActionOutcome::Deleted, actual_size)
+                }
+                Err(e) => (classify_io_error(&e), 0),
+            };
+
+            res.record_outcome(outcome_and_bytes.0, outcome_and_bytes.1);
+            progress.processed_items += 1;
+            match outcome_and_bytes.0 {
+                FileActionOutcome::Deleted => {
+                    progress.deleted_files += 1;
+                    progress.actual_freed_bytes = progress
+                        .actual_freed_bytes
+                        .saturating_add(outcome_and_bytes.1);
+                }
+                FileActionOutcome::Failed => progress.failed_files += 1,
+                _ => progress.skipped_files += 1,
+            }
+
+            since_report += 1;
+            if since_report >= 32 {
+                since_report = 0;
+                on_progress(progress);
+            }
         }
     }
 
     // Deepest-first pruning of empty subdirectories (never deletes approved root itself).
-    if cfg.recursive && !cancel.load(Ordering::Relaxed) {
-        visited_dirs.sort_by(|a, b| b.as_os_str().len().cmp(&a.as_os_str().len()));
-        visited_dirs.dedup();
-        for dir in visited_dirs {
+    if cfg.recursive && !cancel.load(Ordering::Relaxed) && !visited_dirs.is_empty() {
+        let mut dirs_sorted: Vec<PathBuf> = visited_dirs.into_iter().collect();
+        dirs_sorted.sort_by(|a, b| b.as_os_str().len().cmp(&a.as_os_str().len()));
+        for dir in dirs_sorted {
             if cancel.load(Ordering::Relaxed) {
                 break;
             }
             if validator.validate_target(&dir, cfg.roots, false).is_ok() {
-                // `remove_dir` succeeds ONLY if directory is empty.
                 let _ = fs::remove_dir(&dir);
             }
         }
@@ -427,7 +515,7 @@ impl CleanupProvider for BrowserCacheProvider {
         validator: &CleanupSafetyValidator,
         _is_elevated: bool,
         cancel: &AtomicBool,
-        seen_paths: &mut HashSet<String>,
+        seen_paths: &mut HashSet<u64>,
     ) -> ProviderScanOutput {
         scan_directories_safe(
             &DirWalkConfig {
@@ -509,7 +597,7 @@ impl CleanupProvider for UserTempProvider {
         validator: &CleanupSafetyValidator,
         _is_elevated: bool,
         cancel: &AtomicBool,
-        seen_paths: &mut HashSet<String>,
+        seen_paths: &mut HashSet<u64>,
     ) -> ProviderScanOutput {
         scan_directories_safe(
             &DirWalkConfig {
@@ -594,7 +682,7 @@ impl CleanupProvider for ThumbnailCacheProvider {
         validator: &CleanupSafetyValidator,
         _is_elevated: bool,
         cancel: &AtomicBool,
-        seen_paths: &mut HashSet<String>,
+        seen_paths: &mut HashSet<u64>,
     ) -> ProviderScanOutput {
         scan_directories_safe(
             &DirWalkConfig {
@@ -691,7 +779,7 @@ impl CleanupProvider for RecycleBinProvider {
         _validator: &CleanupSafetyValidator,
         _is_elevated: bool,
         cancel: &AtomicBool,
-        _seen_paths: &mut HashSet<String>,
+        _seen_paths: &mut HashSet<u64>,
     ) -> ProviderScanOutput {
         if cancel.load(Ordering::Relaxed) {
             return ProviderScanOutput::empty(ScanStatus::Cancelled);
@@ -798,7 +886,7 @@ impl CleanupProvider for DirectXShaderCacheProvider {
         validator: &CleanupSafetyValidator,
         _is_elevated: bool,
         cancel: &AtomicBool,
-        seen_paths: &mut HashSet<String>,
+        seen_paths: &mut HashSet<u64>,
     ) -> ProviderScanOutput {
         scan_directories_safe(
             &DirWalkConfig {
@@ -875,7 +963,7 @@ impl CleanupProvider for SystemTempProvider {
         validator: &CleanupSafetyValidator,
         is_elevated: bool,
         cancel: &AtomicBool,
-        seen_paths: &mut HashSet<String>,
+        seen_paths: &mut HashSet<u64>,
     ) -> ProviderScanOutput {
         let mut out = scan_directories_safe(
             &DirWalkConfig {
@@ -963,7 +1051,7 @@ impl CleanupProvider for CrashDumpProvider {
         validator: &CleanupSafetyValidator,
         _is_elevated: bool,
         cancel: &AtomicBool,
-        seen_paths: &mut HashSet<String>,
+        seen_paths: &mut HashSet<u64>,
     ) -> ProviderScanOutput {
         scan_directories_safe(
             &DirWalkConfig {
@@ -1046,7 +1134,7 @@ impl CleanupProvider for WindowsUpdateProvider {
         validator: &CleanupSafetyValidator,
         _is_elevated: bool,
         cancel: &AtomicBool,
-        seen_paths: &mut HashSet<String>,
+        seen_paths: &mut HashSet<u64>,
     ) -> ProviderScanOutput {
         scan_directories_safe(
             &DirWalkConfig {
@@ -1119,7 +1207,7 @@ impl CleanupProvider for DevCachesProvider {
         validator: &CleanupSafetyValidator,
         _is_elevated: bool,
         cancel: &AtomicBool,
-        seen_paths: &mut HashSet<String>,
+        seen_paths: &mut HashSet<u64>,
     ) -> ProviderScanOutput {
         scan_directories_safe(
             &DirWalkConfig {
@@ -1193,7 +1281,7 @@ impl CleanupProvider for PrefetchProvider {
         validator: &CleanupSafetyValidator,
         is_elevated: bool,
         cancel: &AtomicBool,
-        seen_paths: &mut HashSet<String>,
+        seen_paths: &mut HashSet<u64>,
     ) -> ProviderScanOutput {
         let mut out = scan_directories_safe(
             &DirWalkConfig {
@@ -1281,7 +1369,7 @@ impl CleanupProvider for OldWindowsInstallationProvider {
         validator: &CleanupSafetyValidator,
         _is_elevated: bool,
         cancel: &AtomicBool,
-        seen_paths: &mut HashSet<String>,
+        seen_paths: &mut HashSet<u64>,
     ) -> ProviderScanOutput {
         scan_directories_safe(
             &DirWalkConfig {

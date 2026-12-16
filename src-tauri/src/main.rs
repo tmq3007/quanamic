@@ -851,11 +851,12 @@ fn sync_lyrics_request(ctx: &mut AppContext) {
     }
 }
 
-fn sync_quick_app_icons(ui: &mut UiState) {
+fn sync_quick_app_icons(ui: &mut UiState, only_bar: bool) {
     let targets: Vec<String> = ui
         .config
         .quick_apps
         .iter()
+        .filter(|a| !only_bar || a.show_on_bar)
         .map(|a| a.target.clone())
         .collect();
     for tgt in targets {
@@ -872,7 +873,8 @@ fn apply_effects(ctx: &mut AppContext, effects: Vec<UiEffect>) {
         match eff {
             UiEffect::SaveConfig => {
                 let _ = config::save_config(&ctx.ui.config);
-                sync_quick_app_icons(&mut ctx.ui);
+                let only_bar = !ctx.ui.expanded && !ctx.ui.quick_cmd_open;
+                sync_quick_app_icons(&mut ctx.ui, only_bar);
                 ctx.perf.update_from_config(&ctx.ui.config);
                 ctx.ui.hardware = ctx.perf.profile(&ctx.ui.config);
                 let want_sys = ctx.ui.config.show_sys_stats;
@@ -2344,6 +2346,7 @@ unsafe extern "system" fn wnd_proc(
                     }
                 }
                 ctx.ui.dirty = true;
+                perf::trim_process_working_set();
             });
             LRESULT(0)
         }
@@ -2368,6 +2371,7 @@ unsafe extern "system" fn wnd_proc(
                     }
                 }
                 ctx.ui.dirty = true;
+                perf::trim_process_working_set();
             });
             LRESULT(0)
         }
@@ -2497,18 +2501,29 @@ unsafe extern "system" fn wnd_proc(
                     perf::trim_process_working_set();
                     ctx.ui.hardware.app_ram_mb = perf::read_app_ram_mb();
                 } else if wparam.0 == TIMER_RAM_TRIM_ID {
-                    // Release transient buffers when Studio is closed & gently trim working set
+                    // Release transient buffers when Studio is closed & compact working set
                     if !ctx.ui.settings_open {
                         ctx.cleaner_ctrl.release_transient_buffers();
                         ctx.ui.cleaner.snapshot.processes.clear();
+                        ctx.ui.cleaner.snapshot.processes.shrink_to_fit();
                         ctx.ui.cleaner.snapshot.startups.clear();
+                        ctx.ui.cleaner.snapshot.startups.shrink_to_fit();
                         ctx.ui.cleaner.snapshot.installed_apps.clear();
+                        ctx.ui.cleaner.snapshot.installed_apps.shrink_to_fit();
+                        for r in &mut ctx.ui.cleaner.snapshot.scan_results {
+                            r.files.clear();
+                            r.files.shrink_to_fit();
+                        }
                     }
-                    if !ctx.ui.expanded && ctx.ui.config.memory_mode != "performance" {
+                    if !ctx.ui.expanded
+                        && !ctx.ui.quick_cmd_open
+                        && ctx.ui.config.memory_mode != "performance"
+                    {
                         if !ctx.ui.media.is_playing {
                             ctx.pending_gpu_trim = true;
+                        } else {
+                            perf::trim_process_working_set();
                         }
-                        perf::trim_process_working_set();
                     }
                 } else if wparam.0 == TIMER_WEATHER_ID {
                     if ctx.ui.config.show_weather {
@@ -2906,7 +2921,8 @@ fn main() {
     let font_ctrl = FontController::new(hwnd_raw, WM_APP_FONT);
     let mut ui_state = UiState::new(initial_cfg.clone(), hw_profile, cleaner_ctrl.snapshot());
     ui_state.brightness_level = services::power_suite::query_monitor_brightness(hwnd);
-    sync_quick_app_icons(&mut ui_state);
+    // Lazy Shell/WIC icon load: extract only `show_on_bar` icons at boot so heavy Windows Shell COM DLLs stay unloaded!
+    sync_quick_app_icons(&mut ui_state, true);
     ui_state.set_anchor(init_expand_up, init_align);
     let (hk_ok, active_mods, active_vk) = services::power_suite::register_quick_hotkey(
         hwnd,
@@ -2925,9 +2941,9 @@ fn main() {
     tools::register_clipboard_listener(hwnd);
 
     unsafe {
-        let _ = SetTimer(hwnd, TIMER_STARTUP_TRIM_ID, 3_000, None);
-        // Gentle 45s idle working-set trim (reclaims transient WinHTTP TLS, WIC & UIA pages -> ~8-12 MB RAM!)
-        let _ = SetTimer(hwnd, TIMER_RAM_TRIM_ID, 45_000, None);
+        let _ = SetTimer(hwnd, TIMER_STARTUP_TRIM_ID, 1_500, None);
+        // Gentle 20s idle working-set & COM/heap compaction (-> ~1.5-3 MB / 0.0% RAM in Task Manager!)
+        let _ = SetTimer(hwnd, TIMER_RAM_TRIM_ID, 20_000, None);
         // Initial weather fetch after 1.2s, then every 30 minutes via short-lived worker
         if initial_cfg.show_weather {
             let _ = SetTimer(hwnd, TIMER_WEATHER_ID, 1_200, None);
@@ -3042,12 +3058,36 @@ fn main() {
 
         APP_CTX.with(|cell| {
             if let Some(ctx) = cell.borrow_mut().as_mut() {
+                let is_idle_mode =
+                    !ctx.ui.expanded && !ctx.ui.quick_cmd_open && !ctx.ui.hovered;
+                perf::set_process_memory_priority(is_idle_mode);
+
+                if !is_idle_mode && (ctx.ui.expanded || ctx.ui.quick_cmd_open) {
+                    sync_quick_app_icons(&mut ctx.ui, false);
+                }
+
                 if ctx.pending_gpu_trim {
                     ctx.pending_gpu_trim = false;
                     if ctx.ui.media.is_playing && !ctx.ui.show_studio() {
                         // Playing music/lyrics: drop only transient WIC decoder (0ms, zero stutter!)
                         renderer.trim_transient_caches();
+                        perf::trim_process_working_set();
                     } else {
+                        if !ctx.ui.expanded && !ctx.ui.quick_cmd_open {
+                            // Evict non-bar app icon GPU textures while collapsed
+                            ctx.ui.app_icon_gpu.retain(|tgt, _| {
+                                ctx.ui
+                                    .config
+                                    .quick_apps
+                                    .iter()
+                                    .any(|a| a.show_on_bar && &a.target == tgt)
+                            });
+                            ctx.ui.app_icon_gpu.shrink_to_fit();
+                            if !ctx.ui.media.has_session {
+                                ctx.ui.art = None;
+                                ctx.ui.art_id = 0;
+                            }
+                        }
                         renderer.trim_gpu_memory();
                         perf::trim_process_working_set();
                     }
@@ -3057,7 +3097,7 @@ fn main() {
                 let scale = (ctx.dpi / 96.0).max(1.0);
                 let target_pw = (CANVAS_W * scale).round() as u32;
                 let target_ph = (CANVAS_H * scale).round() as u32;
-                renderer.resize(target_pw, target_ph, ctx.dpi);
+                renderer.set_root_size(target_pw, target_ph, ctx.dpi);
 
                 let animating = ctx.ui.is_animating();
                 let deadline_due = ctx

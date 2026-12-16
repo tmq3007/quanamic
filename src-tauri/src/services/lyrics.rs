@@ -1,6 +1,5 @@
 use serde::Deserialize;
 use std::collections::HashMap;
-use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
@@ -69,24 +68,49 @@ impl TrackLyrics {
 }
 
 #[derive(Debug, Clone)]
-enum LyricsMsg {
-    Fetch {
-        track_key: String,
-        title: String,
-        artist: String,
-        album: String,
-        duration_secs: f64,
-    },
-    Clear,
+struct FetchReq {
+    track_key: String,
+    title: String,
+    artist: String,
+    album: String,
+    duration_secs: f64,
 }
 
+#[derive(Default)]
+struct LyricsShared {
+    cache: HashMap<String, (Vec<LyricLine>, Option<f64>)>,
+    cache_order: Vec<String>,
+    pending_req: Option<FetchReq>,
+    active_key: String,
+    worker_running: bool,
+}
+
+/// On-demand Lyrics Controller (ZERO permanent background threads; WinHTTP/TLS thread exits immediately after fetch!).
 pub struct LyricsController {
     pub latest: Arc<Mutex<TrackLyrics>>,
-    tx: Sender<LyricsMsg>,
+    shared: Arc<Mutex<LyricsShared>>,
+    hwnd_raw: isize,
+    msg_id: u32,
     last_requested_key: String,
 }
 
 impl LyricsController {
+    fn post_ui(&self, data: TrackLyrics) {
+        if let Ok(mut guard) = self.latest.lock() {
+            *guard = data;
+        }
+        if self.hwnd_raw != 0 {
+            unsafe {
+                let _ = PostMessageW(
+                    HWND(self.hwnd_raw as *mut _),
+                    self.msg_id,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+        }
+    }
+
     pub fn request(
         &mut self,
         title: &str,
@@ -104,19 +128,63 @@ impl LyricsController {
             return;
         }
         self.last_requested_key = key.clone();
-        let _ = self.tx.send(LyricsMsg::Fetch {
+
+        let mut need_spawn = false;
+        if let Ok(mut st) = self.shared.lock() {
+            st.active_key = key.clone();
+            if let Some((cached_lines, cached_dur)) = st.cache.get(&key) {
+                let ready = TrackLyrics {
+                    track_key: key,
+                    status: if cached_lines.is_empty() {
+                        LyricStatus::NotFound
+                    } else {
+                        LyricStatus::Ready
+                    },
+                    lines: cached_lines.clone(),
+                    duration_secs: *cached_dur,
+                };
+                drop(st);
+                self.post_ui(ready);
+                return;
+            }
+            st.pending_req = Some(FetchReq {
+                track_key: key.clone(),
+                title: t.to_string(),
+                artist: artist.trim().to_string(),
+                album: album.trim().to_string(),
+                duration_secs,
+            });
+            if !st.worker_running {
+                st.worker_running = true;
+                need_spawn = true;
+            }
+        }
+
+        self.post_ui(TrackLyrics {
             track_key: key,
-            title: t.to_string(),
-            artist: artist.trim().to_string(),
-            album: album.trim().to_string(),
-            duration_secs,
+            status: LyricStatus::Loading,
+            lines: Vec::new(),
+            duration_secs: None,
         });
+
+        if need_spawn {
+            spawn_lyrics_worker(
+                self.hwnd_raw,
+                self.msg_id,
+                self.latest.clone(),
+                self.shared.clone(),
+            );
+        }
     }
 
     pub fn clear(&mut self) {
         if !self.last_requested_key.is_empty() {
             self.last_requested_key.clear();
-            let _ = self.tx.send(LyricsMsg::Clear);
+            if let Ok(mut st) = self.shared.lock() {
+                st.active_key.clear();
+                st.pending_req = None;
+            }
+            self.post_ui(TrackLyrics::default());
         }
     }
 }
@@ -732,98 +800,51 @@ fn pick_best_from_search(
     (best_lines, best_dur)
 }
 
-pub fn start_lyrics_service(hwnd_raw: isize, msg_id: u32) -> LyricsController {
-    let latest = Arc::new(Mutex::new(TrackLyrics::default()));
-    let (tx, rx) = mpsc::channel::<LyricsMsg>();
-    let latest_bg = latest.clone();
-
-    let _ = std::thread::Builder::new()
+fn spawn_lyrics_worker(
+    hwnd_raw: isize,
+    msg_id: u32,
+    latest_bg: Arc<Mutex<TrackLyrics>>,
+    shared: Arc<Mutex<LyricsShared>>,
+) {
+    let shared_bg = shared.clone();
+    let spawned = std::thread::Builder::new()
         .name("lyrics-lrclib".to_string())
-        .stack_size(256 * 1024)
+        .stack_size(160 * 1024)
         .spawn(move || {
-            let mut cache: HashMap<String, (Vec<LyricLine>, Option<f64>)> =
-                HashMap::with_capacity(16);
-            let mut cache_order: Vec<String> = Vec::with_capacity(32);
-
-            let notify_ui = |data: TrackLyrics| {
-                if let Ok(mut guard) = latest_bg.lock() {
-                    *guard = data;
-                }
-                unsafe {
-                    let _ = PostMessageW(
-                        HWND(hwnd_raw as *mut _),
-                        msg_id,
-                        WPARAM(0),
-                        LPARAM(0),
-                    );
-                }
-            };
-
-            let mut pending: Option<LyricsMsg> = None;
             loop {
-                let mut msg = match pending.take() {
-                    Some(m) => m,
-                    None => match rx.recv() {
-                        Ok(m) => m,
-                        Err(_) => break,
-                    },
+                let req = if let Ok(mut st) = shared_bg.lock() {
+                    match st.pending_req.take() {
+                        Some(r) => r,
+                        None => {
+                            st.worker_running = false;
+                            break;
+                        }
+                    }
+                } else {
+                    break;
                 };
-                // Drain backlog so rapid track skipping only fetches the final song!
-                while let Ok(newer) = rx.try_recv() {
-                    msg = newer;
+
+                let (lines, lrc_dur) =
+                    fetch_synced_lyrics(&req.title, &req.artist, &req.album, req.duration_secs);
+
+                let mut publish = false;
+                if let Ok(mut st) = shared_bg.lock() {
+                    if st.cache_order.len() >= 8 {
+                        let oldest = st.cache_order.remove(0);
+                        st.cache.remove(&oldest);
+                    }
+                    st.cache_order.push(req.track_key.clone());
+                    st.cache
+                        .insert(req.track_key.clone(), (lines.clone(), lrc_dur));
+                    if st.pending_req.is_none() && st.active_key == req.track_key {
+                        publish = true;
+                    }
                 }
 
-                match msg {
-                    LyricsMsg::Clear => {
-                        notify_ui(TrackLyrics::default());
-                    }
-                    LyricsMsg::Fetch {
-                        track_key,
-                        title,
-                        artist,
-                        album,
-                        duration_secs,
-                    } => {
-                        if let Some((cached_lines, cached_dur)) = cache.get(&track_key) {
-                            notify_ui(TrackLyrics {
-                                track_key,
-                                status: if cached_lines.is_empty() {
-                                    LyricStatus::NotFound
-                                } else {
-                                    LyricStatus::Ready
-                                },
-                                lines: cached_lines.clone(),
-                                duration_secs: *cached_dur,
-                            });
-                            continue;
-                        }
-
-                        notify_ui(TrackLyrics {
-                            track_key: track_key.clone(),
-                            status: LyricStatus::Loading,
-                            lines: Vec::new(),
-                            duration_secs: None,
-                        });
-
-                        let (lines, lrc_dur) =
-                            fetch_synced_lyrics(&title, &artist, &album, duration_secs);
-
-                        // Keep cache tightly bounded to 12 recent tracks (~35 KB RAM max)
-                        if cache_order.len() >= 12 {
-                            let oldest = cache_order.remove(0);
-                            cache.remove(&oldest);
-                        }
-                        cache_order.push(track_key.clone());
-                        cache.insert(track_key.clone(), (lines.clone(), lrc_dur));
-
-                        // If a newer track arrived while we were fetching, stash it & skip stale UI update!
-                        if let Ok(newer) = rx.try_recv() {
-                            pending = Some(newer);
-                            continue;
-                        }
-
-                        notify_ui(TrackLyrics {
-                            track_key,
+                if publish {
+                    if let Ok(mut guard) = latest_bg.lock() {
+                        *guard = TrackLyrics {
+                            track_key: req.track_key,
                             status: if lines.is_empty() {
                                 LyricStatus::NotFound
                             } else {
@@ -831,15 +852,37 @@ pub fn start_lyrics_service(hwnd_raw: isize, msg_id: u32) -> LyricsController {
                             },
                             lines,
                             duration_secs: lrc_dur,
-                        });
+                        };
+                    }
+                    if hwnd_raw != 0 {
+                        unsafe {
+                            let _ = PostMessageW(
+                                HWND(hwnd_raw as *mut _),
+                                msg_id,
+                                WPARAM(0),
+                                LPARAM(0),
+                            );
+                        }
                     }
                 }
             }
+            // Reclaim transient WinHTTP/Schannel TLS pages immediately upon worker exit
+            crate::core::perf::trim_process_working_set();
         });
 
+    if spawned.is_err() {
+        if let Ok(mut st) = shared.lock() {
+            st.worker_running = false;
+        }
+    }
+}
+
+pub fn start_lyrics_service(hwnd_raw: isize, msg_id: u32) -> LyricsController {
     LyricsController {
-        latest,
-        tx,
+        latest: Arc::new(Mutex::new(TrackLyrics::default())),
+        shared: Arc::new(Mutex::new(LyricsShared::default())),
+        hwnd_raw,
+        msg_id,
         last_requested_key: String::new(),
     }
 }

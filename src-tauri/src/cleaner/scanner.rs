@@ -23,7 +23,7 @@ impl CleanupScanner {
         on_progress: &mut dyn FnMut(&CleanupProgress, &[CleanupScanResult]),
     ) -> Vec<CleanupScanResult> {
         let mut results: Vec<CleanupScanResult> = Vec::with_capacity(providers.len());
-        let mut seen_paths: HashSet<String> = HashSet::new();
+        let mut seen_paths: HashSet<u64> = HashSet::new();
         let mut progress = CleanupProgress {
             active_category: None,
             processed_items: 0,

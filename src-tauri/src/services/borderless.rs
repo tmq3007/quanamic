@@ -2264,7 +2264,7 @@ impl BorderlessController {
             let gen_tcp = gen_run.clone();
             let _ = std::thread::Builder::new()
                 .name("quanamic-borderless-tcp".into())
-                .stack_size(256 * 1024)
+                .stack_size(128 * 1024)
                 .spawn(move || {
                     for incoming in listener.incoming() {
                         if !gen_tcp.load(Ordering::Acquire) {
@@ -2323,7 +2323,7 @@ impl BorderlessController {
 
                 let _ = std::thread::Builder::new()
                     .name("quanamic-borderless-udp".into())
-                    .stack_size(256 * 1024)
+                    .stack_size(128 * 1024)
                     .spawn(move || {
                         let mut buf = [0u8; 768];
                         while gen_udp.load(Ordering::Acquire) {
@@ -2451,7 +2451,7 @@ impl BorderlessController {
             let gen_hook = gen_run.clone();
             let _ = std::thread::Builder::new()
                 .name("quanamic-borderless-hooks".into())
-                .stack_size(256 * 1024)
+                .stack_size(128 * 1024)
                 .spawn(move || unsafe {
                     // Elevate thread priority so 100% CPU background loads NEVER cause Windows to silently
                     // evict WH_MOUSE_LL / WH_KEYBOARD_LL via LowLevelHooksTimeout!
@@ -2520,7 +2520,7 @@ impl BorderlessController {
             let gen_sup = gen_run;
             let _ = std::thread::Builder::new()
                 .name("quanamic-borderless-sup".into())
-                .stack_size(256 * 1024)
+                .stack_size(128 * 1024)
                 .spawn(move || {
                     let mut disconn_ticks = 0u32;
                     while gen_sup.load(Ordering::Acquire) {
@@ -2536,9 +2536,16 @@ impl BorderlessController {
                             continue;
                         }
 
-                        // Disconnected: probe LAN & attempt quiet single-flight reconnect
+                        // Disconnected: probe LAN & attempt quiet single-flight reconnect with adaptive backoff
+                        // (eliminates 1,100+ thread spawns/hour when peer PC is offline while still waking in <50ms on UDP beacon!)
                         send_udp_probe_packets(&st);
-                        let wait_ms = if disconn_ticks == 0 { 900 } else { 3200 };
+                        let wait_ms = match disconn_ticks {
+                            0 => 1_200,
+                            1 => 3_200,
+                            2 => 6_400,
+                            3 => 12_000,
+                            _ => 25_000,
+                        };
                         {
                             let (lock, cvar) = &*st.sup_wake;
                             if let Ok(g) = lock.lock() {
@@ -2557,7 +2564,7 @@ impl BorderlessController {
                                 .map(|p| (p.ip.clone(), p.port))
                         });
                         if let Some((ip, port)) = candidate {
-                            try_auto_dial_peer(
+                            auto_dial_peer_inline(
                                 &st,
                                 &ip,
                                 port,
@@ -2571,8 +2578,8 @@ impl BorderlessController {
                             .ok()
                             .and_then(|h| parse_borderless_host(&h))
                         {
-                            // Priority 2: Persisted last connected peer IP (works even on AP-isolated / multicast-filtered Wi-Fi!)
-                            try_auto_dial_peer(
+                            // Priority 2: Persisted last connected peer IP (inline connect = 0 thread spawns when offline!)
+                            auto_dial_peer_inline(
                                 &st,
                                 &ip,
                                 port,
@@ -2814,6 +2821,53 @@ fn send_udp_probe_packets(st: &BorderlessShared) {
     }
 }
 
+/// Dials a peer inline on the supervisor thread so offline peers incur ZERO thread spawns!
+/// Spawns a session thread ONLY if `TcpStream::connect_timeout` actually succeeds.
+fn auto_dial_peer_inline(
+    st: &BorderlessShared,
+    ip: &str,
+    port: u16,
+    bind_global_hooks: bool,
+    hwnd_raw: isize,
+    wm_notify: u32,
+) {
+    if st.is_session_connected()
+        || !st.running.load(Ordering::Acquire)
+        || st
+            .auto_dial_busy
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+    {
+        return;
+    }
+    let addr: Option<SocketAddr> = format!("{ip}:{port}").parse().ok();
+    let stream_opt =
+        addr.and_then(|a| TcpStream::connect_timeout(&a, Duration::from_millis(1500)).ok());
+    st.auto_dial_busy.store(false, Ordering::Release);
+    if let Some(stream) = stream_opt {
+        if !st.is_session_connected() && st.running.load(Ordering::Acquire) {
+            let st_c = st.clone();
+            let ip_s = ip.to_string();
+            let _ = std::thread::Builder::new()
+                .name("quanamic-borderless-autodial".into())
+                .stack_size(192 * 1024)
+                .spawn(move || {
+                    run_session_loop(
+                        stream,
+                        ip_s,
+                        port,
+                        false,
+                        false,
+                        bind_global_hooks,
+                        st_c,
+                        HWND(hwnd_raw as *mut _),
+                        wm_notify,
+                    );
+                });
+        }
+    }
+}
+
 fn try_auto_dial_peer(
     st: &BorderlessShared,
     ip: &str,
@@ -2835,11 +2889,11 @@ fn try_auto_dial_peer(
     let ip_s = ip.to_string();
     let _ = std::thread::Builder::new()
         .name("quanamic-borderless-autodial".into())
-        .stack_size(256 * 1024)
+        .stack_size(192 * 1024)
         .spawn(move || {
             let addr: Option<SocketAddr> = format!("{ip_s}:{port}").parse().ok();
             let stream_opt =
-                addr.and_then(|a| TcpStream::connect_timeout(&a, Duration::from_millis(2200)).ok());
+                addr.and_then(|a| TcpStream::connect_timeout(&a, Duration::from_millis(2000)).ok());
             st_c.auto_dial_busy.store(false, Ordering::Release);
             if let Some(stream) = stream_opt {
                 if !st_c.is_session_connected() && st_c.running.load(Ordering::Acquire) {

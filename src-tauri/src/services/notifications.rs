@@ -1498,7 +1498,7 @@ pub fn start_notification_service(
 
     let _ = std::thread::Builder::new()
         .name("notif-svc".to_string())
-        .stack_size(256 * 1024)
+        .stack_size(160 * 1024)
         .spawn(move || {
             unsafe {
                 let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
@@ -1520,7 +1520,8 @@ pub fn start_notification_service(
             // Browser tab unread state: (hwnd, brand) -> (last_count, last_clean_title)
             let mut tab_states: HashMap<(isize, &'static str), (u32, String)> = HashMap::new();
             let mut tabs_seeded = false;
-            let mut last_uia_scan = Instant::now() - Duration::from_secs(10);
+            let mut quiet_uia_cycles: u32 = 0;
+            let mut last_uia_scan = Instant::now() - Duration::from_secs(20);
             let mut next_banner_id: u64 = 1;
 
             if let Ok(listener) = UserNotificationListener::Current() {
@@ -1598,12 +1599,21 @@ pub fn start_notification_service(
                 }
 
                 // 2. Background & Active Browser Tab Watcher using cached TabStrip + FindAllBuildCache
-                // (ZERO web DOM traversal, ZERO Electron UIA traffic, adaptive backoff when idle!)
+                // (ZERO web DOM traversal, adaptive backoff to avoid faulting COM/UIA pages into Working Set!)
                 collect_browser_windows(&mut browser_wins, &mut browser_hwnd_cache);
+                if browser_wins.is_empty() && uia_scanner.is_some() {
+                    // Release UIAutomation COM instances when all browsers close
+                    uia_scanner = None;
+                    uia_attempted = false;
+                    tab_states.clear();
+                    tab_states.shrink_to_fit();
+                }
                 let uia_interval = if browser_wins.is_empty() {
-                    Duration::from_secs(6)
+                    Duration::from_secs(16)
+                } else if quiet_uia_cycles >= 3 {
+                    Duration::from_secs(14)
                 } else {
-                    Duration::from_millis(3500)
+                    Duration::from_secs(7)
                 };
 
                 if !tabs_seeded || last_uia_scan.elapsed() >= uia_interval {
@@ -1615,10 +1625,14 @@ pub fn start_notification_service(
                     let active_tabs =
                         scan_all_social_tabs(&browser_wins, &mut uia_scanner, !browser_wins.is_empty());
                     let mut live_keys = HashSet::with_capacity(active_tabs.len());
+                    let mut any_tab_change = false;
                     for (tab_hwnd, brand, count, clean_tab) in active_tabs {
                         let key = (tab_hwnd, brand);
                         live_keys.insert(key);
                         let prev = tab_states.get(&key).cloned();
+                        if prev.as_ref().map(|(c, t)| *c != count || t != &clean_tab).unwrap_or(true) {
+                            any_tab_change = true;
+                        }
                         tab_states.insert(key, (count, clean_tab.clone()));
 
                         if tabs_seeded && fresh_banner.is_none() {
@@ -1650,6 +1664,11 @@ pub fn start_notification_service(
                         }
                     }
                     tab_states.retain(|k, _| live_keys.contains(k));
+                    if any_tab_change {
+                        quiet_uia_cycles = 0;
+                    } else {
+                        quiet_uia_cycles = quiet_uia_cycles.saturating_add(1);
+                    }
                     tabs_seeded = true;
                 }
 

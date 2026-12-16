@@ -8,8 +8,8 @@ use windows::Graphics::Effects::{
 use windows::System::DispatcherQueueController;
 use windows::UI::Composition::Desktop::DesktopWindowTarget;
 use windows::UI::Composition::{
-    CompositionEffectSourceParameter, CompositionRoundedRectangleGeometry, Compositor,
-    ContainerVisual, SpriteVisual,
+    CompositionEffectSourceParameter, CompositionRoundedRectangleGeometry, CompositionStretch,
+    Compositor, ContainerVisual, SpriteVisual,
 };
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct2D::{CLSID_D2D1GaussianBlur, CLSID_D2D1Saturation};
@@ -182,7 +182,6 @@ pub struct CompositionBackdrop {
     _root: ContainerVisual,
     host_backdrop: windows::UI::Composition::CompositionBackdropBrush,
     backdrop_visual: SpriteVisual,
-    clear_brush: windows::UI::Composition::CompositionEffectBrush,
     frosted_brush: Option<windows::UI::Composition::CompositionEffectBrush>,
     last_blur_q: i32,
     clip_geom: CompositionRoundedRectangleGeometry,
@@ -259,17 +258,16 @@ impl CompositionBackdrop {
             .map_err(|e| e.to_string())?;
             target.SetRoot(&root).map_err(|e| e.to_string())?;
 
-            // Layer 0 (Bottom): Real-time HostBackdrop with lazy frosted brush (saves a DWM GPU effect graph!)
+            // Layer 0 (Bottom): Real-time HostBackdrop with single on-demand effect brush (saves duplicate DWM effect graph!)
             let host_backdrop = compositor
                 .CreateHostBackdropBrush()
                 .map_err(|e| format!("CreateHostBackdropBrush failed: {e}"))?;
-            let clear_brush = build_blur_brush(&compositor, &host_backdrop, 5.5, 1.55)?;
 
             let backdrop_visual = compositor
                 .CreateSpriteVisual()
                 .map_err(|e| e.to_string())?;
             backdrop_visual
-                .SetBrush(&clear_brush)
+                .SetBrush(&host_backdrop)
                 .map_err(|e| e.to_string())?;
 
             let clip_geom = compositor
@@ -280,7 +278,7 @@ impl CompositionBackdrop {
                 .map_err(|e| e.to_string())?;
             backdrop_visual.SetClip(&clip).map_err(|e| e.to_string())?;
 
-            // Layer 1 (Top): Direct2D / DirectWrite swapchain surface
+            // Layer 1 (Top): Direct2D / DirectWrite swapchain surface (1:1 pixel mapping, no stretch blur)
             let interop: ICompositorInterop = compositor
                 .cast()
                 .map_err(|e| format!("Cast ICompositorInterop failed: {e}"))?;
@@ -291,6 +289,9 @@ impl CompositionBackdrop {
             let surface_brush = compositor
                 .CreateSurfaceBrushWithSurface(&surface)
                 .map_err(|e| e.to_string())?;
+            let _ = surface_brush.SetStretch(CompositionStretch::None);
+            let _ = surface_brush.SetHorizontalAlignmentRatio(0.0);
+            let _ = surface_brush.SetVerticalAlignmentRatio(0.0);
 
             let content_visual = compositor
                 .CreateSpriteVisual()
@@ -320,9 +321,8 @@ impl CompositionBackdrop {
                 _root: root,
                 host_backdrop,
                 backdrop_visual,
-                clear_brush,
                 frosted_brush: None,
-                last_blur_q: 11, // 5.5 px default
+                last_blur_q: -1,
                 clip_geom,
                 content_visual,
                 last_rect: (-1.0, -1.0, -1.0, -1.0, -1.0, -1.0),
@@ -347,23 +347,40 @@ impl CompositionBackdrop {
         self.last_blur_q = q;
         if sigma < 0.25 {
             let _ = self.backdrop_visual.SetBrush(&self.host_backdrop);
+            self.frosted_brush = None;
             return;
         }
         if let Ok(fb) = build_blur_brush(&self.compositor, &self.host_backdrop, sigma, sat) {
             let _ = self.backdrop_visual.SetBrush(&fb);
             self.frosted_brush = Some(fb);
         } else {
-            let _ = self.backdrop_visual.SetBrush(&self.clear_brush);
+            let _ = self.backdrop_visual.SetBrush(&self.host_backdrop);
+            self.frosted_brush = None;
         }
     }
 
-    pub fn resize_surface(&self, phys_w: u32, phys_h: u32) {
-        let sz = Vector2 {
-            X: phys_w as f32,
-            Y: phys_h as f32,
-        };
-        let _ = self._root.SetSize(sz);
-        let _ = self.content_visual.SetSize(sz);
+    pub fn set_content_viewport(
+        &self,
+        root_w: u32,
+        root_h: u32,
+        surf_x: u32,
+        surf_y: u32,
+        surf_w: u32,
+        surf_h: u32,
+    ) {
+        let _ = self._root.SetSize(Vector2 {
+            X: root_w as f32,
+            Y: root_h as f32,
+        });
+        let _ = self.content_visual.SetOffset(Vector3 {
+            X: surf_x as f32,
+            Y: surf_y as f32,
+            Z: 0.0,
+        });
+        let _ = self.content_visual.SetSize(Vector2 {
+            X: surf_w as f32,
+            Y: surf_h as f32,
+        });
     }
 
     /// Synchronizes the GPU Gaussian-blurred backdrop clip to the exact morphing pill rect (240Hz!).

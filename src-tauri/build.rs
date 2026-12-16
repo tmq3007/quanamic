@@ -33,6 +33,11 @@ fn main() {
         return;
     }
 
+    if env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+        // Halve default PE stack reserve (512 KB) and commit only 8 KB initially across all OS/COM/D3D worker threads
+        println!("cargo:rustc-link-arg-bins=/STACK:524288,8192");
+    }
+
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
     let icon_path = manifest_dir.join("icons").join("icon.ico");
     if !icon_path.is_file() {

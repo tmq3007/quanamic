@@ -106,7 +106,7 @@ impl CleanerController {
     }
 
     /// Drops transient UI lists (`processes`, `startups`, `installed_apps`, preview file lists)
-    /// when Studio closes so Quanamic stays at ultra-low RAM (~8-12 MB working set).
+    /// when Studio closes so Quanamic stays at ultra-low RAM.
     pub fn release_transient_buffers(&self) {
         if self.busy.load(Ordering::Acquire) {
             return;
@@ -118,6 +118,10 @@ impl CleanerController {
             s.startups.shrink_to_fit();
             s.installed_apps.clear();
             s.installed_apps.shrink_to_fit();
+            for r in &mut s.scan_results {
+                r.files.clear();
+                r.files.shrink_to_fit();
+            }
         }
     }
 
@@ -153,6 +157,7 @@ impl CleanerController {
                     s.processes = procs;
                 }
                 busy.store(false, Ordering::Release);
+                crate::core::perf::trim_process_working_set();
                 post_ui_wakeup(hwnd_raw, wm_msg);
             });
         if spawned.is_err() {
@@ -348,6 +353,7 @@ impl CleanerController {
                     s.progress = CleanupProgress::default();
                 }
                 busy.store(false, Ordering::Release);
+                crate::core::perf::trim_process_working_set();
                 post_ui_wakeup(hwnd_raw, wm_msg);
             });
 
@@ -471,6 +477,7 @@ impl CleanerController {
                     s.progress = CleanupProgress::default();
                 }
                 busy.store(false, Ordering::Release);
+                crate::core::perf::trim_process_working_set();
                 post_ui_wakeup(hwnd_raw, wm_msg);
             });
 

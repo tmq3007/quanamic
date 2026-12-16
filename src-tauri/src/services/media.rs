@@ -625,7 +625,7 @@ fn spawn_media_thread(
 ) {
     let _ = std::thread::Builder::new()
         .name("media-smtc".to_string())
-        .stack_size(256 * 1024)
+        .stack_size(160 * 1024)
         .spawn(move || {
             unsafe {
                 let _ = CoInitializeEx(None, COINIT_MULTITHREADED);

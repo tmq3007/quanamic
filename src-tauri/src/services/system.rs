@@ -687,7 +687,7 @@ pub fn start_system_monitor(
 
     let _ = std::thread::Builder::new()
         .name("sys-monitor".to_string())
-        .stack_size(256 * 1024)
+        .stack_size(128 * 1024)
         .spawn(move || {
             unsafe {
                 let _ = CoInitializeEx(None, COINIT_MULTITHREADED);

@@ -3986,13 +3986,27 @@ impl UiState {
         let fscale = self.config.font_scale.clamp(0.85, 1.35);
         let base_w = self.config.font_weight.clamp(400, 700);
 
-        r.begin_frame(&self.config.font_sharpness);
-
         let cx = self.capsule_rect.x;
         let cy = self.capsule_rect.y;
         let cw = self.capsule_rect.w;
         let ch = self.capsule_rect.h;
         let cr = self.cur_r;
+
+        if self.expanded
+            || self.quick_cmd_open
+            || self.is_spring_moving()
+            || self.show_airclip_offer_banner()
+            || self.show_notif_banner()
+            || self.show_vol_hud()
+        {
+            r.ensure_full_viewport();
+        } else if self.is_lyric_pill_active() {
+            r.ensure_dip_viewport(0.0, cy - 18.0, CANVAS_W, ch + 40.0);
+        } else {
+            r.ensure_dip_viewport(cx - 24.0, cy - 18.0, cw + 48.0, ch + 40.0);
+        }
+
+        r.begin_frame(&self.config.font_sharpness);
 
         let (ambient_art, ambient_opacity) =
             if self.config.ambient_glow

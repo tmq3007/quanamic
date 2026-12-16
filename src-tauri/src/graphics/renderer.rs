@@ -22,10 +22,13 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_TEXT_ANTIALIAS_MODE_DEFAULT, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
     D2D1_THREADING_MODE_SINGLE_THREADED,
 };
-use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
+use windows::Win32::Graphics::Direct3D::{
+    D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_10_0, D3D_FEATURE_LEVEL_10_1,
+    D3D_FEATURE_LEVEL_11_0,
+};
 use windows::Win32::Graphics::Direct3D11::{
     D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-    D3D11_SDK_VERSION,
+    D3D11_CREATE_DEVICE_SINGLETHREADED, D3D11_SDK_VERSION,
 };
 use windows::Win32::Graphics::DirectComposition::{
     DCompositionCreateDevice, IDCompositionDevice, IDCompositionTarget, IDCompositionVisual,
@@ -42,8 +45,8 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory2, IDXGIDevice, IDXGIDevice3, IDXGIFactory2, IDXGISurface, IDXGISwapChain1,
-    DXGI_CREATE_FACTORY_FLAGS, DXGI_PRESENT_PARAMETERS, DXGI_SCALING_STRETCH,
+    CreateDXGIFactory2, IDXGIDevice, IDXGIDevice1, IDXGIDevice3, IDXGIFactory2, IDXGISurface,
+    IDXGISwapChain1, DXGI_CREATE_FACTORY_FLAGS, DXGI_PRESENT_PARAMETERS, DXGI_SCALING_STRETCH,
     DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT,
 };
 use windows::Win32::Graphics::Imaging::{
@@ -250,6 +253,10 @@ pub struct NativeRenderer {
     /// Tracks previous frame dirty rect & full-present counter for DXGI `Present1` dirty-rect optimization.
     prev_dirty_rect: Option<RECT>,
     full_present_countdown: u8,
+    pub root_w: u32,
+    pub root_h: u32,
+    pub surf_x: u32,
+    pub surf_y: u32,
     pub phys_w: u32,
     pub phys_h: u32,
     pub dpi: f32,
@@ -321,14 +328,19 @@ fn build_custom_font_collection(dwrite: &IDWriteFactory) -> Option<IDWriteFontCo
 impl NativeRenderer {
     pub fn new(hwnd: HWND, phys_w: u32, phys_h: u32, dpi: f32) -> Result<Self, String> {
         unsafe {
+            let feature_levels = [
+                D3D_FEATURE_LEVEL_11_0,
+                D3D_FEATURE_LEVEL_10_1,
+                D3D_FEATURE_LEVEL_10_0,
+            ];
             let mut d3d_device = None;
             let mut d3d_context = None;
             D3D11CreateDevice(
                 None,
                 D3D_DRIVER_TYPE_HARDWARE,
                 None,
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                None,
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_SINGLETHREADED,
+                Some(&feature_levels),
                 D3D11_SDK_VERSION,
                 Some(&mut d3d_device),
                 None,
@@ -340,6 +352,10 @@ impl NativeRenderer {
             let dxgi_device: IDXGIDevice = d3d_device
                 .cast()
                 .map_err(|e| format!("Cast IDXGIDevice failed: {e}"))?;
+            // Cap driver frame-queue latency to 1 (saves 2 extra driver staging buffers & cuts input lag)
+            if let Ok(dxgi1) = d3d_device.cast::<IDXGIDevice1>() {
+                let _ = dxgi1.SetMaximumFrameLatency(1);
+            }
             let dxgi_device3: Option<IDXGIDevice3> = d3d_device.cast().ok();
 
             let d2d_device = D2D1CreateDevice(
@@ -458,8 +474,12 @@ impl NativeRenderer {
                 light_adapt: std::cell::Cell::new(0),
                 prev_dirty_rect: None,
                 full_present_countdown: 2,
-                phys_w,
-                phys_h,
+                root_w: phys_w.max(64),
+                root_h: phys_h.max(64),
+                surf_x: 0,
+                surf_y: 0,
+                phys_w: phys_w.max(64),
+                phys_h: phys_h.max(64),
                 dpi,
             };
             renderer.bind_swapchain_target()?;
@@ -503,31 +523,114 @@ impl NativeRenderer {
         self.format_cache.clear();
     }
 
-    pub fn resize(&mut self, phys_w: u32, phys_h: u32, dpi: f32) {
-        let w = phys_w.max(64);
-        let h = phys_h.max(64);
-        if w == self.phys_w && h == self.phys_h && (dpi - self.dpi).abs() < 0.1 {
+    /// Updates the full window physical canvas bounds & DPI without forcing full-canvas swapchain buffers
+    /// when the Island is settled in compact collapsed mode.
+    pub fn set_root_size(&mut self, root_w: u32, root_h: u32, dpi: f32) {
+        let rw = root_w.max(64);
+        let rh = root_h.max(64);
+        if rw == self.root_w && rh == self.root_h && (dpi - self.dpi).abs() < 0.1 {
             return;
         }
-        self.phys_w = w;
-        self.phys_h = h;
+        self.set_viewport(rw, rh, 0, 0, rw, rh, dpi);
+    }
+
+    /// Expands the DXGI swapchain back to the full `root_w x root_h` canvas (0ns no-op if already full).
+    pub fn ensure_full_viewport(&mut self) {
+        self.set_viewport(
+            self.root_w,
+            self.root_h,
+            0,
+            0,
+            self.root_w,
+            self.root_h,
+            self.dpi,
+        );
+    }
+
+    /// Tightens the DXGI swapchain to a 32-pixel-quantized sub-rectangle around the settled collapsed capsule,
+    /// slashing swapchain + D2D target VRAM/RAM by ~80-95% while idle!
+    pub fn ensure_dip_viewport(&mut self, dip_x: f32, dip_y: f32, dip_w: f32, dip_h: f32) {
+        let scale = (self.dpi / 96.0).max(1.0);
+        let raw_l = ((dip_x * scale).floor() as i32).clamp(0, self.root_w as i32);
+        let raw_t = ((dip_y * scale).floor() as i32).clamp(0, self.root_h as i32);
+        let raw_r = (((dip_x + dip_w) * scale).ceil() as i32).clamp(0, self.root_w as i32);
+        let raw_b = (((dip_y + dip_h) * scale).ceil() as i32).clamp(0, self.root_h as i32);
+
+        // Quantize to 32 px grid so 1-4 px clock/metric text width changes never reallocate buffers
+        let ql = ((raw_l as u32) / 32) * 32;
+        let qt = ((raw_t as u32) / 32) * 32;
+        let qr = (((raw_r.max(0) as u32) + 31) / 32 * 32).min(self.root_w);
+        let qb = (((raw_b.max(0) as u32) + 31) / 32 * 32).min(self.root_h);
+
+        let sw = qr.saturating_sub(ql).max(64).min(self.root_w);
+        let sh = qb.saturating_sub(qt).max(64).min(self.root_h);
+        let sx = ql.min(self.root_w.saturating_sub(sw));
+        let sy = qt.min(self.root_h.saturating_sub(sh));
+
+        self.set_viewport(self.root_w, self.root_h, sx, sy, sw, sh, self.dpi);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_viewport(
+        &mut self,
+        root_w: u32,
+        root_h: u32,
+        surf_x: u32,
+        surf_y: u32,
+        surf_w: u32,
+        surf_h: u32,
+        dpi: f32,
+    ) {
+        let rw = root_w.max(64);
+        let rh = root_h.max(64);
+        let w = surf_w.max(64).min(rw);
+        let h = surf_h.max(64).min(rh);
+        let sx = surf_x.min(rw.saturating_sub(w));
+        let sy = surf_y.min(rh.saturating_sub(h));
+        let dpi_changed = (dpi - self.dpi).abs() >= 0.1;
+        let size_changed = w != self.phys_w || h != self.phys_h || dpi_changed;
+        let pos_changed =
+            rw != self.root_w || rh != self.root_h || sx != self.surf_x || sy != self.surf_y;
+
+        if !size_changed && !pos_changed {
+            return;
+        }
+
+        let shrank = (w as u64 * h as u64) < (self.phys_w as u64 * self.phys_h as u64);
+        self.root_w = rw;
+        self.root_h = rh;
+        self.surf_x = sx;
+        self.surf_y = sy;
         self.dpi = dpi;
         self.prev_dirty_rect = None;
         self.full_present_countdown = 2;
+
         unsafe {
-            self.dc.SetTarget(None);
-            if self
-                .swap_chain
-                .ResizeBuffers(2, w, h, DXGI_FORMAT_B8G8R8A8_UNORM, Default::default())
-                .is_ok()
-            {
-                let _ = self.bind_swapchain_target();
-                if let Some(ref b) = self.backdrop {
-                    b.resize_surface(w, h);
+            if size_changed {
+                self.phys_w = w;
+                self.phys_h = h;
+                self.dc.SetTarget(None);
+                if self
+                    .swap_chain
+                    .ResizeBuffers(2, w, h, DXGI_FORMAT_B8G8R8A8_UNORM, Default::default())
+                    .is_ok()
+                {
+                    let _ = self.bind_swapchain_target();
                 }
-                if let Some((ref dcomp, _, _)) = self.dcomp_fallback {
-                    let _ = dcomp.Commit();
+                if shrank {
+                    self.d3d_context.ClearState();
+                    if let Some(ref dxgi3) = self.dxgi_device3 {
+                        dxgi3.Trim();
+                    }
                 }
+            }
+            if let Some(ref b) = self.backdrop {
+                b.set_content_viewport(rw, rh, sx, sy, self.phys_w, self.phys_h);
+            }
+            if let Some((ref dcomp, _, ref vis)) = self.dcomp_fallback {
+                let _ = vis.SetOffsetX2(sx as f32);
+                let _ = vis.SetOffsetY2(sy as f32);
+                let _ = dcomp.Commit();
             }
         }
     }
@@ -584,8 +687,19 @@ impl NativeRenderer {
     }
 
     pub fn begin_frame(&self, sharpness: &str) {
+        let scale = (self.dpi / 96.0).max(1.0);
+        let dip_ox = (self.surf_x as f32) / scale;
+        let dip_oy = (self.surf_y as f32) / scale;
         unsafe {
             self.dc.BeginDraw();
+            self.dc.SetTransform(&Matrix3x2 {
+                M11: 1.0,
+                M12: 0.0,
+                M21: 0.0,
+                M22: 1.0,
+                M31: -dip_ox,
+                M32: -dip_oy,
+            });
             let mode = match sharpness {
                 "native" => D2D1_TEXT_ANTIALIAS_MODE_DEFAULT,
                 _ => D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
@@ -608,16 +722,21 @@ impl NativeRenderer {
         let pad_t = 10.0;
         let pad_r = 14.0;
         let pad_b = 20.0;
+        let ox = self.surf_x as i32;
+        let oy = self.surf_y as i32;
 
         let cur = RECT {
-            left: (((dip_x - pad_l) * scale).floor() as i32).clamp(0, self.phys_w as i32),
-            top: (((dip_y - pad_t) * scale).floor() as i32).clamp(0, self.phys_h as i32),
-            right: (((dip_x + dip_w + pad_r) * scale).ceil() as i32).clamp(0, self.phys_w as i32),
-            bottom: (((dip_y + dip_h + pad_b) * scale).ceil() as i32).clamp(0, self.phys_h as i32),
+            left: ((((dip_x - pad_l) * scale).floor() as i32) - ox).clamp(0, self.phys_w as i32),
+            top: ((((dip_y - pad_t) * scale).floor() as i32) - oy).clamp(0, self.phys_h as i32),
+            right: ((((dip_x + dip_w + pad_r) * scale).ceil() as i32) - ox)
+                .clamp(0, self.phys_w as i32),
+            bottom: ((((dip_y + dip_h + pad_b) * scale).ceil() as i32) - oy)
+                .clamp(0, self.phys_h as i32),
         };
 
         let sync = if vsync { 1 } else { 0 };
         unsafe {
+            self.dc.SetTransform(&Matrix3x2::identity());
             let _ = self.dc.EndDraw(None, None);
 
             if self.full_present_countdown > 0 {

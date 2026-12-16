@@ -392,7 +392,7 @@ impl AirClipController {
 
         let res = std::thread::Builder::new()
             .name("quanamic-airclip-udp".into())
-            .stack_size(256 * 1024)
+            .stack_size(128 * 1024)
             .spawn(move || {
                 let mut buf = [0u8; 1024];
                 while disc_running.load(Ordering::Acquire) {

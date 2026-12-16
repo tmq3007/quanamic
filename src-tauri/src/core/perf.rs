@@ -163,13 +163,69 @@ pub fn read_system_memory_gb() -> (f32, f32) {
     (0.0, 0.0)
 }
 
-/// Reads the TRUE 100% total working-set RAM (MB) of Dynamic Rust (single native process!).
+/// Reads the TRUE Task Manager Active Private Working-Set RAM (MB) of Quanamic via `NtQueryInformationProcess`
+/// (`ProcessVmCounters` -> `VM_COUNTERS_EX2::PrivateWorkingSetSize`), with `K32GetProcessMemoryInfo` fallback.
 pub fn read_app_ram_mb() -> f32 {
+    use std::ffi::c_void;
+    use std::sync::OnceLock;
+    use windows::core::{s, w};
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
     use windows::Win32::System::ProcessStatus::{
         K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
     };
     use windows::Win32::System::Threading::GetCurrentProcess;
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct VmCountersEx2 {
+        peak_virtual_size: usize,
+        virtual_size: usize,
+        page_fault_count: u32,
+        peak_working_set_size: usize,
+        working_set_size: usize,
+        quota_peak_paged_pool_usage: usize,
+        quota_paged_pool_usage: usize,
+        quota_peak_non_paged_pool_usage: usize,
+        quota_non_paged_pool_usage: usize,
+        pagefile_usage: usize,
+        peak_pagefile_usage: usize,
+        private_usage: usize,
+        private_working_set_size: usize,
+        shared_commit_usage: u64,
+    }
+
+    type NtQueryInfoProcFn =
+        unsafe extern "system" fn(HANDLE, u32, *mut c_void, u32, *mut u32) -> i32;
+
+    static NT_QUERY_PROC: OnceLock<Option<NtQueryInfoProcFn>> = OnceLock::new();
+    let func_opt = *NT_QUERY_PROC.get_or_init(|| unsafe {
+        let ntdll = GetModuleHandleW(w!("ntdll.dll")).ok()?;
+        let addr = GetProcAddress(ntdll, s!("NtQueryInformationProcess"))?;
+        Some(std::mem::transmute::<
+            unsafe extern "system" fn() -> isize,
+            NtQueryInfoProcFn,
+        >(addr))
+    });
+
     unsafe {
+        if let Some(nt_query) = func_opt {
+            let mut vmc = VmCountersEx2::default();
+            let mut ret_len = 0u32;
+            // ProcessVmCounters = 3
+            let status = nt_query(
+                GetCurrentProcess(),
+                3,
+                &mut vmc as *mut _ as *mut c_void,
+                std::mem::size_of::<VmCountersEx2>() as u32,
+                &mut ret_len,
+            );
+            if status >= 0 && vmc.private_working_set_size > 0 {
+                let mb = vmc.private_working_set_size as f64 / (1024.0 * 1024.0);
+                return ((mb * 10.0).round() as f32) / 10.0;
+            }
+        }
+
         let mut pmc = PROCESS_MEMORY_COUNTERS {
             cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
             ..Default::default()
@@ -188,11 +244,62 @@ pub fn read_app_ram_mb() -> f32 {
     0.0
 }
 
-pub fn trim_process_working_set() {
-    use windows::Win32::System::ProcessStatus::K32EmptyWorkingSet;
-    use windows::Win32::System::Threading::GetCurrentProcess;
+/// Switches Windows kernel page priority between `MEMORY_PRIORITY_VERY_LOW` (1) while collapsed/idle
+/// and `MEMORY_PRIORITY_NORMAL` (5) while interactive so background wakeups never bloat Active Working Set.
+pub fn set_process_memory_priority(low: bool) {
+    use std::ffi::c_void;
+    use std::sync::atomic::AtomicU8;
+    use windows::Win32::System::Threading::{
+        GetCurrentProcess, ProcessMemoryPriority, SetProcessInformation,
+    };
+
+    #[repr(C)]
+    struct MemPriorityInfo {
+        memory_priority: u32,
+    }
+
+    // 0 = unset, 1 = low, 2 = normal
+    static LAST_STATE: AtomicU8 = AtomicU8::new(0);
+    let target_state = if low { 1u8 } else { 2u8 };
+    if LAST_STATE.swap(target_state, Ordering::Relaxed) == target_state {
+        return;
+    }
+    let info = MemPriorityInfo {
+        memory_priority: if low { 1 } else { 5 },
+    };
     unsafe {
-        let _ = K32EmptyWorkingSet(GetCurrentProcess());
+        let _ = SetProcessInformation(
+            GetCurrentProcess(),
+            ProcessMemoryPriority,
+            &info as *const _ as *const c_void,
+            std::mem::size_of::<MemPriorityInfo>() as u32,
+        );
+    }
+}
+
+/// Unloads unused COM in-proc server DLLs (WIC codecs, Shell icon handlers, OCR), compacts all
+/// Win32 process heaps to decommit free blocks, and flushes the process working set to Standby.
+pub fn trim_process_working_set() {
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::Com::CoFreeUnusedLibrariesEx;
+    use windows::Win32::System::Memory::{GetProcessHeaps, HeapCompact};
+    use windows::Win32::System::ProcessStatus::K32EmptyWorkingSet;
+    use windows::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
+
+    unsafe {
+        CoFreeUnusedLibrariesEx(0, 0);
+
+        let mut heaps = [HANDLE::default(); 32];
+        let count = (GetProcessHeaps(&mut heaps) as usize).min(heaps.len());
+        for &h in &heaps[..count] {
+            if !h.is_invalid() && !h.0.is_null() {
+                let _ = HeapCompact(h, windows::Win32::System::Memory::HEAP_FLAGS(0));
+            }
+        }
+
+        let proc = GetCurrentProcess();
+        let _ = SetProcessWorkingSetSize(proc, usize::MAX, usize::MAX);
+        let _ = K32EmptyWorkingSet(proc);
     }
 }
 

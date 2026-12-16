@@ -572,7 +572,7 @@ pub fn start_volume_monitor(
 ) {
     let _ = std::thread::Builder::new()
         .name("audio-core".to_string())
-        .stack_size(256 * 1024)
+        .stack_size(128 * 1024)
         .spawn(move || {
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
