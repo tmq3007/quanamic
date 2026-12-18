@@ -11787,6 +11787,15 @@ impl UiState {
 
                 // Font Weight
                 let fw = self.config.font_weight as f32;
+                let fw_sub = i18n::font_weight_sub(lang, self.config.font_weight);
+                y = self.draw_slider_num_row(
+                    r,
+                    inner_x,
+                    y,
+                    row_w,
+                    view_y,
+                    view_h,
+                    tr.font_weight_title,
                     &fw_sub,
                     SliderId::FontWeight,
                     fw,

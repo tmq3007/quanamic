@@ -2008,13 +2008,13 @@ unsafe extern "system" fn wnd_proc(
                     {
                         let spk = ctx.ui.config.borderless_audio_speaker;
                         let mic = ctx.ui.config.borderless_audio_mic;
-                        ctx.ui.borderless_audio_diag =
+                        let next_diag =
                             services::borderless_audio::inspect_and_prepare_local_audio(
-                                spk,
-                                mic,
-                                spk || mic,
+                                spk, mic, false,
                             );
-                        if ctx.ui.config.borderless_enabled && (spk || mic) {
+                        let diag_changed = ctx.ui.borderless_audio_diag != next_diag;
+                        ctx.ui.borderless_audio_diag = next_diag;
+                        if diag_changed && ctx.ui.config.borderless_enabled && (spk || mic) {
                             ctx.borderless_ctrl.set_audio_bridge(spk, mic);
                         }
                     }

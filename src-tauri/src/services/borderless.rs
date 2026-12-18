@@ -93,8 +93,9 @@ const WM_HOOK_REFRESH: u32 = WM_APP + 41;
 
 const MAGIC_CHALLENGE: &[u8; 4] = b"QBL1";
 const MAX_FRAME_LEN: usize = 32 * 1024;
-const HEARTBEAT_INTERVAL_MS: u64 = 1500;
-const SESSION_RX_TIMEOUT_SECS: u64 = 10;
+const HEARTBEAT_INTERVAL_MS: u64 = 1_000;
+const SESSION_RX_TIMEOUT_SECS: u64 = 20;
+const GLARE_WINDOW_MS: u64 = 600;
 const PEER_TTL_MS: u64 = 20_000;
 const EDGE_COOLDOWN_MS: u64 = 200;
 const CLIP_LOOP_WINDOW_MS: u64 = 4_000;
@@ -690,6 +691,9 @@ impl FrameReader {
                         return FrameReadStatus::ProtocolError;
                     }
                 }
+                Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => {
+                    continue;
+                }
                 Err(ref e)
                     if e.kind() == std::io::ErrorKind::WouldBlock
                         || e.kind() == std::io::ErrorKind::TimedOut =>
@@ -777,6 +781,7 @@ fn handshake_as_server(
     my_id: &str,
     my_name: &str,
     my_port: u16,
+    st: &BorderlessShared,
 ) -> Result<(String, String, u16, SessionCipher), String> {
     let server_nonce = generate_nonce_16();
     let challenge = HandshakeHello {
@@ -803,6 +808,27 @@ fn handshake_as_server(
     );
     if !ct_eq(&expected, &client_hello.proof) {
         return Err("Security key mismatch".to_string());
+    }
+
+    // Pre-OK simultaneous cross-dial glare guard:
+    // Reject BEFORE sending `HandshakeOk` ONLY when this node (`my_id < peer_id`) JUST established
+    // its own OUTBOUND client connection to the exact same peer within `GLARE_WINDOW_MS`.
+    // Reconnects after peer restart or half-open Wi-Fi drops ALWAYS pass through and supersede cleanly!
+    let same_peer_live = st
+        .active_peer_id
+        .lock()
+        .ok()
+        .and_then(|g| g.clone())
+        .map(|aid| aid == client_hello.id)
+        .unwrap_or(false)
+        && st.is_session_connected();
+    if same_peer_live
+        && my_id < client_hello.id.as_str()
+        && st.active_session_outbound.load(Ordering::Acquire)
+        && now_ms().saturating_sub(st.active_session_started_ms.load(Ordering::Acquire))
+            < GLARE_WINDOW_MS
+    {
+        return Err("Simultaneous cross-dial glare — keeping active outbound session".to_string());
     }
 
     let server_proof = compute_auth_proof(
@@ -2078,6 +2104,9 @@ struct BorderlessShared {
     session_tx: Arc<Mutex<Option<SyncSender<WirePacket>>>>,
     session_lock: Arc<Mutex<()>>,
     active_session_id: Arc<AtomicU64>,
+    active_session_started_ms: Arc<AtomicU64>,
+    active_session_last_rx_ms: Arc<AtomicU64>,
+    active_session_outbound: Arc<AtomicBool>,
     session_stop: Arc<AtomicBool>,
     auto_dial_busy: Arc<AtomicBool>,
     sup_wake: Arc<(Mutex<u64>, Condvar)>,
@@ -2111,6 +2140,9 @@ impl Clone for BorderlessShared {
             session_tx: self.session_tx.clone(),
             session_lock: self.session_lock.clone(),
             active_session_id: self.active_session_id.clone(),
+            active_session_started_ms: self.active_session_started_ms.clone(),
+            active_session_last_rx_ms: self.active_session_last_rx_ms.clone(),
+            active_session_outbound: self.active_session_outbound.clone(),
             session_stop: self.session_stop.clone(),
             auto_dial_busy: self.auto_dial_busy.clone(),
             sup_wake: self.sup_wake.clone(),
@@ -2184,6 +2216,9 @@ impl BorderlessController {
                 session_tx: Arc::new(Mutex::new(None)),
                 session_lock: Arc::new(Mutex::new(())),
                 active_session_id: Arc::new(AtomicU64::new(0)),
+                active_session_started_ms: Arc::new(AtomicU64::new(0)),
+                active_session_last_rx_ms: Arc::new(AtomicU64::new(0)),
+                active_session_outbound: Arc::new(AtomicBool::new(false)),
                 session_stop: Arc::new(AtomicBool::new(false)),
                 auto_dial_busy: Arc::new(AtomicBool::new(false)),
                 sup_wake: Arc::new((Mutex::new(0), Condvar::new())),
@@ -2458,6 +2493,7 @@ impl BorderlessController {
                                         st_s,
                                         HWND(hwnd_raw as *mut _),
                                         wm_notify,
+                                        None,
                                     );
                                 });
                         }
@@ -2858,6 +2894,23 @@ impl BorderlessController {
         if let Ok(mut g) = self.shared.last_peer_host.lock() {
             *g = format!("{ip}:{port}");
         }
+        // Avoid tearing down an already healthy, actively heartbeating session to the exact same IP:Port
+        if self.shared.is_session_connected()
+            && now_ms().saturating_sub(
+                self.shared.active_session_last_rx_ms.load(Ordering::Acquire),
+            ) < 2_200
+        {
+            let same_ip = self
+                .shared
+                .peers
+                .lock()
+                .ok()
+                .map(|list| list.iter().any(|p| p.connected && p.ip == ip && p.port == port))
+                .unwrap_or(false);
+            if same_ip {
+                return;
+            }
+        }
         self.shared.session_stop.store(false, Ordering::Release);
         let bind_global_hooks = !hwnd.0.is_null() || self.shared.hook_tid.load(Ordering::Acquire) > 0;
         let st = self.shared.clone();
@@ -2882,6 +2935,7 @@ impl BorderlessController {
                             st,
                             HWND(hwnd_raw as *mut _),
                             wm_notify,
+                            None,
                         );
                     }
                     Err(e) => {
@@ -2998,8 +3052,15 @@ fn send_udp_probe_packets(st: &BorderlessShared) {
     }
 }
 
+struct AutoDialBusyGuard(Arc<AtomicBool>);
+impl Drop for AutoDialBusyGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
 /// Dials a peer inline on the supervisor thread so offline peers incur ZERO thread spawns!
-/// Spawns a session thread ONLY if `TcpStream::connect_timeout` actually succeeds.
+/// Holds `auto_dial_busy` through handshake completion so multi-NIC UDP beacon bursts never spawn duplicate TCP sessions.
 fn auto_dial_peer_inline(
     st: &BorderlessShared,
     ip: &str,
@@ -3017,10 +3078,10 @@ fn auto_dial_peer_inline(
     {
         return;
     }
+    let busy_guard = AutoDialBusyGuard(st.auto_dial_busy.clone());
     let addr: Option<SocketAddr> = format!("{ip}:{port}").parse().ok();
     let stream_opt =
         addr.and_then(|a| TcpStream::connect_timeout(&a, Duration::from_millis(1500)).ok());
-    st.auto_dial_busy.store(false, Ordering::Release);
     if let Some(stream) = stream_opt {
         if !st.is_session_connected() && st.running.load(Ordering::Acquire) {
             let st_c = st.clone();
@@ -3039,6 +3100,7 @@ fn auto_dial_peer_inline(
                         st_c,
                         HWND(hwnd_raw as *mut _),
                         wm_notify,
+                        Some(busy_guard),
                     );
                 });
         }
@@ -3062,6 +3124,7 @@ fn try_auto_dial_peer(
     {
         return;
     }
+    let busy_guard = AutoDialBusyGuard(st.auto_dial_busy.clone());
     let st_c = st.clone();
     let ip_s = ip.to_string();
     let _ = std::thread::Builder::new()
@@ -3071,7 +3134,6 @@ fn try_auto_dial_peer(
             let addr: Option<SocketAddr> = format!("{ip_s}:{port}").parse().ok();
             let stream_opt =
                 addr.and_then(|a| TcpStream::connect_timeout(&a, Duration::from_millis(2000)).ok());
-            st_c.auto_dial_busy.store(false, Ordering::Release);
             if let Some(stream) = stream_opt {
                 if !st_c.is_session_connected() && st_c.running.load(Ordering::Acquire) {
                     run_session_loop(
@@ -3079,11 +3141,12 @@ fn try_auto_dial_peer(
                         ip_s,
                         port,
                         false,
-                        false, // quiet background auto-connect: never spam error banners on transient LAN blips
+                        false,
                         bind_global_hooks,
                         st_c,
                         HWND(hwnd_raw as *mut _),
                         wm_notify,
+                        Some(busy_guard),
                     );
                 }
             }
@@ -3109,6 +3172,23 @@ fn append_coalesced_move_frames(
     }
 }
 
+fn write_all_retry(stream: &mut TcpStream, mut buf: &[u8]) -> std::io::Result<()> {
+    while !buf.is_empty() {
+        match stream.write(buf) {
+            Ok(0) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "TCP write zero",
+                ));
+            }
+            Ok(n) => buf = &buf[n..],
+            Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_session_loop(
     mut stream: TcpStream,
@@ -3120,10 +3200,11 @@ fn run_session_loop(
     st: BorderlessShared,
     hwnd: HWND,
     wm_notify: u32,
+    mut dial_busy_guard: Option<AutoDialBusyGuard>,
 ) {
     let _ = stream.set_nodelay(true);
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(6)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
 
     let key = st
         .security_key
@@ -3139,7 +3220,7 @@ fn run_session_loop(
     let my_port = st.tcp_port.load(Ordering::Acquire);
 
     let hs = if as_server {
-        handshake_as_server(&mut stream, &key, &my_id, &my_name, my_port)
+        handshake_as_server(&mut stream, &key, &my_id, &my_name, my_port, &st)
     } else {
         handshake_as_client(&mut stream, &key, &my_id, &my_name, my_port, peer_port)
     };
@@ -3168,6 +3249,7 @@ fn run_session_loop(
         return;
     };
     let _ = write_stream.set_nodelay(true);
+    let _ = write_stream.set_write_timeout(Some(Duration::from_secs(15)));
     let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
 
     let audio_sess = if bind_global_hooks {
@@ -3190,24 +3272,13 @@ fn run_session_loop(
         {
             return;
         }
-        // Simultaneous-connect glare tie-breaker: if already connected to the SAME peer_id,
-        // deterministically keep the socket initiated by the lexicographically smaller device_id.
-        let same_peer_live = st
-            .active_peer_id
-            .lock()
-            .ok()
-            .and_then(|g| g.clone())
-            .map(|aid| aid == peer_id)
-            .unwrap_or(false)
-            && st.session_tx.lock().map(|g| g.is_some()).unwrap_or(false);
-        if same_peer_live {
-            let keep_server = my_id > peer_id;
-            if as_server != keep_server {
-                return;
-            }
-        }
 
+        let now = now_ms();
         let sid = st.active_session_id.fetch_add(1, Ordering::AcqRel) + 1;
+        st.active_session_started_ms.store(now, Ordering::Release);
+        st.active_session_last_rx_ms.store(now, Ordering::Release);
+        st.active_session_outbound
+            .store(!as_server, Ordering::Release);
         let hsid = if bind_global_hooks {
             let h = hook_rt().hook_session_id.fetch_add(1, Ordering::AcqRel) + 1;
             hook_rt().mouse_acc.clear();
@@ -3263,6 +3334,9 @@ fn run_session_loop(
         );
         (sid, hsid)
     };
+
+    // Release single-flight auto-dial lock ONLY AFTER session_tx is live!
+    let _ = dial_busy_guard.take();
 
     if bind_global_hooks {
         st.request_hook_refresh();
@@ -3374,7 +3448,7 @@ fn run_session_loop(
                             }
                         }
                         if !write_buf.is_empty() {
-                            if write_stream.write_all(&write_buf).is_err() {
+                            if write_all_retry(&mut write_stream, &write_buf).is_err() {
                                 break;
                             }
                             last_hb = Instant::now();
@@ -3386,7 +3460,7 @@ fn run_session_loop(
                     Err(mpsc::RecvTimeoutError::Timeout) => {
                         if last_hb.elapsed().as_millis() as u64 >= HEARTBEAT_INTERVAL_MS {
                             let frame = tx_cipher.seal_frame(&WirePacket::Heartbeat.encode());
-                            if write_stream.write_all(&frame).is_err() {
+                            if write_all_retry(&mut write_stream, &frame).is_err() {
                                 break;
                             }
                             last_hb = Instant::now();
@@ -3420,6 +3494,8 @@ fn run_session_loop(
             match reader.poll_frame(&mut stream, &mut rx_cipher) {
                 FrameReadStatus::Frame(pt) => {
                     last_rx = Instant::now();
+                    st.active_session_last_rx_ms
+                        .store(now_ms(), Ordering::Release);
                     WirePacket::decode(&pt)
                 }
                 FrameReadStatus::Timeout => {
@@ -3481,19 +3557,35 @@ fn run_session_loop(
                 send_speaker: peer_spk,
                 want_remote_mic: peer_mic,
             } => {
-                st.peer_audio_udp_port.store(udp_port, Ordering::Release);
-                st.peer_audio_send_speaker.store(peer_spk, Ordering::Release);
-                st.peer_audio_want_mic.store(peer_mic, Ordering::Release);
-                if let Some(ref asess) = audio_sess {
-                    let local_spk = st.audio_send_speaker.load(Ordering::Acquire);
-                    let local_mic =
-                        st.audio_want_mic.load(Ordering::Acquire) || asess.is_recording_voice_clip();
-                    let rec = asess.reconcile(udp_port, local_spk, local_mic, peer_spk, peer_mic);
-                    let _ = tx.try_send(WirePacket::AudioStatus {
-                        mic_streaming: rec.local_mic_streaming_to_peer,
-                        speaker_playing: rec.local_speaker_rendering_peer,
-                        note: rec.status_note,
-                    });
+                let prev_port = st.peer_audio_udp_port.swap(udp_port, Ordering::AcqRel);
+                let prev_spk = st.peer_audio_send_speaker.swap(peer_spk, Ordering::AcqRel);
+                let prev_mic = st.peer_audio_want_mic.swap(peer_mic, Ordering::AcqRel);
+                let changed =
+                    prev_port != udp_port || prev_spk != peer_spk || prev_mic != peer_mic;
+                if changed {
+                    if let Some(ref asess) = audio_sess {
+                        // Offload WASAPI COM endpoint enumeration off the TCP KVM reader thread
+                        // so slow HDMI/Bluetooth audio drivers NEVER delay heartbeats or mouse input!
+                        let asess_c = Arc::clone(asess);
+                        let st_c = st.clone();
+                        let tx_c = tx.clone();
+                        let _ = std::thread::Builder::new()
+                            .name("quanamic-bl-aud-cfg".into())
+                            .stack_size(128 * 1024)
+                            .spawn(move || {
+                                let local_spk = st_c.audio_send_speaker.load(Ordering::Acquire);
+                                let local_mic = st_c.audio_want_mic.load(Ordering::Acquire)
+                                    || asess_c.is_recording_voice_clip();
+                                let rec = asess_c.reconcile(
+                                    udp_port, local_spk, local_mic, peer_spk, peer_mic,
+                                );
+                                let _ = tx_c.try_send(WirePacket::AudioStatus {
+                                    mic_streaming: rec.local_mic_streaming_to_peer,
+                                    speaker_playing: rec.local_speaker_rendering_peer,
+                                    note: rec.status_note,
+                                });
+                            });
+                    }
                 }
             }
             WirePacket::AudioStatus {
@@ -4260,6 +4352,88 @@ mod tests {
         );
 
         cli2.stop();
+        server.stop();
+    }
+
+    #[test]
+    fn integration_same_peer_larger_id_reconnect_supersedes_zombie_without_disconnect_loop() {
+        let key = "QN99-TEST-KEY1-ABCD";
+        let server = BorderlessController::new();
+        // Server has SMALLER device_id ("a-peer-small"), client has LARGER device_id ("z-peer-large")
+        server.configure("a-peer-small", "PC-SMALL", key, EDGE_RIGHT, false);
+        let port = server
+            .start(HWND(std::ptr::null_mut()), 0, false)
+            .expect("bind ok");
+
+        let cli_v1 = BorderlessController::new();
+        cli_v1.configure("z-peer-large", "PC-LARGE", key, EDGE_LEFT, false);
+        cli_v1.connect_to_peer(&format!("127.0.0.1:{port}"), HWND(std::ptr::null_mut()), 0);
+
+        let mut v1_ok = false;
+        for _ in 0..40 {
+            if cli_v1
+                .take_events()
+                .iter()
+                .any(|e| matches!(e, BorderlessEvent::PeerConnected { .. }))
+            {
+                v1_ok = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        assert!(v1_ok, "initial session must connect");
+
+        // Simulate PC-LARGE restarting/reconnecting with the SAME larger device_id while PC-SMALL
+        // still thinks `cli_v1` is open (half-open zombie TCP socket before 20s timeout)!
+        let cli_v2 = BorderlessController::new();
+        cli_v2.configure("z-peer-large", "PC-LARGE", key, EDGE_LEFT, false);
+        cli_v2.connect_to_peer(&format!("127.0.0.1:{port}"), HWND(std::ptr::null_mut()), 0);
+
+        let mut v2_ok = false;
+        for _ in 0..40 {
+            if cli_v2
+                .take_events()
+                .iter()
+                .any(|e| matches!(e, BorderlessEvent::PeerConnected { .. }))
+            {
+                v2_ok = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        assert!(v2_ok, "reconnecting larger-id peer must connect");
+
+        // Verify `cli_v2` stays ALIVE (NOT dropped post-handshake!) and passes encrypted traffic
+        std::thread::sleep(Duration::from_millis(150));
+        let v2_disconnected = cli_v2
+            .take_events()
+            .iter()
+            .any(|e| matches!(e, BorderlessEvent::PeerDisconnected { .. }));
+        assert!(
+            !v2_disconnected,
+            "Server must NEVER drop a newly authenticated reconnect from larger-id peer!"
+        );
+
+        let _ = server.take_events();
+        cli_v2.send_clipboard("Reconnect rock-solid!");
+        let mut got_clip = false;
+        for _ in 0..40 {
+            for ev in server.take_events() {
+                if let BorderlessEvent::ClipboardReceived { text, .. } = ev {
+                    if text == "Reconnect rock-solid!" {
+                        got_clip = true;
+                    }
+                }
+            }
+            if got_clip {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        assert!(got_clip, "Superseded reconnect session must carry live traffic");
+
+        cli_v1.stop();
+        cli_v2.stop();
         server.stop();
     }
 }
