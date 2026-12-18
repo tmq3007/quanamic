@@ -1408,6 +1408,16 @@ fn apply_effects(ctx: &mut AppContext, effects: Vec<UiEffect>) {
                 );
                 ctx.borderless_ctrl
                     .set_last_peer(&ctx.ui.config.borderless_last_peer);
+                ctx.borderless_ctrl.set_audio_bridge(
+                    ctx.ui.config.borderless_audio_speaker,
+                    ctx.ui.config.borderless_audio_mic,
+                );
+                ctx.ui.borderless_audio_diag =
+                    services::borderless_audio::inspect_and_prepare_local_audio(
+                        ctx.ui.config.borderless_audio_speaker,
+                        ctx.ui.config.borderless_audio_mic,
+                        false,
+                    );
                 if enable {
                     match ctx.borderless_ctrl.start(ctx.hwnd, WM_APP_BORDERLESS, true) {
                         Ok(_) => {
@@ -1422,6 +1432,10 @@ fn apply_effects(ctx: &mut AppContext, effects: Vec<UiEffect>) {
                 } else {
                     ctx.borderless_ctrl.stop();
                     ctx.ui.borderless_active_remote = None;
+                    ctx.ui.borderless_peer_mic_live = false;
+                    ctx.ui.borderless_peer_spk_live = false;
+                    ctx.ui.borderless_voice_recording = false;
+                    ctx.ui.borderless_peer_audio_note.clear();
                     ctx.ui.borderless_peers = ctx.borderless_ctrl.peers_snapshot();
                 }
                 ctx.ui.dirty = true;
@@ -1459,6 +1473,10 @@ fn apply_effects(ctx: &mut AppContext, effects: Vec<UiEffect>) {
                     &ctx.ui.config.borderless_security_key,
                     ctx.ui.config.borderless_remote_edge,
                     ctx.ui.config.borderless_wrap_mouse,
+                );
+                ctx.borderless_ctrl.set_audio_bridge(
+                    ctx.ui.config.borderless_audio_speaker,
+                    ctx.ui.config.borderless_audio_mic,
                 );
                 if !ctx.ui.config.borderless_enabled {
                     match ctx.borderless_ctrl.start(ctx.hwnd, WM_APP_BORDERLESS, true) {
@@ -1511,6 +1529,55 @@ fn apply_effects(ctx: &mut AppContext, effects: Vec<UiEffect>) {
             }
             UiEffect::BorderlessReturnLocal => {
                 ctx.borderless_ctrl.return_to_local_now();
+            }
+            UiEffect::BorderlessSyncAudio { apply_defaults } => {
+                let spk = ctx.ui.config.borderless_audio_speaker;
+                let mic = ctx.ui.config.borderless_audio_mic;
+                ctx.ui.borderless_audio_diag =
+                    services::borderless_audio::inspect_and_prepare_local_audio(
+                        spk,
+                        mic,
+                        apply_defaults,
+                    );
+                ctx.borderless_ctrl.set_audio_bridge(spk, mic);
+                if !spk {
+                    ctx.ui.borderless_peer_spk_live = false;
+                }
+                if !mic {
+                    ctx.ui.borderless_peer_mic_live = false;
+                }
+                ctx.ui.dirty = true;
+            }
+            UiEffect::BorderlessToggleVoiceRec => {
+                if !ctx.ui.borderless_voice_recording {
+                    match ctx.borderless_ctrl.start_remote_voice_clip() {
+                        Ok(()) => {
+                            ctx.ui.borderless_voice_recording = true;
+                            sounds::play_system_sound(SystemSound::Pick);
+                        }
+                        Err(e) => {
+                            ctx.ui.borderless_status = Some((e, 2));
+                        }
+                    }
+                } else {
+                    ctx.ui.borderless_voice_recording = false;
+                    match ctx.borderless_ctrl.stop_remote_voice_clip() {
+                        Ok(wav_path) => {
+                            let _ = tools::write_clipboard_file_drop(ctx.hwnd, &wav_path);
+                            ctx.ui.shelf.add_path(wav_path);
+                            let tr = core::i18n::tr(core::i18n::Lang::from_code(
+                                &ctx.ui.config.language,
+                            ));
+                            ctx.ui.borderless_status =
+                                Some((tr.bl_voice_rec_copied.to_string(), 1));
+                            sounds::play_system_sound(SystemSound::Drop);
+                        }
+                        Err(e) => {
+                            ctx.ui.borderless_status = Some((e, 2));
+                        }
+                    }
+                }
+                ctx.ui.dirty = true;
             }
         }
     }
@@ -1935,6 +2002,22 @@ unsafe extern "system" fn wnd_proc(
                         }
                         ctx.last_default_audio_name = Some(dev_name.clone());
                     }
+                    if ctx.ui.settings_open
+                        || ctx.ui.config.borderless_audio_speaker
+                        || ctx.ui.config.borderless_audio_mic
+                    {
+                        let spk = ctx.ui.config.borderless_audio_speaker;
+                        let mic = ctx.ui.config.borderless_audio_mic;
+                        ctx.ui.borderless_audio_diag =
+                            services::borderless_audio::inspect_and_prepare_local_audio(
+                                spk,
+                                mic,
+                                spk || mic,
+                            );
+                        if ctx.ui.config.borderless_enabled && (spk || mic) {
+                            ctx.borderless_ctrl.set_audio_bridge(spk, mic);
+                        }
+                    }
                     ctx.ui.dirty = true;
                 }
             });
@@ -2106,6 +2189,10 @@ unsafe extern "system" fn wnd_proc(
                         }
                         BorderlessEvent::PeerDisconnected { peer_name, reason } => {
                             ctx.ui.borderless_active_remote = None;
+                            ctx.ui.borderless_peer_mic_live = false;
+                            ctx.ui.borderless_peer_spk_live = false;
+                            ctx.ui.borderless_voice_recording = false;
+                            ctx.ui.borderless_peer_audio_note.clear();
                             ctx.ui.borderless_status =
                                 Some((format!("{peer_name}: {reason}"), 0));
                             ctx.ui.push_device_banner(
@@ -2161,6 +2248,16 @@ unsafe extern "system" fn wnd_proc(
                                 &preview,
                                 "#38bdf8",
                             );
+                        }
+                        BorderlessEvent::AudioStateChanged {
+                            peer_mic_streaming,
+                            peer_speaker_playing,
+                            peer_note,
+                        } => {
+                            ctx.ui.borderless_peer_mic_live = peer_mic_streaming;
+                            ctx.ui.borderless_peer_spk_live = peer_speaker_playing;
+                            ctx.ui.borderless_peer_audio_note = peer_note;
+                            ctx.ui.dirty = true;
                         }
                         BorderlessEvent::Error { message } => {
                             ctx.ui.borderless_status = Some((message.clone(), 2));
@@ -2970,6 +3067,18 @@ fn main() {
         initial_cfg.borderless_wrap_mouse,
     );
     borderless_ctrl.set_last_peer(&initial_cfg.borderless_last_peer);
+    borderless_ctrl.set_audio_bridge(
+        initial_cfg.borderless_audio_speaker,
+        initial_cfg.borderless_audio_mic,
+    );
+    if initial_cfg.borderless_audio_speaker || initial_cfg.borderless_audio_mic {
+        ui_state.borderless_audio_diag =
+            services::borderless_audio::inspect_and_prepare_local_audio(
+                initial_cfg.borderless_audio_speaker,
+                initial_cfg.borderless_audio_mic,
+                true,
+            );
+    }
     if initial_cfg.borderless_enabled {
         let _ = borderless_ctrl.start(hwnd, WM_APP_BORDERLESS, true);
     }

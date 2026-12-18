@@ -122,6 +122,10 @@ pub struct AppConfig {
     pub borderless_share_clipboard: bool,
     #[serde(default)]
     pub borderless_last_peer: String,
+    #[serde(default)]
+    pub borderless_audio_speaker: bool,
+    #[serde(default)]
+    pub borderless_audio_mic: bool,
 }
 
 impl Default for AppConfig {
@@ -260,6 +264,8 @@ impl Default for AppConfig {
             borderless_wrap_mouse: false,
             borderless_share_clipboard: true,
             borderless_last_peer: String::new(),
+            borderless_audio_speaker: false,
+            borderless_audio_mic: false,
         }
     }
 }

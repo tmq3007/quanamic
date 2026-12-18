@@ -2,6 +2,7 @@
 pub mod airclip;
 pub mod audio;
 pub mod borderless;
+pub mod borderless_audio;
 pub mod dev_ocr;
 pub mod fonts;
 pub mod lyrics;

@@ -14,6 +14,7 @@ use crate::services::audio::{AppAudioSession, AudioDevice, VolumeState};
 use crate::services::borderless::{
     BorderlessPeer, EDGE_BOTTOM, EDGE_LEFT, EDGE_RIGHT, EDGE_TOP,
 };
+use crate::services::borderless_audio::BorderlessAudioDiagnostics;
 use crate::services::dev_ocr::ListeningPort;
 use crate::services::lyrics::{LyricStatus, TrackLyrics};
 use crate::services::media::{MediaCommand, MediaInfo};
@@ -205,6 +206,10 @@ pub enum WidgetAction {
     BorderlessConnectManual,
     BorderlessSwitchRemote,
     BorderlessReturnLocal,
+    BorderlessToggleAudioSpeaker,
+    BorderlessToggleAudioMic,
+    BorderlessToggleVoiceRec,
+    BorderlessRefreshAudio,
     ToggleTopBtn(u8),
     NoteAdd,
     NoteRemove(usize),
@@ -365,6 +370,8 @@ pub enum UiEffect {
     BorderlessPasteKey,
     BorderlessSwitchRemote,
     BorderlessReturnLocal,
+    BorderlessSyncAudio { apply_defaults: bool },
+    BorderlessToggleVoiceRec,
 }
 
 pub struct CleanerUiState {
@@ -525,6 +532,11 @@ pub struct UiState {
     pub borderless_active_remote: Option<String>,
     pub borderless_host_draft: String,
     pub borderless_status: Option<(String, u8)>, // (message, 0=info, 1=ok, 2=error)
+    pub borderless_audio_diag: BorderlessAudioDiagnostics,
+    pub borderless_peer_mic_live: bool,
+    pub borderless_peer_spk_live: bool,
+    pub borderless_peer_audio_note: String,
+    pub borderless_voice_recording: bool,
     pub dev_ports: Vec<ListeningPort>,
     pub ocr_stage: u8, // 0=idle, 1=selecting/scanning
     pub ocr_cur_size: (i32, i32),
@@ -694,6 +706,11 @@ impl UiState {
             borderless_active_remote: None,
             borderless_host_draft: init_bl_host,
             borderless_status: None,
+            borderless_audio_diag: BorderlessAudioDiagnostics::default(),
+            borderless_peer_mic_live: false,
+            borderless_peer_spk_live: false,
+            borderless_peer_audio_note: String::new(),
+            borderless_voice_recording: false,
             dev_ports: Vec::new(),
             ocr_stage: 0,
             ocr_cur_size: (0, 0),
@@ -2331,6 +2348,28 @@ impl UiState {
                 WidgetAction::BorderlessReturnLocal => {
                     effects.push(UiEffect::BorderlessReturnLocal);
                 }
+                WidgetAction::BorderlessToggleAudioSpeaker => {
+                    self.config.borderless_audio_speaker = !self.config.borderless_audio_speaker;
+                    effects.push(UiEffect::BorderlessSyncAudio {
+                        apply_defaults: true,
+                    });
+                    effects.push(UiEffect::SaveConfig);
+                }
+                WidgetAction::BorderlessToggleAudioMic => {
+                    self.config.borderless_audio_mic = !self.config.borderless_audio_mic;
+                    effects.push(UiEffect::BorderlessSyncAudio {
+                        apply_defaults: true,
+                    });
+                    effects.push(UiEffect::SaveConfig);
+                }
+                WidgetAction::BorderlessRefreshAudio => {
+                    effects.push(UiEffect::BorderlessSyncAudio {
+                        apply_defaults: true,
+                    });
+                }
+                WidgetAction::BorderlessToggleVoiceRec => {
+                    effects.push(UiEffect::BorderlessToggleVoiceRec);
+                }
                 WidgetAction::ToggleTopBtn(id) => {
                     match id {
                         0 => self.config.show_btn_caffeine = !self.config.show_btn_caffeine,
@@ -2494,8 +2533,13 @@ impl UiState {
                     self.audio_picker_open = false;
                     self.quick_launcher_open = false;
                     self.scroll_y = 0.0;
-                    if self.studio_tab == StudioTab::Borderless && self.config.borderless_enabled {
-                        effects.push(UiEffect::BorderlessScanPeers);
+                    if self.studio_tab == StudioTab::Borderless {
+                        effects.push(UiEffect::BorderlessSyncAudio {
+                            apply_defaults: false,
+                        });
+                        if self.config.borderless_enabled {
+                            effects.push(UiEffect::BorderlessScanPeers);
+                        }
                     }
                 }
                 WidgetAction::CloseStudio => {
@@ -2517,8 +2561,13 @@ impl UiState {
                     self.studio_tab = tab;
                     self.quick_editor_open = false;
                     self.scroll_y = 0.0;
-                    if tab == StudioTab::Borderless && self.config.borderless_enabled {
-                        effects.push(UiEffect::BorderlessScanPeers);
+                    if tab == StudioTab::Borderless {
+                        effects.push(UiEffect::BorderlessSyncAudio {
+                            apply_defaults: false,
+                        });
+                        if self.config.borderless_enabled {
+                            effects.push(UiEffect::BorderlessScanPeers);
+                        }
                     }
                 }
                 WidgetAction::TrimRam => effects.push(UiEffect::TrimRam),
@@ -11738,15 +11787,6 @@ impl UiState {
 
                 // Font Weight
                 let fw = self.config.font_weight as f32;
-                let fw_sub = i18n::font_weight_sub(lang, self.config.font_weight);
-                y = self.draw_slider_num_row(
-                    r,
-                    inner_x,
-                    y,
-                    row_w,
-                    view_y,
-                    view_h,
-                    tr.font_weight_title,
                     &fw_sub,
                     SliderId::FontWeight,
                     fw,
@@ -14072,7 +14112,236 @@ impl UiState {
         }
         *y += peers_card_h + 8.0;
 
-        // 5. Options: Wrap Mouse & Clipboard Sync
+        // 5. Borderless Audio Bridge (Real-Time Encrypted LAN Speaker & Virtual Mic for Headless/Speakerless PCs)
+        let aud_hdr = RectF { x, y: *y, w, h: 24.0 };
+        let rescan_w = (r.measure_text_width(tr.airclip_scan_peers, family, 8.6 * fscale, 700) + 14.0).max(46.0);
+        r.draw_text(
+            tr.bl_audio_title,
+            aud_hdr.x + 2.0,
+            aud_hdr.y,
+            aud_hdr.w - rescan_w - 10.0,
+            aud_hdr.h,
+            family,
+            10.2 * fscale,
+            700,
+            Rgba::u8(167, 243, 208, 0.96),
+            TextAlign::Left,
+            crisp,
+        );
+        let aud_sc_r = RectF {
+            x: aud_hdr.x + aud_hdr.w - rescan_w,
+            y: aud_hdr.y + 2.0,
+            w: rescan_w,
+            h: 20.0,
+        };
+        r.fill_rounded_rect(
+            aud_sc_r.x,
+            aud_sc_r.y,
+            aud_sc_r.w,
+            aud_sc_r.h,
+            6.0,
+            accent.with_alpha(0.24),
+        );
+        r.draw_text(
+            tr.airclip_scan_peers,
+            aud_sc_r.x,
+            aud_sc_r.y,
+            aud_sc_r.w,
+            aud_sc_r.h,
+            family,
+            8.6 * fscale,
+            700,
+            Rgba::new(1.0, 1.0, 1.0, 0.95),
+            TextAlign::Center,
+            crisp,
+        );
+        if hit_vis(aud_sc_r) {
+            self.widgets.push(HitItem {
+                rect: aud_sc_r,
+                action: WidgetAction::BorderlessRefreshAudio,
+            });
+        }
+        *y += 26.0;
+
+        let spk_on = self.config.borderless_audio_speaker;
+        *y = self.draw_toggle_row(
+            r,
+            x,
+            *y,
+            w,
+            view_y,
+            view_h,
+            tr.bl_spk_title,
+            tr.bl_spk_sub,
+            spk_on,
+            WidgetAction::BorderlessToggleAudioSpeaker,
+            accent,
+            family,
+            fscale,
+            base_w,
+            crisp,
+        );
+
+        if spk_on {
+            let spk_bar = RectF { x, y: *y - 2.0, w, h: 24.0 };
+            if !self.borderless_audio_diag.has_any_render {
+                r.fill_rounded_rect(spk_bar.x, spk_bar.y, spk_bar.w, spk_bar.h, rad, Rgba::u8(251, 191, 36, 0.16));
+                r.draw_rounded_rect(spk_bar.x, spk_bar.y, spk_bar.w, spk_bar.h, rad, 1.0, Rgba::u8(251, 191, 36, 0.45));
+                r.draw_text(
+                    tr.bl_spk_no_dev,
+                    spk_bar.x + 10.0,
+                    spk_bar.y,
+                    spk_bar.w - 20.0,
+                    spk_bar.h,
+                    family,
+                    8.8 * fscale,
+                    600,
+                    Rgba::u8(254, 240, 138, 0.98),
+                    TextAlign::Left,
+                    crisp,
+                );
+            } else if self.borderless_audio_diag.single_cable_conflict {
+                r.fill_rounded_rect(spk_bar.x, spk_bar.y, spk_bar.w, spk_bar.h, rad, Rgba::u8(251, 191, 36, 0.16));
+                r.draw_rounded_rect(spk_bar.x, spk_bar.y, spk_bar.w, spk_bar.h, rad, 1.0, Rgba::u8(251, 191, 36, 0.45));
+                r.draw_text(
+                    tr.bl_cable_conflict,
+                    spk_bar.x + 10.0,
+                    spk_bar.y,
+                    spk_bar.w - 20.0,
+                    spk_bar.h,
+                    family,
+                    8.7 * fscale,
+                    600,
+                    Rgba::u8(254, 240, 138, 0.98),
+                    TextAlign::Left,
+                    crisp,
+                );
+            } else {
+                r.fill_rounded_rect(spk_bar.x, spk_bar.y, spk_bar.w, spk_bar.h, rad, Rgba::u8(52, 211, 153, 0.15));
+                r.draw_rounded_rect(spk_bar.x, spk_bar.y, spk_bar.w, spk_bar.h, rad, 1.0, Rgba::u8(52, 211, 153, 0.44));
+                let live_tag = if self.borderless_peer_spk_live {
+                    "  ·  12ms LIVE"
+                } else {
+                    ""
+                };
+                let spk_msg = format!(
+                    "✓ {} {}{}",
+                    tr.bl_spk_ready, self.borderless_audio_diag.speaker_source_name, live_tag
+                );
+                r.draw_text(
+                    &spk_msg,
+                    spk_bar.x + 10.0,
+                    spk_bar.y,
+                    spk_bar.w - 20.0,
+                    spk_bar.h,
+                    family,
+                    8.8 * fscale,
+                    600,
+                    Rgba::u8(167, 243, 208, 0.98),
+                    TextAlign::Left,
+                    crisp,
+                );
+            }
+            *y += 29.0;
+        }
+
+        // Zero-Download 1-Click Remote Mic Voice Clip -> Clipboard (`Ctrl+V` in Zalo/Messenger/Discord!)
+        let rec_btn = RectF { x, y: *y, w, h: 30.0 };
+        let is_rec = self.borderless_voice_recording;
+        let (rec_bg, rec_bd, rec_fg, rec_lbl) = if is_rec {
+            (
+                Rgba::u8(239, 68, 68, 0.28),
+                Rgba::u8(248, 113, 113, 0.80),
+                Rgba::u8(254, 226, 226, 1.0),
+                tr.bl_voice_rec_stop,
+            )
+        } else {
+            (
+                Rgba::u8(52, 211, 153, 0.18),
+                Rgba::u8(52, 211, 153, 0.48),
+                Rgba::u8(167, 243, 208, 0.99),
+                tr.bl_voice_rec_start,
+            )
+        };
+        r.fill_rounded_rect(rec_btn.x, rec_btn.y, rec_btn.w, rec_btn.h, rad, rec_bg);
+        r.draw_rounded_rect(rec_btn.x, rec_btn.y, rec_btn.w, rec_btn.h, rad, 1.1, rec_bd);
+        r.fill_circle(
+            rec_btn.x + 14.0,
+            rec_btn.y + 15.0,
+            4.0,
+            if is_rec {
+                Rgba::u8(248, 113, 113, 1.0)
+            } else {
+                Rgba::u8(52, 211, 153, 1.0)
+            },
+        );
+        r.draw_text(
+            rec_lbl,
+            rec_btn.x + 24.0,
+            rec_btn.y,
+            rec_btn.w - 32.0,
+            rec_btn.h,
+            family,
+            9.5 * fscale,
+            700,
+            rec_fg,
+            TextAlign::Left,
+            crisp,
+        );
+        if hit_vis(rec_btn) {
+            self.widgets.push(HitItem {
+                rect: rec_btn,
+                action: WidgetAction::BorderlessToggleVoiceRec,
+            });
+        }
+        *y += 36.0;
+
+        let mic_on = self.config.borderless_audio_mic;
+        *y = self.draw_toggle_row(
+            r,
+            x,
+            *y,
+            w,
+            view_y,
+            view_h,
+            tr.bl_mic_title,
+            tr.bl_mic_sub,
+            mic_on,
+            WidgetAction::BorderlessToggleAudioMic,
+            accent,
+            family,
+            fscale,
+            base_w,
+            crisp,
+        );
+
+        if mic_on && (self.borderless_peer_mic_live || self.borderless_audio_diag.has_virtual_mic_cable) {
+            let mic_bar = RectF { x, y: *y - 2.0, w, h: 24.0 };
+            r.fill_rounded_rect(mic_bar.x, mic_bar.y, mic_bar.w, mic_bar.h, rad, Rgba::u8(52, 211, 153, 0.15));
+            r.draw_rounded_rect(mic_bar.x, mic_bar.y, mic_bar.w, mic_bar.h, rad, 1.0, Rgba::u8(52, 211, 153, 0.44));
+            let src_label = if !self.borderless_peer_audio_note.is_empty() {
+                self.borderless_peer_audio_note.as_str()
+            } else {
+                self.borderless_audio_diag.virtual_mic_output_name.as_str()
+            };
+            let mic_msg = format!("✓ {} {}", tr.bl_mic_ready, src_label);
+            r.draw_text(
+                &mic_msg,
+                mic_bar.x + 10.0,
+                mic_bar.y,
+                mic_bar.w - 20.0,
+                mic_bar.h,
+                family,
+                8.8 * fscale,
+                600,
+                Rgba::u8(167, 243, 208, 0.98),
+                TextAlign::Left,
+                crisp,
+            );
+            *y += 29.0;
+        }
+
+        // 6. Options: Wrap Mouse & Clipboard Sync
         let wrap_on = self.config.borderless_wrap_mouse;
         *y = self.draw_toggle_row(
             r,

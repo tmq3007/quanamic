@@ -118,6 +118,8 @@ const OP_RELEASE_ALL_KEYS: u8 = 0x07;
 const OP_HEARTBEAT: u8 = 0x08;
 const OP_CLIPBOARD_SYNC: u8 = 0x09;
 const OP_LAYOUT_SYNC: u8 = 0x0A;
+const OP_AUDIO_CONTROL: u8 = 0x0B;
+const OP_AUDIO_STATUS: u8 = 0x0C;
 
 // Edge identifiers: where the remote PC is positioned relative to the host PC
 pub const EDGE_LEFT: u8 = 0;
@@ -194,6 +196,11 @@ pub enum BorderlessEvent {
         text: String,
         peer_name: String,
     },
+    AudioStateChanged {
+        peer_mic_streaming: bool,
+        peer_speaker_playing: bool,
+        peer_note: String,
+    },
     Error {
         message: String,
     },
@@ -211,6 +218,16 @@ pub enum WirePacket {
     Heartbeat,
     ClipboardSync { text: String },
     LayoutSync { peer_edge: u8, wrap_mouse: bool },
+    AudioControl {
+        udp_port: u16,
+        send_speaker: bool,
+        want_remote_mic: bool,
+    },
+    AudioStatus {
+        mic_streaming: bool,
+        speaker_playing: bool,
+        note: String,
+    },
 }
 
 impl WirePacket {
@@ -275,6 +292,29 @@ impl WirePacket {
                 out.push((*peer_edge).min(3));
                 out.push(u8::from(*wrap_mouse));
             }
+            WirePacket::AudioControl {
+                udp_port,
+                send_speaker,
+                want_remote_mic,
+            } => {
+                out.push(OP_AUDIO_CONTROL);
+                out.extend_from_slice(&udp_port.to_le_bytes());
+                out.push(u8::from(*send_speaker));
+                out.push(u8::from(*want_remote_mic));
+            }
+            WirePacket::AudioStatus {
+                mic_streaming,
+                speaker_playing,
+                note,
+            } => {
+                let bytes = note.as_bytes();
+                let len = bytes.len().min(256) as u16;
+                out.push(OP_AUDIO_STATUS);
+                out.push(u8::from(*mic_streaming));
+                out.push(u8::from(*speaker_playing));
+                out.extend_from_slice(&len.to_le_bytes());
+                out.extend_from_slice(&bytes[..len as usize]);
+            }
         }
         out
     }
@@ -321,6 +361,23 @@ impl WirePacket {
                 peer_edge: raw[1].min(3),
                 wrap_mouse: raw[2] != 0,
             }),
+            OP_AUDIO_CONTROL if raw.len() == 5 => Some(WirePacket::AudioControl {
+                udp_port: u16::from_le_bytes([raw[1], raw[2]]),
+                send_speaker: raw[3] != 0,
+                want_remote_mic: raw[4] != 0,
+            }),
+            OP_AUDIO_STATUS if raw.len() >= 5 => {
+                let len = u16::from_le_bytes([raw[3], raw[4]]) as usize;
+                if raw.len() < 5 + len {
+                    return None;
+                }
+                let note = String::from_utf8_lossy(&raw[5..5 + len]).to_string();
+                Some(WirePacket::AudioStatus {
+                    mic_streaming: raw[1] != 0,
+                    speaker_playing: raw[2] != 0,
+                    note,
+                })
+            }
             _ => None,
         }
     }
@@ -452,6 +509,7 @@ pub struct SessionCipher {
     tx_mac_key: [u8; 32],
     rx_enc_key: [u8; 32],
     rx_mac_key: [u8; 32],
+    pub audio_master_seed: [u8; 32],
     tx_seq: u64,
     rx_seq: u64,
 }
@@ -478,6 +536,7 @@ impl SessionCipher {
         let c2s_mac = derive_dir(b"c2s-mac");
         let s2c_enc = derive_dir(b"s2c-enc");
         let s2c_mac = derive_dir(b"s2c-mac");
+        let audio_master_seed = derive_dir(b"qbl-aud-master-v1");
 
         let (tx_enc_key, tx_mac_key, rx_enc_key, rx_mac_key) = if is_server {
             (s2c_enc, s2c_mac, c2s_enc, c2s_mac)
@@ -490,6 +549,7 @@ impl SessionCipher {
             tx_mac_key,
             rx_enc_key,
             rx_mac_key,
+            audio_master_seed,
             tx_seq: 1,
             rx_seq: 0,
         }
@@ -2022,6 +2082,12 @@ struct BorderlessShared {
     auto_dial_busy: Arc<AtomicBool>,
     sup_wake: Arc<(Mutex<u64>, Condvar)>,
     last_received_clip: Arc<Mutex<(u64, u64)>>,
+    audio_send_speaker: Arc<AtomicBool>,
+    audio_want_mic: Arc<AtomicBool>,
+    peer_audio_udp_port: Arc<AtomicU16>,
+    peer_audio_send_speaker: Arc<AtomicBool>,
+    peer_audio_want_mic: Arc<AtomicBool>,
+    active_audio: Arc<Mutex<Option<Arc<crate::services::borderless_audio::BorderlessAudioSession>>>>,
 }
 
 impl Clone for BorderlessShared {
@@ -2049,6 +2115,12 @@ impl Clone for BorderlessShared {
             auto_dial_busy: self.auto_dial_busy.clone(),
             sup_wake: self.sup_wake.clone(),
             last_received_clip: self.last_received_clip.clone(),
+            audio_send_speaker: self.audio_send_speaker.clone(),
+            audio_want_mic: self.audio_want_mic.clone(),
+            peer_audio_udp_port: self.peer_audio_udp_port.clone(),
+            peer_audio_send_speaker: self.peer_audio_send_speaker.clone(),
+            peer_audio_want_mic: self.peer_audio_want_mic.clone(),
+            active_audio: self.active_audio.clone(),
         }
     }
 }
@@ -2116,6 +2188,12 @@ impl BorderlessController {
                 auto_dial_busy: Arc::new(AtomicBool::new(false)),
                 sup_wake: Arc::new((Mutex::new(0), Condvar::new())),
                 last_received_clip: Arc::new(Mutex::new((0, 0))),
+                audio_send_speaker: Arc::new(AtomicBool::new(false)),
+                audio_want_mic: Arc::new(AtomicBool::new(false)),
+                peer_audio_udp_port: Arc::new(AtomicU16::new(0)),
+                peer_audio_send_speaker: Arc::new(AtomicBool::new(false)),
+                peer_audio_want_mic: Arc::new(AtomicBool::new(false)),
+                active_audio: Arc::new(Mutex::new(None)),
             },
         }
     }
@@ -2165,6 +2243,93 @@ impl BorderlessController {
                 *g = format!("{ip}:{port}");
             }
         }
+    }
+
+    /// Updates real-time Speaker Loopback & Remote Virtual Mic toggles, hot-reconfiguring WASAPI
+    /// and signaling the connected Borderless peer immediately over the encrypted TCP session.
+    pub fn set_audio_bridge(&self, send_speaker: bool, want_remote_mic: bool) {
+        self.shared
+            .audio_send_speaker
+            .store(send_speaker, Ordering::Release);
+        self.shared
+            .audio_want_mic
+            .store(want_remote_mic, Ordering::Release);
+
+        let active_opt = self
+            .shared
+            .active_audio
+            .lock()
+            .ok()
+            .and_then(|g| g.clone());
+        if let Some(asess) = active_opt {
+            let p_port = self.shared.peer_audio_udp_port.load(Ordering::Acquire);
+            let p_spk = self.shared.peer_audio_send_speaker.load(Ordering::Acquire);
+            let p_mic = self.shared.peer_audio_want_mic.load(Ordering::Acquire);
+            let eff_mic = want_remote_mic || asess.is_recording_voice_clip();
+            let _ = asess.reconcile(p_port, send_speaker, eff_mic, p_spk, p_mic);
+            if let Ok(g) = self.shared.session_tx.lock() {
+                if let Some(ref tx) = *g {
+                    let _ = tx.try_send(WirePacket::AudioControl {
+                        udp_port: asess.local_udp_port(),
+                        send_speaker,
+                        want_remote_mic: eff_mic,
+                    });
+                }
+            }
+        } else if send_speaker || want_remote_mic {
+            let _ = crate::services::borderless_audio::inspect_and_prepare_local_audio(
+                send_speaker,
+                want_remote_mic,
+                true,
+            );
+        }
+    }
+
+    /// Starts recording the connected peer's physical Microphone into RAM (100% driverless!).
+    pub fn start_remote_voice_clip(&self) -> Result<(), String> {
+        let Some(asess) = self.shared.active_audio.lock().ok().and_then(|g| g.clone()) else {
+            return Err("Chưa kết nối với máy kia".to_string());
+        };
+        asess.start_voice_clip();
+        let send_spk = self.shared.audio_send_speaker.load(Ordering::Acquire);
+        let p_port = self.shared.peer_audio_udp_port.load(Ordering::Acquire);
+        let p_spk = self.shared.peer_audio_send_speaker.load(Ordering::Acquire);
+        let p_mic = self.shared.peer_audio_want_mic.load(Ordering::Acquire);
+        let _ = asess.reconcile(p_port, send_spk, true, p_spk, p_mic);
+        if let Ok(g) = self.shared.session_tx.lock() {
+            if let Some(ref tx) = *g {
+                let _ = tx.try_send(WirePacket::AudioControl {
+                    udp_port: asess.local_udp_port(),
+                    send_speaker: send_spk,
+                    want_remote_mic: true,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Stops recording the remote Microphone, restores normal Mic state, and returns the saved `.wav` path.
+    pub fn stop_remote_voice_clip(&self) -> Result<String, String> {
+        let Some(asess) = self.shared.active_audio.lock().ok().and_then(|g| g.clone()) else {
+            return Err("Phiên kết nối đã đóng".to_string());
+        };
+        let res = asess.finish_voice_clip_to_wav();
+        let send_spk = self.shared.audio_send_speaker.load(Ordering::Acquire);
+        let want_mic = self.shared.audio_want_mic.load(Ordering::Acquire);
+        let p_port = self.shared.peer_audio_udp_port.load(Ordering::Acquire);
+        let p_spk = self.shared.peer_audio_send_speaker.load(Ordering::Acquire);
+        let p_mic = self.shared.peer_audio_want_mic.load(Ordering::Acquire);
+        let _ = asess.reconcile(p_port, send_spk, want_mic, p_spk, p_mic);
+        if let Ok(g) = self.shared.session_tx.lock() {
+            if let Some(ref tx) = *g {
+                let _ = tx.try_send(WirePacket::AudioControl {
+                    udp_port: asess.local_udp_port(),
+                    send_speaker: send_spk,
+                    want_remote_mic: want_mic,
+                });
+            }
+        }
+        res
     }
 
     /// Pushes symmetric complementary edge placement to the currently connected peer so changing
@@ -2621,6 +2786,18 @@ impl BorderlessController {
             if let Ok(mut g) = self.shared.active_peer_id.lock() {
                 *g = None;
             }
+            if let Ok(mut g) = self.shared.active_audio.lock() {
+                if let Some(asess) = g.take() {
+                    asess.shutdown();
+                }
+            }
+            self.shared.peer_audio_udp_port.store(0, Ordering::Release);
+            self.shared
+                .peer_audio_send_speaker
+                .store(false, Ordering::Release);
+            self.shared
+                .peer_audio_want_mic
+                .store(false, Ordering::Release);
         }
         if let Ok(mut g) = self.shared.gen_running.lock() {
             if let Some(prev) = g.take() {
@@ -2993,6 +3170,16 @@ fn run_session_loop(
     let _ = write_stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
 
+    let audio_sess = if bind_global_hooks {
+        crate::services::borderless_audio::BorderlessAudioSession::new(
+            &peer_ip,
+            &cipher.audio_master_seed,
+            as_server,
+        )
+    } else {
+        None
+    };
+
     let (tx, rx) = mpsc::sync_channel::<WirePacket>(1024);
     let (my_sid, my_hook_sid) = {
         let Ok(_act_guard) = st.session_lock.lock() else {
@@ -3033,6 +3220,16 @@ fn run_session_loop(
         } else {
             0
         };
+
+        if let Ok(mut g) = st.active_audio.lock() {
+            if let Some(prev) = g.take() {
+                prev.shutdown();
+            }
+            *g = audio_sess.clone();
+        }
+        st.peer_audio_udp_port.store(0, Ordering::Release);
+        st.peer_audio_send_speaker.store(false, Ordering::Release);
+        st.peer_audio_want_mic.store(false, Ordering::Release);
 
         if let Ok(mut g) = st.session_tx.lock() {
             *g = Some(tx.clone());
@@ -3079,6 +3276,14 @@ fn run_session_loop(
         let _ = tx.try_send(WirePacket::LayoutSync {
             peer_edge: opposite_edge(my_edge),
             wrap_mouse: my_wrap,
+        });
+    }
+    // Both sides announce their encrypted UDP Audio port & active Speaker/Mic bridge preferences!
+    if let Some(ref asess) = audio_sess {
+        let _ = tx.try_send(WirePacket::AudioControl {
+            udp_port: asess.local_udp_port(),
+            send_speaker: st.audio_send_speaker.load(Ordering::Acquire),
+            want_remote_mic: st.audio_want_mic.load(Ordering::Acquire),
         });
     }
 
@@ -3271,6 +3476,42 @@ fn run_session_loop(
                     wm_notify,
                 );
             }
+            WirePacket::AudioControl {
+                udp_port,
+                send_speaker: peer_spk,
+                want_remote_mic: peer_mic,
+            } => {
+                st.peer_audio_udp_port.store(udp_port, Ordering::Release);
+                st.peer_audio_send_speaker.store(peer_spk, Ordering::Release);
+                st.peer_audio_want_mic.store(peer_mic, Ordering::Release);
+                if let Some(ref asess) = audio_sess {
+                    let local_spk = st.audio_send_speaker.load(Ordering::Acquire);
+                    let local_mic =
+                        st.audio_want_mic.load(Ordering::Acquire) || asess.is_recording_voice_clip();
+                    let rec = asess.reconcile(udp_port, local_spk, local_mic, peer_spk, peer_mic);
+                    let _ = tx.try_send(WirePacket::AudioStatus {
+                        mic_streaming: rec.local_mic_streaming_to_peer,
+                        speaker_playing: rec.local_speaker_rendering_peer,
+                        note: rec.status_note,
+                    });
+                }
+            }
+            WirePacket::AudioStatus {
+                mic_streaming,
+                speaker_playing,
+                note,
+            } => {
+                push_borderless_event(
+                    &st.events,
+                    BorderlessEvent::AudioStateChanged {
+                        peer_mic_streaming: mic_streaming,
+                        peer_speaker_playing: speaker_playing,
+                        peer_note: note,
+                    },
+                    hwnd,
+                    wm_notify,
+                );
+            }
             WirePacket::Heartbeat => {}
             WirePacket::MouseMoveRel { dx, dy } => {
                 // Coalesce any additional MouseMoveRel frames ALREADY buffered in `reader.buf`
@@ -3328,6 +3569,9 @@ fn run_session_loop(
     // Fail-safe cleanup: ALWAYS release local held keys & mouse buttons; ONLY clear shared session
     // state if a newer session hasn't already superseded this one (serialized via session_lock)!
     sess_alive.store(false, Ordering::Release);
+    if let Some(ref asess) = audio_sess {
+        asess.shutdown();
+    }
     release_held_inputs_locally(&mut rx_state.held_keys, &mut rx_state.held_mouse_mask);
     let is_still_current_ctrl = {
         let _act_guard = st.session_lock.lock();
@@ -3342,6 +3586,12 @@ fn run_session_loop(
         }
         let still_ctrl = st.active_session_id.load(Ordering::Acquire) == my_sid;
         if still_ctrl {
+            if let Ok(mut g) = st.active_audio.lock() {
+                *g = None;
+            }
+            st.peer_audio_udp_port.store(0, Ordering::Release);
+            st.peer_audio_send_speaker.store(false, Ordering::Release);
+            st.peer_audio_want_mic.store(false, Ordering::Release);
             if let Ok(mut g) = st.session_tx.lock() {
                 *g = None;
             }
@@ -3815,6 +4065,16 @@ mod tests {
             WirePacket::LayoutSync {
                 peer_edge: EDGE_BOTTOM,
                 wrap_mouse: true,
+            },
+            WirePacket::AudioControl {
+                udp_port: 47833,
+                send_speaker: true,
+                want_remote_mic: true,
+            },
+            WirePacket::AudioStatus {
+                mic_streaming: true,
+                speaker_playing: true,
+                note: "Microphone (Realtek Audio)".to_string(),
             },
         ];
         for p in packets {

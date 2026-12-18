@@ -9,10 +9,10 @@ use windows::Win32::Media::Audio::Endpoints::{
     IAudioEndpointVolume, IAudioEndpointVolumeCallback, IAudioEndpointVolumeCallback_Impl,
 };
 use windows::Win32::Media::Audio::{
-    eCommunications, eConsole, eMultimedia, eRender, EDataFlow, ERole, IAudioSessionControl2,
-    IAudioSessionManager2, IMMDevice, IMMDeviceCollection, IMMDeviceEnumerator,
-    IMMNotificationClient, IMMNotificationClient_Impl, ISimpleAudioVolume, MMDeviceEnumerator,
-    AUDIO_VOLUME_NOTIFICATION_DATA, DEVICE_STATE, DEVICE_STATE_ACTIVE,
+    eCapture, eCommunications, eConsole, eMultimedia, eRender, EDataFlow, ERole,
+    IAudioSessionControl2, IAudioSessionManager2, IMMDevice, IMMDeviceCollection,
+    IMMDeviceEnumerator, IMMNotificationClient, IMMNotificationClient_Impl, ISimpleAudioVolume,
+    MMDeviceEnumerator, AUDIO_VOLUME_NOTIFICATION_DATA, DEVICE_STATE, DEVICE_STATE_ACTIVE,
 };
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_ALL, COINIT_MULTITHREADED, STGM_READ,
@@ -149,8 +149,24 @@ fn looks_like_headphone(name: &str) -> bool {
         || l.contains("logitech g")
 }
 
-/// Enumerates all active audio playback (render) endpoints: speakers, headphones, monitors, Bluetooth.
-pub fn list_output_devices() -> Vec<AudioDevice> {
+/// Returns `true` if an audio endpoint friendly name belongs to a virtual audio cable driver
+/// (VB-CABLE, Virtual Audio Cable, Voicemeeter, Hi-Fi Cable, etc.).
+pub fn is_virtual_cable_name(name: &str) -> bool {
+    let l = name.to_ascii_lowercase();
+    l.contains("vb-audio")
+        || l.contains("cable input")
+        || l.contains("cable output")
+        || l.contains("cable-a")
+        || l.contains("cable-b")
+        || l.contains("cable-c")
+        || l.contains("cable-d")
+        || l.contains("virtual audio cable")
+        || l.contains("virtual cable")
+        || l.contains("hi-fi cable")
+        || l.contains("voicemeeter")
+}
+
+fn list_endpoints_by_flow(flow: EDataFlow, role: ERole) -> Vec<AudioDevice> {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         let Ok(enumerator): Result<IMMDeviceEnumerator, _> =
@@ -159,12 +175,13 @@ pub fn list_output_devices() -> Vec<AudioDevice> {
             return Vec::new();
         };
         let default_id = enumerator
-            .GetDefaultAudioEndpoint(eRender, eMultimedia)
+            .GetDefaultAudioEndpoint(flow, role)
+            .or_else(|_| enumerator.GetDefaultAudioEndpoint(flow, eConsole))
             .ok()
             .map(|d| read_device_id(&d))
             .unwrap_or_default();
         let Ok(collection): Result<IMMDeviceCollection, _> =
-            enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)
+            enumerator.EnumAudioEndpoints(flow, DEVICE_STATE_ACTIVE)
         else {
             return Vec::new();
         };
@@ -183,7 +200,7 @@ pub fn list_output_devices() -> Vec<AudioDevice> {
                 continue;
             }
             let is_default = !default_id.is_empty() && id == default_id;
-            let is_headphone = looks_like_headphone(&name);
+            let is_headphone = flow == eRender && looks_like_headphone(&name);
             devices.push(AudioDevice {
                 id,
                 name,
@@ -191,7 +208,6 @@ pub fn list_output_devices() -> Vec<AudioDevice> {
                 is_headphone,
             });
         }
-        // Keep active device easy to spot while preserving stable alphabetical order
         devices.sort_by(|a, b| {
             b.is_default
                 .cmp(&a.is_default)
@@ -201,8 +217,19 @@ pub fn list_output_devices() -> Vec<AudioDevice> {
     }
 }
 
-/// Switches Windows default audio output device across Console, Multimedia, and Communications roles.
-pub fn set_default_output_device(device_id: &str) -> bool {
+/// Enumerates all active audio playback (render) endpoints: speakers, headphones, monitors, Bluetooth.
+pub fn list_output_devices() -> Vec<AudioDevice> {
+    list_endpoints_by_flow(eRender, eMultimedia)
+}
+
+/// Enumerates all active audio capture (microphone) endpoints: physical mics, headsets, virtual cables.
+pub fn list_capture_devices() -> Vec<AudioDevice> {
+    list_endpoints_by_flow(eCapture, eCommunications)
+}
+
+/// Switches Windows default audio endpoint (works for both `eRender` playback and `eCapture` microphone IDs)
+/// across Console, Multimedia, and Communications roles.
+pub fn set_default_endpoint_any(device_id: &str) -> bool {
     if device_id.is_empty() || device_id.len() >= 512 || device_id.contains('\0') {
         return false;
     }
@@ -228,6 +255,11 @@ pub fn set_default_output_device(device_id: &str) -> bool {
         let cm = set_fn(owned.0.cast(), wide_z.as_ptr(), eCommunications.0);
         c >= 0 || m >= 0 || cm >= 0
     }
+}
+
+/// Switches Windows default audio output device across Console, Multimedia, and Communications roles.
+pub fn set_default_output_device(device_id: &str) -> bool {
+    set_default_endpoint_any(device_id)
 }
 
 /// 100% event-driven Core Audio callback: ZERO polling, 0.00% idle CPU, <0.1ms HUD latency!
