@@ -11796,7 +11796,6 @@ impl UiState {
                     view_y,
                     view_h,
                     tr.font_weight_title,
-                    &fw_sub,
                     SliderId::FontWeight,
                     fw,
                     400.0,
